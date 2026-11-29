@@ -45,6 +45,11 @@ bannedPatterns:
 
 ignore:
   - node_modules/**
+  # The platform apps install their own packages and build their own output (apps/server, apps/dashboard).
+  - '**/node_modules/**'
+  - apps/*/dist/**
+  - apps/dashboard/test-results/**
+  - apps/dashboard/playwright-report/**
   - dist/**
   - .git/**
   - reports/**

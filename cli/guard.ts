@@ -975,6 +975,9 @@ export interface GuardReport {
   decision: 'auto' | 'needs-human';
   findings: Finding[];
   info: Finding[];
+  /** When the guard ran (optional: absent from reports written before 0.2): what `vgate push` dates the evidence by. */
+  startedAt?: string;
+  durationMs?: number;
 }
 
 export const REPO_GUARD_SERVICE = '_repo';
@@ -984,6 +987,7 @@ export function guard(root: string, options: { service?: string; base: string | 
     throw new UsageError(
       `Pass --base <git ref>, e.g. ${CLI} guard ${options.service ? `--service ${options.service} ` : ''}--base origin/main`,
     );
+  const startedAt = new Date();
   const realRoot = realpathSync(root);
   // An earlier report (or one committed with the change) must not outlive a guard that stops before judging: CI would
   // otherwise carry it to vgate decide as this run's answer.
@@ -1090,6 +1094,8 @@ export function guard(root: string, options: { service?: string; base: string | 
     decision,
     findings,
     info,
+    startedAt: startedAt.toISOString(),
+    durationMs: Date.now() - startedAt.getTime(),
   };
 
   const out = join(project.reportsDir, 'guard.json');

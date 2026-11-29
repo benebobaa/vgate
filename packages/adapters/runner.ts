@@ -3,6 +3,7 @@
  * Executes with `shell: false`, enforces timeout (SIGTERM -> SIGKILL), and caps output safely.
  */
 import { spawn } from 'node:child_process';
+import { JUDGE_SECRET } from '../verification/secrets.ts';
 import { parse as parseYaml } from 'yaml';
 import { HARNESSES, inferModelFamily, isBuiltinHarness } from './harnesses.ts';
 
@@ -266,11 +267,8 @@ function createOutputCollector(maxBytes: number): OutputCollector {
 }
 
 const AGENT_BLOCKED_ENV: readonly RegExp[] = [
-  /^VGATE_SIGNING_/i,
-  /^VGATE_ALLOW_AUTONOMY$/i,
-  /^VGATE_OIDC_/i,
-  /^VGATE_FACTORY_TOKEN$/i,
-  /^VGATE_WEBHOOK_SECRET$/i,
+  // The judge's own credentials (signing keys, runner key, enrolment token, autonomy switch): one list for every spawn.
+  JUDGE_SECRET,
   /^GITHUB_TOKEN$/i,
   /^GH_TOKEN$/i,
   /^GITLAB_TOKEN$/i,

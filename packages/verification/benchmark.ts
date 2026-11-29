@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { withoutJudgeSecrets } from './secrets.ts';
 import { performance } from 'node:perf_hooks';
 
 export interface BenchmarkChecklist {
@@ -182,6 +183,8 @@ export function runAlternatingBenchmark(options: {
     const start = performance.now();
     const res = spawnSync(cmd[0], cmd[1], {
       cwd: options.cwd,
+      // Both commands run the code under judgement.
+      env: withoutJudgeSecrets(process.env),
       encoding: 'utf8',
       shell: false,
     });

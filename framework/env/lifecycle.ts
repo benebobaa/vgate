@@ -24,6 +24,7 @@ import { stringify } from 'yaml';
 import { kindOf } from './catalog/index.ts';
 import type { EnvironmentDecl } from './declare.ts';
 import { plan, type Plan, type PlannedMigration } from './generate.ts';
+import { withoutJudgeSecrets } from '../../packages/verification/secrets.ts';
 import type { Values } from './placeholders.ts';
 
 export interface EnvState {
@@ -85,9 +86,13 @@ function compose(state: Pick<EnvState, 'project' | 'composeFile'>, args: string[
   return run('docker', ['compose', '-p', state.project, '-f', state.composeFile, ...args], live);
 }
 
+/**
+ * Docker and compose run without the judge's secrets: compose interpolates `${VAR}` in a compose file from its own
+ * environment, and the file is built from the pull request's declaration (generate.ts also escapes every `$`).
+ */
 function run(command: string, args: string[], live = false): Promise<Ran> {
   return new Promise((done) => {
-    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], env: withoutJudgeSecrets(process.env) });
     let out = '';
     const take = (chunk: Buffer) => {
       out += chunk.toString();
@@ -345,13 +350,19 @@ export function runMigration(
   );
 }
 
+/** A host app's environment: the caller's without the judge's secrets, then the declaration's own values. Exported for tests. */
+export function hostAppEnv(appEnv: Record<string, string>, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return { ...withoutJudgeSecrets(base), ...appEnv };
+}
+
 function startHostApp(planned: Plan, options: EnvOptions, dir: string): number {
   const log = openSync(join(dir, 'app.log'), 'a');
   const command = options.decl.app.command ?? '';
   const child = spawn('sh', ['-c', `exec ${command}`], {
     detached: true,
     stdio: ['ignore', log, log],
-    env: { ...process.env, ...planned.appEnv },
+    // The app is the pull request's code: it never sees the judge's credentials.
+    env: hostAppEnv(planned.appEnv),
   });
   child.unref();
   return child.pid ?? 0;
@@ -591,7 +602,8 @@ export function processName(
   pid: number,
   procRoot = '/proc',
   readComm: (pid: number) => string = (p) =>
-    spawnSync('ps', ['-o', 'comm=', '-p', String(p)], { encoding: 'utf8' }).stdout ?? '',
+    spawnSync('ps', ['-o', 'comm=', '-p', String(p)], { encoding: 'utf8', env: withoutJudgeSecrets(process.env) })
+      .stdout ?? '',
 ): string {
   try {
     const exe = readlinkSync(join(procRoot, String(pid), 'exe')).replace(/ \(deleted\)$/, '');
@@ -631,7 +643,12 @@ function isDescendant(pid: number, ancestor: number): boolean {
   for (let hops = 0; hops < 64 && current > 1; hops++) {
     if (current === ancestor) return true;
     const parent = Number(
-      (spawnSync('ps', ['-o', 'ppid=', '-p', String(current)], { encoding: 'utf8' }).stdout ?? '').trim(),
+      (
+        spawnSync('ps', ['-o', 'ppid=', '-p', String(current)], {
+          encoding: 'utf8',
+          env: withoutJudgeSecrets(process.env),
+        }).stdout ?? ''
+      ).trim(),
     );
     if (!Number.isInteger(parent) || parent <= 0) return false;
     current = parent;

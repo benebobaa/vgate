@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { checkTool } from './doctor.ts';
 import { capture } from './project.ts';
-import { PACKAGE_MANAGER_ENV, stepEnv, type Runtime } from './runtime.ts';
+import { PACKAGE_MANAGER_ENV, stepEnv, toolEnv, withoutJudgeSecrets, type Runtime } from './runtime.ts';
 
 const dirs: string[] = [];
 after(() => dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
@@ -44,5 +44,27 @@ describe('package-manager neutrality', () => {
     } finally {
       process.chdir(here);
     }
+  });
+});
+
+describe('the judge secrets', () => {
+  it('never reach a program vgate starts', () => {
+    const env = {
+      PATH: '/bin',
+      VGATE_SIGNING_KEY: 'k',
+      VGATE_SIGNING_PRIVATE_KEY: 'k',
+      VGATE_RUNNER_KEY: 'k',
+      VGATE_RUNNER_KEY_ID: 'id',
+      VGATE_OIDC_TOKEN: 't',
+      VGATE_FACTORY_TOKEN: 't',
+      VGATE_WEBHOOK_SECRET: 's',
+      VGATE_ALLOW_AUTONOMY: '1',
+      VGATE_SERVER: 'https://vgate.example',
+    };
+    for (const out of [withoutJudgeSecrets(env), toolEnv(env)])
+      assert.deepEqual(
+        Object.keys(out).filter((k) => k.startsWith('VGATE_')),
+        ['VGATE_SERVER'],
+      );
   });
 });

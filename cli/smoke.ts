@@ -18,7 +18,7 @@ import { isReadOnly } from '../framework/http/write-guard.ts';
 import { stackUp } from './doctor.ts';
 import { mergeSummaries, parseJunit, type TestSummary } from './junit.ts';
 import { CLI, EXIT, tail, type Result } from './output.ts';
-import { prepare, stepEnv, type Runtime } from './runtime.ts';
+import { prepare, stepEnv, withoutJudgeSecrets, type Runtime } from './runtime.ts';
 import { runStreamed } from './stack.ts';
 
 export const SMOKE_FILE = 'smoke.json';
@@ -166,7 +166,7 @@ export async function smoke(project: ProjectConfig, runtime: Runtime, options: S
       {
         cwd: runtime.root,
         env: {
-          ...process.env,
+          ...withoutJudgeSecrets(process.env),
           ...stepEnv(project, runtime),
           SERVICE: service,
           TEST_ENV: env,

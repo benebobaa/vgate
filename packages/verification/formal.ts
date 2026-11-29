@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { withoutJudgeSecrets } from './secrets.ts';
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -154,6 +155,8 @@ function defaultExecutor(
 ): { ok: boolean; output: string } {
   const res = spawnSync(cmd, args, {
     cwd,
+    // The specs and their tool configuration come from the repository under judgement.
+    env: withoutJudgeSecrets(process.env),
     encoding: 'utf8',
     shell: false,
     timeout: timeoutMs,

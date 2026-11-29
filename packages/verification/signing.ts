@@ -33,13 +33,17 @@ export interface SignedEnvelope<T = unknown> {
   signature: EvidenceSignature;
 }
 
-/** Deterministic JSON serialization with recursively sorted object keys so signature verification is canonical. */
+/**
+ * Deterministic JSON serialization with recursively sorted object keys so signature verification is canonical. Keys
+ * sort by UTF-16 code unit, never by locale: `localeCompare` orders `schema`/`sha256` differently under a Czech
+ * locale, so a signer and a verifier on different machines would disagree.
+ */
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
   const entries = Object.entries(value as Record<string, unknown>)
     .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => a.localeCompare(b));
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
 }
 

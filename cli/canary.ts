@@ -6,11 +6,13 @@
  * each round can also run the smoke subset (`--smoke`).
  */
 import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
 import { loadService, type CanaryConfig, type ServiceConfig } from '../framework/config.ts';
 import type { ProjectConfig } from '../framework/project.ts';
 import { CLI, EXIT, UsageError, tail, type Result } from './output.ts';
-import type { Runtime } from './runtime.ts';
+import { withoutJudgeSecrets, type Runtime } from './runtime.ts';
 import { smoke } from './smoke.ts';
+import { writeSignedOrPlainJson } from '../packages/verification/signing.ts';
 
 /** `500ms`, `30s`, `10m`, `1h` (or a bare number of seconds) in milliseconds. */
 export function parseDuration(text: string, what: string): number {
@@ -214,7 +216,11 @@ export async function canary(project: ProjectConfig, runtime: Runtime, options: 
   // A rollback runs once, and only on a breach: unreadable metrics say nothing about the version (docs/after-deploy.md).
   let rollback: { command: string; exitCode: number | null; output: string[] } | undefined;
   if (breached && options.onFail) {
-    const run = spawnSync('sh', ['-c', options.onFail], { encoding: 'utf8', timeout: 600_000, env: process.env });
+    const run = spawnSync('sh', ['-c', options.onFail], {
+      encoding: 'utf8',
+      timeout: 600_000,
+      env: withoutJudgeSecrets(process.env),
+    });
     rollback = {
       command: options.onFail,
       exitCode: run.status,
@@ -233,21 +239,24 @@ export async function canary(project: ProjectConfig, runtime: Runtime, options: 
         ? `CANARY UNKNOWN ${service}/${env}: ${unknown}`
         : `CANARY BREACH ${service}/${env}: ${[...last.breaches.map(describe), ...(last.smoke === 'fail' ? ['smoke failed'] : [])].join('; ')}` +
           (rollback ? `; rollback ran (exit ${rollback.exitCode})` : '');
+  const report = {
+    schema: 'vgate.canary/1' as const,
+    service,
+    environment: env,
+    source: cfg.source,
+    verdict,
+    rounds,
+    unknown,
+    rollback,
+  };
+  // The evidence `vgate push` uploads; signed like every other evidence file when a key is configured.
+  writeSignedOrPlainJson(join(project.reportsDir, 'canary.json'), report);
   return {
     command: 'canary',
     ok: verdict === 'healthy',
     exitCode: verdict === 'healthy' ? EXIT.ok : verdict === 'breach' ? EXIT.failed : EXIT.notReady,
     summary,
-    data: {
-      schema: 'vgate.canary/1',
-      service,
-      environment: env,
-      source: cfg.source,
-      verdict,
-      rounds,
-      unknown,
-      rollback,
-    },
+    data: report,
     next: verdict === 'healthy' ? [] : [`${CLI} canary --service ${service} --env ${env}`],
     text: rollback ? [`rollback: ${rollback.command} -> exit ${rollback.exitCode}`, ...rollback.output] : [],
   };

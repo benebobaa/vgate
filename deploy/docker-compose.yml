@@ -1,0 +1,56 @@
+# vgate server, self-hosted: the server (API + dashboard) and Postgres, evidence files on a local volume.
+#
+#   cp .env.example .env     # set VGATE_PUBLIC_URL and POSTGRES_PASSWORD at least
+#   docker compose up -d --build
+#
+# Put it behind your reverse proxy (TLS) and see docs/platform.md for SSO, S3 storage, backups and upgrades.
+name: vgate
+
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: apps/server/Dockerfile
+    image: vgate-server:local
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Optional, so CI can run the file with variables from its own environment instead (pnpm test:docker-smoke).
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      VGATE_DATABASE_URL: postgres://vgate:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/vgate
+      VGATE_PUBLIC_URL: ${VGATE_PUBLIC_URL:-http://localhost:8080}
+      VGATE_STORAGE: ${VGATE_STORAGE:-fs}
+      VGATE_STORAGE_DIR: /data
+    ports:
+      - '${VGATE_BIND:-127.0.0.1}:${VGATE_PORT:-8080}:8080'
+    volumes:
+      - vgate-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+
+  postgres:
+    image: postgres:17.6-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: vgate
+      POSTGRES_USER: vgate
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - vgate-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U vgate -d vgate']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  vgate-data:
+  vgate-db:

@@ -12,3 +12,5 @@ services/node_modules
 services/tsconfig.json
 .remember
 services/package.json
+# The server and dashboard are their own packages, formatted with their own config and ignore files
+apps

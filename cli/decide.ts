@@ -192,6 +192,9 @@ export interface VerifierCheck {
 
 export interface Decision {
   schema: 'vgate.decision/1';
+  /** When the decision was made (what `vgate push` dates the evidence by). */
+  startedAt?: string;
+  durationMs?: number;
   decision: DecisionKind;
   reasons: string[];
   base: string;
@@ -1230,6 +1233,7 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
     throw new UsageError(
       `Pass --evidence <dir>: where the gate and guard reports are, e.g. ${CLI} decide --base origin/main --evidence reports`,
     );
+  const decideStarted = new Date();
   const evidenceDir = resolve(options.evidence);
   if (!existsSync(evidenceDir)) throw new UsageError(`No evidence directory at ${evidenceDir}`);
   const jsonFile = join(project.reportsDir, 'decision.json');
@@ -1464,6 +1468,8 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
 
   const result: Decision = {
     schema: 'vgate.decision/1',
+    startedAt: decideStarted.toISOString(),
+    durationMs: Date.now() - decideStarted.getTime(),
     decision,
     reasons,
     base: change.base,

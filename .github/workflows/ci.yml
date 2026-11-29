@@ -105,6 +105,70 @@ jobs:
           "$bin/vgate" gate --service api --steps selftest,typecheck,lint --json | jq -e '.data.verdict == "pass"'
       - run: pnpm exec tsx scripts/release.ts --dry-run
 
+  server:
+    name: platform server
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/server
+    steps:
+      - uses: actions/checkout@v7
+      # The server runs on Bun (Bun.serve, Bun.sql, Bun.s3, Bun.password); Node only runs the locale check of the
+      # audit hash's canonical JSON (Bun's ICU ignores LANG), skipped when absent.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: bun install --frozen-lockfile
+      - run: bun run lint
+      # Integration tests against a real Postgres in Docker (test/preload.ts), one database per test file.
+      - run: bun run test
+      - run: bun run build
+      # The self-hosted image as deploy/docker-compose.yml runs it (read-only root, no capabilities): ready, sign-in,
+      # a signed push, the audit chain.
+      - run: bun run test:docker-smoke
+
+  dashboard:
+    name: platform dashboard
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/dashboard
+    steps:
+      - uses: actions/checkout@v7
+      # Bun runs the toolchain (install, typecheck, lint, unit tests, build); Node runs Playwright and the CLI.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: bun install --frozen-lockfile
+      - run: bun run check:api
+      - run: bun run typecheck
+      - run: bun run lint
+      - run: bun run format:check
+      - run: bun run test
+      - run: bun run build
+      - run: bunx playwright install --with-deps chromium
+      - run: bun run e2e
+      # The whole story against the real server (Bun), Postgres (Docker) and the real CLI (Node): setup, a runner
+      # enrolled and pushing signed evidence, sign-off, a manual result its uploader cannot approve, webhooks, the
+      # audit chain, the language saved on the account.
+      - run: bun install --frozen-lockfile
+        working-directory: apps/server
+      - run: corepack enable pnpm && pnpm install --frozen-lockfile
+        working-directory: .
+      - run: bun run e2e:real
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: dashboard-e2e
+          path: apps/dashboard/test-results/
+          retention-days: 14
+
   secrets:
     name: secret scan
     runs-on: ubuntu-latest

@@ -1,0 +1,713 @@
+/**
+ * Evidence bundles (docs/architecture-platform.md, "Upload protocol"): pending bundles, content-addressed blobs, and
+ * the step that turns a complete bundle into a run. The server never computes a verdict; it only refuses to show a
+ * better one than the evidence itself states (crossCheck).
+ */
+import { createHash, randomUUID } from 'node:crypto';
+import { createWriteStream } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { outcomeOf, type BundleManifest, type Outcome } from '../../../packages/schema/bundle.ts';
+import { canonicalJson } from '../../../packages/verification/signing.ts';
+import { appendAudit, type Actor } from './audit.ts';
+import { createPool, LOCKS, transaction, type Db, type Queryable, type Tx } from './db.ts';
+import { badRequest, conflict, HttpError, tooLarge, unprocessable } from './errors.ts';
+import type { Notifier, NotificationPayload } from './notify.ts';
+import { blobKey, type Storage } from './storage.ts';
+import { Semaphore } from './http.ts';
+import { log } from './log.ts';
+
+export const OUTCOME_RANK: Record<Outcome, number> = { passed: 0, neutral: 1, attention: 2, failed: 3 };
+export const worse = (a: Outcome, b: Outcome): Outcome => (OUTCOME_RANK[b] > OUTCOME_RANK[a] ? b : a);
+
+/** Where each vgate evidence document keeps its own verdict word. Other document schemas carry none. */
+const VERDICT_FIELD: Record<string, 'verdict' | 'decision'> = {
+  'vgate.verdict/1': 'verdict',
+  'vgate.resources/1': 'verdict',
+  'vgate.mutation/1': 'verdict',
+  'vgate.migrations/1': 'verdict',
+  'vgate.canary/1': 'verdict',
+  'vgate.guard/1': 'decision',
+  'vgate.decision/1': 'decision',
+};
+
+/** A document's own verdict word, or null when its schema carries none. */
+export function documentVerdict(schema: string, payload: unknown): string | null {
+  const field = VERDICT_FIELD[schema];
+  if (!field || typeof payload !== 'object' || payload === null) return null;
+  const value = (payload as Record<string, unknown>)[field];
+  if (typeof value === 'string') return value;
+  // Nested shapes (`{verdict: {verdict: 'fail'}}`) are read the same way.
+  if (typeof value === 'object' && value !== null) {
+    const inner = (value as Record<string, unknown>)[field];
+    if (typeof inner === 'string') return inner;
+  }
+  return null;
+}
+
+/** A parsed document: its payload when it is a `{payload, signature}` envelope, else the object itself. */
+export function unwrapDocument(value: unknown): unknown {
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    'payload' in value &&
+    'signature' in value &&
+    typeof (value as { signature: unknown }).signature === 'object'
+  )
+    return (value as { payload: unknown }).payload;
+  return value;
+}
+
+export interface ParsedDocument {
+  path: string;
+  /** The schema the manifest declared for it. */
+  schema: string;
+  /** The parsed payload; undefined when the bytes are not JSON. */
+  payload: unknown;
+}
+
+/**
+ * Cross-checks a manifest against its documents. The run's outcome is the worst of the manifest's claim, its own
+ * verdict word, and every document's verdict: a manifest can never make evidence look better than it is.
+ */
+export function crossCheck(
+  manifest: Pick<BundleManifest, 'outcome' | 'verdict' | 'kind'>,
+  documents: ParsedDocument[],
+): { outcome: Outcome; problems: string[] } {
+  const problems: string[] = [];
+  let outcome: Outcome = manifest.outcome;
+  if (manifest.kind !== 'manual') {
+    const own = outcomeOf(manifest.verdict);
+    if (OUTCOME_RANK[own] > OUTCOME_RANK[manifest.outcome]) {
+      problems.push(
+        `The manifest says ${manifest.outcome}, but its own verdict ${JSON.stringify(manifest.verdict)} means ${own}.`,
+      );
+      outcome = worse(outcome, own);
+    }
+  }
+  for (const doc of documents) {
+    if (doc.payload === undefined) {
+      problems.push(`${doc.path} is not valid JSON.`);
+      // Evidence that should carry a verdict but cannot be read is never a pass.
+      if (VERDICT_FIELD[doc.schema]) outcome = worse(outcome, 'attention');
+      continue;
+    }
+    const declared = (doc.payload as Record<string, unknown> | null)?.schema;
+    if (typeof declared === 'string' && declared !== doc.schema)
+      problems.push(`${doc.path} is declared as ${doc.schema} but says it is ${declared}.`);
+    const schema = typeof declared === 'string' ? declared : doc.schema;
+    const word = documentVerdict(schema, doc.payload);
+    if (word === null) continue;
+    const said = outcomeOf(word);
+    if (OUTCOME_RANK[said] > OUTCOME_RANK[manifest.outcome]) {
+      problems.push(`${doc.path} says ${JSON.stringify(word)} (${said}), but the manifest says ${manifest.outcome}.`);
+      outcome = worse(outcome, said);
+    }
+  }
+  return { outcome, problems };
+}
+
+export interface BundleState {
+  bundleId: string;
+  state: 'pending' | 'complete';
+  missing: string[];
+  runId: string | null;
+}
+
+/**
+ * Whether a listed hash (`bb`, of bundle `b`) is proven for the bundle's project: its bytes were uploaded to this
+ * bundle, or a completed run of the same project already holds it at the size this manifest lists. Global presence
+ * in storage never counts.
+ */
+export const PROVEN = `(bb.received_at IS NOT NULL OR EXISTS (
+    SELECT 1 FROM run_files f JOIN runs r ON r.id = f.run_id WHERE f.sha256 = bb.sha256 AND f.size = bb.size AND r.project_id = b.project_id))`;
+
+export async function bundleState(db: Queryable, bundleId: string): Promise<BundleState> {
+  const { rows } = await db.query(
+    `SELECT b.state, r.id AS run_id,
+            coalesce((SELECT array_agg(bb.sha256 ORDER BY bb.sha256) FROM bundle_blobs bb
+                       WHERE bb.bundle_id = b.id AND NOT ${PROVEN}),
+                     '{}') AS missing
+       FROM bundles b LEFT JOIN runs r ON r.bundle_id = b.id WHERE b.id = $1`,
+    [bundleId],
+  );
+  const row = rows[0];
+  return {
+    bundleId,
+    state: row.state,
+    missing: row.state === 'complete' ? [] : row.missing,
+    runId: row.run_id ?? null,
+  };
+}
+
+export interface NewBundle {
+  manifest: BundleManifest;
+  projectId: string;
+  signature: unknown | null;
+  runnerId: string | null;
+  uploaderId: string | null;
+}
+
+/** What the server parses per bundle: bounded, so a manifest cannot make it hold gigabytes of JSON. */
+export const DOCUMENT_LIMITS = {
+  maxDocuments: 64,
+  maxTotalBytes: 32 * 1024 * 1024,
+  /** Documents up to this size are kept parsed for RunDetail; larger ones are read through the file URL. */
+  inlineBytes: 256 * 1024,
+} as const;
+
+/** Problems with a manifest's documents beyond validateManifest's (422). */
+export function documentProblems(m: BundleManifest): string[] {
+  const problems: string[] = [];
+  if (m.documents.length > DOCUMENT_LIMITS.maxDocuments)
+    problems.push(`a bundle holds at most ${DOCUMENT_LIMITS.maxDocuments} documents`);
+  const total = m.documents.reduce((sum, d) => sum + d.size, 0);
+  if (total > DOCUMENT_LIMITS.maxTotalBytes)
+    problems.push(`a bundle's documents total at most ${DOCUMENT_LIMITS.maxTotalBytes} bytes`);
+  const seen = new Map<string, string>();
+  for (const d of m.documents) {
+    const other = seen.get(d.sha256);
+    if (other) problems.push(`documents ${other} and ${d.path} are the same file; list it once`);
+    else seen.set(d.sha256, d.path);
+  }
+  return problems;
+}
+
+/** Stored bytes a project's bundles and runs reference (each blob once). */
+export async function projectUsage(db: Queryable, projectId: string): Promise<number> {
+  const { rows } = await db.query(
+    `SELECT coalesce(sum(size), 0)::float8 AS bytes FROM (
+       SELECT DISTINCT ON (bb.sha256) bb.size FROM bundle_blobs bb JOIN bundles b ON b.id = bb.bundle_id
+        WHERE b.project_id = $1) s`,
+    [projectId],
+  );
+  return Number(rows[0].bytes);
+}
+
+/**
+ * Stores a pending bundle, or recognises the same one again. Returns whether it was created. A new bundle must fit
+ * the project's storage quota (413) and its origin's limit of pending bundles (429).
+ */
+export async function createBundle(
+  db: Db,
+  input: NewBundle,
+  limits: { projectQuotaBytes: number; maxPendingBundles: number },
+  actor: Actor,
+): Promise<{ created: boolean; state: BundleState }> {
+  const canonical = canonicalJson(input.manifest);
+  return transaction(db, async (tx) => {
+    const inserted = await tx.query(
+      `INSERT INTO bundles (id, project_id, manifest, manifest_canonical, signature, runner_id, uploader_id)
+       VALUES ($1, $2, $3::text::jsonb, $4, $5::text::jsonb, $6, $7) ON CONFLICT (id) DO NOTHING RETURNING id`,
+      [
+        input.manifest.id,
+        input.projectId,
+        canonical,
+        canonical,
+        input.signature === null ? null : JSON.stringify(input.signature),
+        input.runnerId,
+        input.uploaderId,
+      ],
+    );
+    if (inserted.rows.length === 0) {
+      const existing = (
+        await tx.query('SELECT manifest_canonical, project_id, uploader_id FROM bundles WHERE id = $1 FOR UPDATE', [
+          input.manifest.id,
+        ])
+      ).rows[0];
+      const same =
+        existing.manifest_canonical === canonical &&
+        existing.project_id === input.projectId &&
+        (existing.uploader_id ?? null) === input.uploaderId;
+      if (!same) throw conflict('A different bundle with this id already exists.');
+      return { created: false, state: await bundleState(tx, input.manifest.id) };
+    }
+    // One origin's pending bundles, counted under a lock per origin so parallel pushes cannot overshoot.
+    const origin = input.runnerId ? `runner:${input.runnerId}` : `user:${input.uploaderId}`;
+    await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`pending:${origin}`]);
+    const pending = await tx.query(
+      `SELECT count(*)::int AS n FROM bundles
+        WHERE state = 'pending' AND id <> $1 AND (runner_id = $2 OR uploader_id = $3)`,
+      [input.manifest.id, input.runnerId, input.uploaderId],
+    );
+    if (pending.rows[0].n >= limits.maxPendingBundles)
+      throw new HttpError(
+        'rate_limited',
+        `${pending.rows[0].n} bundles are still pending; complete them (or wait 24 hours for them to expire) first.`,
+      );
+    const sizes = new Map<string, number>();
+    for (const file of [...input.manifest.documents, ...input.manifest.artifacts])
+      sizes.set(file.sha256, Math.max(sizes.get(file.sha256) ?? 0, file.size));
+    if (limits.projectQuotaBytes > 0) {
+      await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`quota:${input.projectId}`]);
+      const { rows } = await tx.query(
+        `SELECT DISTINCT bb.sha256 FROM bundle_blobs bb JOIN bundles b ON b.id = bb.bundle_id
+          WHERE b.project_id = $1 AND bb.sha256 = ANY($2::text[])`,
+        [input.projectId, [...sizes.keys()]],
+      );
+      const known = new Set(rows.map((r) => r.sha256 as string));
+      const adding = [...sizes].filter(([sha]) => !known.has(sha)).reduce((sum, [, size]) => sum + size, 0);
+      const used = await projectUsage(tx, input.projectId);
+      if (used + adding > limits.projectQuotaBytes)
+        throw new HttpError(
+          'too_large',
+          `This bundle would take the project to ${used + adding} stored bytes, over its quota of ${limits.projectQuotaBytes}.`,
+        );
+    }
+    if (sizes.size > 0)
+      await tx.query(
+        `INSERT INTO bundle_blobs (bundle_id, sha256, size)
+         SELECT $1, f.sha256, f.size FROM jsonb_to_recordset($2::text::jsonb) AS f(sha256 text, size bigint)`,
+        [input.manifest.id, JSON.stringify([...sizes].map(([sha256, size]) => ({ sha256, size })))],
+      );
+    const m = input.manifest;
+    await appendAudit(tx, {
+      projectId: input.projectId,
+      actor,
+      action: 'bundle.created',
+      target: `bundle:${m.id}`,
+      details: {
+        kind: m.kind,
+        stage: m.stage,
+        files: m.documents.length + m.artifacts.length,
+        bytes: [...m.documents, ...m.artifacts].reduce((sum, f) => sum + f.size, 0),
+      },
+    });
+    return { created: true, state: await bundleState(tx, input.manifest.id) };
+  });
+}
+
+/**
+ * Streams one upload to a temp file while hashing it, then moves it into content-addressed storage. Refuses bytes
+ * beyond `expectedSize` (413) and any size or hash mismatch (400).
+ */
+/** Whether a listed hash is already proven for this bundle (see PROVEN). */
+export async function blobProven(db: Queryable, bundleId: string, sha256: string): Promise<boolean> {
+  const { rows } = await db.query(
+    `SELECT ${PROVEN} AS proven FROM bundle_blobs bb JOIN bundles b ON b.id = bb.bundle_id
+      WHERE bb.bundle_id = $1 AND bb.sha256 = $2`,
+    [bundleId, sha256],
+  );
+  return rows[0]?.proven === true;
+}
+
+/** Thrown inside a transaction that could not take a lock without waiting; the caller retries after it ends. */
+class Busy extends Error {}
+
+/**
+ * Runs `fn` in a short transaction holding the per-blob lock, without ever waiting on a lock while holding a pooled
+ * connection: the lock is only tried; on contention the transaction ends and is retried after a backoff (503 after
+ * about ten seconds).
+ */
+async function withBlobLock<T>(db: Db, sha256: string, fn: (tx: Tx) => Promise<T>): Promise<T> {
+  let wait = 20;
+  for (let elapsed = 0; elapsed < 10_000; elapsed += wait, wait = Math.min(wait * 2, 1000)) {
+    try {
+      return await transaction(db, async (tx) => {
+        const { rows } = await tx.query('SELECT pg_try_advisory_xact_lock(hashtext($1)) AS ok', [`blob:${sha256}`]);
+        if (rows[0].ok !== true) throw new Busy();
+        return fn(tx);
+      });
+    } catch (error) {
+      if (!(error instanceof Busy)) throw error;
+    }
+    await Bun.sleep(wait);
+  }
+  throw new HttpError('unavailable', 'That file is being cleaned up; retry in a few seconds.');
+}
+
+/** How long a blob upload may take: a minute plus 256 KiB/s for the listed size. */
+export const blobDeadlineMs = (size: number): number => 60_000 + Math.ceil(size / (256 * 1024)) * 1000;
+
+/**
+ * Receives one listed blob for a bundle: always streams and hashes the bytes (proof of possession) to a temp file with
+ * no database connection held, then, when the content-addressed store lacks them, pins the hash (so the collector
+ * leaves it alone), stores the object, and records it and the receipt in a second short transaction.
+ */
+export async function receiveBlob(
+  db: Db,
+  storage: Storage,
+  bundleId: string,
+  sha256: string,
+  expectedSize: number,
+  body: ReadableStream<Uint8Array> | null,
+  deadlineMs = blobDeadlineMs(expectedSize),
+): Promise<void> {
+  const temp = join(await storage.tempDir(), `${sha256}.${randomUUID()}.part`);
+  const hash = createHash('sha256');
+  let size = 0;
+  const meter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      size += chunk.length;
+      if (size > expectedSize)
+        return callback(tooLarge(`The blob is larger than the ${expectedSize} bytes the manifest lists.`));
+      hash.update(chunk);
+      callback(null, chunk);
+    },
+  });
+  const signal = AbortSignal.timeout(deadlineMs);
+  try {
+    const source = body ? Readable.fromWeb(body as never) : Readable.from([]);
+    try {
+      await pipeline(source, meter, createWriteStream(temp, { flags: 'wx' }), { signal });
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      if (signal.aborted) throw new HttpError('request_timeout', `The blob did not arrive within ${deadlineMs} ms.`);
+      throw badRequest('The upload was interrupted.');
+    }
+    if (size !== expectedSize) throw badRequest(`The blob is ${size} bytes; the manifest lists ${expectedSize}.`);
+    if (hash.digest('hex') !== sha256) throw badRequest('The bytes do not hash to the SHA-256 in the URL.');
+    const receipt = (tx: Tx) =>
+      tx.query('UPDATE bundle_blobs SET received_at = now() WHERE bundle_id = $1 AND sha256 = $2', [bundleId, sha256]);
+    const stored = await withBlobLock(db, sha256, async (tx) => {
+      const { rows } = await tx.query('SELECT 1 FROM blobs WHERE sha256 = $1', [sha256]);
+      if (rows.length > 0) {
+        // Already stored (by any project): the bytes proved possession; keep the one copy.
+        await receipt(tx);
+        return true;
+      }
+      await tx.query(
+        `INSERT INTO blob_pins (sha256, pinned_until) VALUES ($1, now() + interval '1 hour')
+         ON CONFLICT (sha256) DO UPDATE SET pinned_until = EXCLUDED.pinned_until`,
+        [sha256],
+      );
+      await tx.query('DELETE FROM blob_tombstones WHERE sha256 = $1', [sha256]);
+      return false;
+    });
+    if (stored) return;
+    await storage.putFile(blobKey(sha256), temp, size);
+    await withBlobLock(db, sha256, async (tx) => {
+      await tx.query(
+        `INSERT INTO blobs (sha256, size, storage_key) VALUES ($1, $2, $3) ON CONFLICT (sha256) DO NOTHING`,
+        [sha256, size, blobKey(sha256)],
+      );
+      await tx.query('DELETE FROM blob_pins WHERE sha256 = $1', [sha256]);
+      await receipt(tx);
+    });
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    log('error', 'blob upload failed', { sha256, error: (error as Error).message });
+    throw new HttpError('unavailable', 'The upload could not be stored; retry.');
+  } finally {
+    await rm(temp, { force: true });
+  }
+}
+
+interface BundleRow {
+  id: string;
+  project_id: string;
+  manifest: BundleManifest;
+  signature: { keyId?: string; signedAt?: string } | null;
+  runner_id: string | null;
+  uploader_id: string | null;
+  state: 'pending' | 'complete';
+}
+
+/**
+ * Step 3: a pending bundle whose blobs are all present becomes a run, in one transaction with its files, the audit
+ * entry and the notifications.
+ */
+export async function completeBundle(
+  db: Db,
+  storage: Storage,
+  notifier: Notifier,
+  publicUrl: string,
+  bundle: BundleRow,
+  actor: Actor,
+): Promise<BundleState> {
+  if (bundle.state === 'complete') return bundleState(db, bundle.id);
+  const state = await bundleState(db, bundle.id);
+  if (state.missing.length > 0)
+    throw conflict(`${state.missing.length} blob(s) are still missing; upload them first.`, state.missing.slice(0, 50));
+  const manifest = bundle.manifest;
+  // Every entry, not only the largest listing of a hash, must match the stored size.
+  const files = [...manifest.documents, ...manifest.artifacts];
+  const stored = new Map<string, number>(
+    (
+      await db.query('SELECT sha256, size FROM blobs WHERE sha256 = ANY($1)', [
+        [...new Set(files.map((f) => f.sha256))],
+      ])
+    ).rows.map((r) => [r.sha256 as string, Number(r.size)]),
+  );
+  const wrong = files.filter((f) => Number(stored.get(f.sha256)) !== f.size);
+  if (wrong.length > 0)
+    throw unprocessable(
+      'Some files are a different size than the manifest says.',
+      wrong.slice(0, 50).map((f) => `${f.path}: ${stored.get(f.sha256)} bytes, not ${f.size}`),
+    );
+
+  // Read and parse the documents before taking any lock (S3 reads can be slow): one at a time, each distinct file
+  // once, keeping only what the verdict check needs plus small documents whole. A few completions at once at most.
+  const problemsBefore = documentProblems(manifest);
+  if (problemsBefore.length > 0) throw unprocessable('The manifest is not valid.', problemsBefore);
+  const release = manifest.documents.length > 0 ? DOCUMENT_SLOTS.tryAcquire() : () => undefined;
+  if (!release) throw new HttpError('rate_limited', 'The server is checking other bundles; retry in a few seconds.');
+  const documents: (ParsedDocument & { parsed: unknown; truncated: boolean })[] = [];
+  try {
+    for (const doc of manifest.documents) documents.push(await readDocument(storage, bundle.id, doc));
+  } finally {
+    release();
+  }
+  const { outcome, problems } = crossCheck(manifest, documents);
+
+  return transaction(db, async (tx) => {
+    const locked = (await tx.query('SELECT state FROM bundles WHERE id = $1 FOR UPDATE', [bundle.id])).rows[0];
+    if (locked.state === 'complete') return bundleState(tx, bundle.id);
+    // The blobs were checked before the lock; check again under it (the garbage collector may have run).
+    const stillMissing = (await bundleState(tx, bundle.id)).missing;
+    if (stillMissing.length > 0) throw conflict('Some blobs disappeared; upload them again.', stillMissing);
+    if (bundle.runner_id) {
+      const runner = (await tx.query('SELECT revoked_at FROM runners WHERE id = $1', [bundle.runner_id])).rows[0];
+      if (runner?.revoked_at) throw conflict('The runner that signed this bundle has been revoked.');
+    }
+    const runId = await insertRun(tx, bundle, outcome, problems, documents);
+    await tx.query(`UPDATE bundles SET state = 'complete', completed_at = now() WHERE id = $1`, [bundle.id]);
+    await appendAudit(tx, {
+      projectId: bundle.project_id,
+      actor,
+      action: 'run.created',
+      target: `run:${runId}`,
+      details: {
+        bundleId: bundle.id,
+        kind: manifest.kind,
+        stage: manifest.stage,
+        service: manifest.service ?? null,
+        outcome,
+        claimedOutcome: manifest.outcome,
+        commit: manifest.commit.sha,
+        files: manifest.documents.length + manifest.artifacts.length,
+        consistency: problems.length,
+      },
+    });
+    if (outcome !== 'neutral') {
+      const project = (await tx.query('SELECT slug, name FROM projects WHERE id = $1', [bundle.project_id])).rows[0];
+      await notifier.enqueue(tx, bundle.project_id, {
+        event: `run.${outcome}` as NotificationPayload['event'],
+        project: { slug: project.slug, name: project.name },
+        run: runPayload(runId, manifest, outcome),
+        url: `${publicUrl}/projects/${project.slug}/runs/${runId}`,
+        at: new Date().toISOString(),
+      });
+    }
+    return bundleState(tx, bundle.id);
+  });
+}
+
+/** Completions parsing documents at once (each holds up to 16 MB of JSON while it parses). */
+export const DOCUMENT_SLOTS = new Semaphore(2);
+
+/** Reads one document: its verdict summary always, its whole parsed JSON only when small. */
+async function readDocument(
+  storage: Storage,
+  bundleId: string,
+  doc: BundleManifest['documents'][number],
+): Promise<ParsedDocument & { parsed: unknown; truncated: boolean }> {
+  let payload: unknown;
+  try {
+    // The stored size was checked against the manifest (at most 16 MB per document, 32 MB per bundle).
+    const text = await storage.readText(blobKey(doc.sha256));
+    payload = unwrapDocument(JSON.parse(text));
+  } catch (error) {
+    log('warn', 'document could not be parsed', { bundle: bundleId, path: doc.path, error: (error as Error).message });
+    return { path: doc.path, schema: doc.schema, payload: undefined, parsed: null, truncated: false };
+  }
+  if (doc.size <= DOCUMENT_LIMITS.inlineBytes)
+    return { path: doc.path, schema: doc.schema, payload, parsed: payload, truncated: false };
+  // Large: keep only the fields the verdict check reads.
+  const p = (typeof payload === 'object' && payload !== null ? payload : {}) as Record<string, unknown>;
+  const summary: Record<string, unknown> = {};
+  for (const key of ['schema', 'verdict', 'decision']) {
+    const value = p[key];
+    if (typeof value === 'string') summary[key] = value;
+    else if (typeof value === 'object' && value !== null) {
+      const inner = (value as Record<string, unknown>)[key];
+      if (typeof inner === 'string') summary[key] = { [key]: inner };
+    }
+  }
+  return { path: doc.path, schema: doc.schema, payload: summary, parsed: null, truncated: true };
+}
+
+export function runPayload(runId: string, m: BundleManifest, outcome: Outcome): NotificationPayload['run'] {
+  return {
+    id: runId,
+    title: m.title,
+    outcome,
+    verdict: m.verdict,
+    kind: m.kind,
+    stage: m.stage,
+    service: m.service ?? null,
+    commit: m.commit.sha,
+    branch: m.commit.branch ?? null,
+    summary: m.summary,
+    manual: m.kind === 'manual',
+  };
+}
+
+async function insertRun(
+  tx: Tx,
+  bundle: BundleRow,
+  outcome: Outcome,
+  problems: string[],
+  documents: { path: string; parsed: unknown; truncated: boolean }[],
+): Promise<string> {
+  const m = bundle.manifest;
+  const screenshots = m.artifacts.filter((a) => a.kind === 'screenshot').length;
+  const { rows } = await tx.query(
+    `INSERT INTO runs (bundle_id, project_id, service, stage, kind, title, outcome, claimed_outcome, verdict, summary,
+                       commit_sha, branch, commit_dirty, pr_number, pr_url, ci, build_digest, started_at, finished_at,
+                       vgate_version, runner_id, uploader_id, consistency, screenshots)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::text::jsonb, $17, $18, $19, $20, $21,
+             $22, $23::text::jsonb, $24)
+     RETURNING id`,
+    [
+      bundle.id,
+      bundle.project_id,
+      m.service ?? null,
+      m.stage,
+      m.kind,
+      m.title,
+      outcome,
+      m.outcome,
+      m.verdict,
+      m.summary,
+      m.commit.sha,
+      m.commit.branch ?? null,
+      m.commit.dirty,
+      m.pullRequest?.number ?? null,
+      m.pullRequest?.url ?? null,
+      m.ci ? JSON.stringify(m.ci) : null,
+      m.build?.digest ?? null,
+      m.startedAt,
+      m.finishedAt,
+      m.vgateVersion,
+      bundle.runner_id,
+      bundle.uploader_id,
+      JSON.stringify(problems),
+      screenshots,
+    ],
+  );
+  const runId = rows[0].id as string;
+  const byPath = new Map(documents.map((d) => [d.path, d]));
+  const files = [
+    ...m.documents.map((d) => ({ ...d, role: 'document', kind: null, test: null })),
+    ...m.artifacts.map((a) => ({ ...a, role: 'artifact', schema: null, test: a.test ?? null })),
+  ];
+  await tx.query(
+    `INSERT INTO run_files (run_id, path, sha256, size, media_type, role, kind, schema, test, parsed,
+                            document_truncated, ord)
+     SELECT $1, f.path, f.sha256, f.size, f.media_type, f.role, f.kind, f.schema, f.test, f.parsed,
+            coalesce(f.truncated, false), f.ord
+       FROM jsonb_to_recordset($2::text::jsonb) AS f(path text, sha256 text, size bigint, media_type text, role text,
+                                                     kind text, schema text, test text, parsed jsonb,
+                                                     truncated boolean, ord int)`,
+    [
+      runId,
+      JSON.stringify(
+        files.map((f, ord) => ({
+          path: f.path,
+          sha256: f.sha256,
+          size: f.size,
+          media_type: f.mediaType,
+          role: f.role,
+          kind: f.kind,
+          schema: f.schema,
+          test: f.test,
+          parsed: f.role === 'document' ? (byPath.get(f.path)?.parsed ?? null) : null,
+          truncated: f.role === 'document' ? (byPath.get(f.path)?.truncated ?? false) : false,
+          ord,
+        })),
+      ),
+    ],
+  );
+  return runId;
+}
+
+export type { BundleRow };
+
+/**
+ * Discards pending bundles older than 24 hours and blobs nothing references any more (no run file, no bundle, no pin
+ * of an upload in progress), on the collector's own connection, never a pooled one.
+ *
+ * 1. One transaction moves the unreferenced rows to `blob_tombstones` and commits: from then on nothing points at
+ *    those objects, so a crash later leaves only orphan objects, never a row without its object.
+ * 2. Each tombstone's object is deleted outside any transaction, under that blob's lock (held at session level on
+ *    the collector's connection), and only if no upload re-pinned or re-stored it meanwhile; then the tombstone goes.
+ *    A tombstone left by a crash is simply swept on the next pass.
+ */
+export async function collectGarbage(
+  storage: Storage,
+  databaseUrl: string,
+  olderThanHours = 24,
+): Promise<{ bundles: number; blobs: number }> {
+  const own = createPool(databaseUrl, 1);
+  try {
+    const marked = await transaction(own, async (tx) => {
+      const { rows } = await tx.query('SELECT pg_try_advisory_xact_lock($1) AS ok', [LOCKS.blobGc]);
+      if (rows[0].ok !== true) return null; // another replica is collecting
+      const bundles = await tx.query(
+        `DELETE FROM bundles WHERE state = 'pending' AND created_at < now() - make_interval(hours => $1) RETURNING id`,
+        [olderThanHours],
+      );
+      await tx.query('DELETE FROM blob_pins WHERE pinned_until < now()');
+      await tx.query(
+        `WITH gone AS (
+           DELETE FROM blobs b
+            WHERE NOT EXISTS (SELECT 1 FROM run_files f WHERE f.sha256 = b.sha256)
+              AND NOT EXISTS (SELECT 1 FROM bundle_blobs bb WHERE bb.sha256 = b.sha256)
+              AND NOT EXISTS (SELECT 1 FROM blob_pins p WHERE p.sha256 = b.sha256)
+            RETURNING sha256, storage_key)
+         INSERT INTO blob_tombstones (sha256, storage_key) SELECT sha256, storage_key FROM gone
+         ON CONFLICT (sha256) DO NOTHING`,
+      );
+      return bundles.rowCount;
+    });
+    if (marked === null) return { bundles: 0, blobs: 0 };
+    let blobs = 0;
+    const { rows: tombstones } = await own.query('SELECT sha256, storage_key FROM blob_tombstones LIMIT 5000');
+    const conn = await own.sql.reserve();
+    try {
+      for (const t of tombstones) {
+        await conn.unsafe('SELECT pg_advisory_lock(hashtext($1))', [`blob:${t.sha256}`]);
+        try {
+          const [live] = (await conn.unsafe(
+            `SELECT EXISTS (SELECT 1 FROM blobs WHERE sha256 = $1)
+                 OR EXISTS (SELECT 1 FROM blob_pins WHERE sha256 = $1 AND pinned_until > now()) AS live`,
+            [t.sha256],
+          )) as { live: boolean }[];
+          if (!live.live) {
+            try {
+              await storage.delete(t.storage_key);
+              blobs++;
+            } catch (error) {
+              log('warn', 'blob delete failed; retried next pass', {
+                key: t.storage_key,
+                error: (error as Error).message,
+              });
+              continue;
+            }
+          }
+          await conn.unsafe('DELETE FROM blob_tombstones WHERE sha256 = $1', [t.sha256]);
+        } finally {
+          await conn.unsafe('SELECT pg_advisory_unlock(hashtext($1))', [`blob:${t.sha256}`]);
+        }
+      }
+    } finally {
+      conn.release();
+    }
+    const result = { bundles: marked, blobs };
+    if (result.bundles || result.blobs) log('info', 'garbage collected', result);
+    return result;
+  } finally {
+    await own.end();
+  }
+}
+
+/** Deletes expired sessions, old sign-in failures and abandoned OIDC requests. */
+export async function purgeExpired(db: Db): Promise<void> {
+  await db.query('DELETE FROM sessions WHERE expires_at < now()');
+  await db.query(`DELETE FROM rate_counters WHERE window_start < now() - interval '1 day'`);
+  await db.query(`DELETE FROM oidc_states WHERE created_at < now() - interval '1 hour'`);
+}

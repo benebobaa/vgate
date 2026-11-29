@@ -1,0 +1,130 @@
+/** Every endpoint the dashboard uses, typed from the contract (src/api/schema.ts). */
+import { request } from './client.ts';
+import type {
+  Approval,
+  ApprovalRequest,
+  AuditHead,
+  AuditPage,
+  AuditVerify,
+  AuditVerifyQuery,
+  BundleManifest,
+  BundleState,
+  ChangePasswordRequest,
+  CreateProjectRequest,
+  CreateUserRequest,
+  EnrollmentToken,
+  IssuedToken,
+  Facets,
+  LoginRequest,
+  Me,
+  Member,
+  NotificationRule,
+  NotificationRuleInput,
+  OidcConfig,
+  Project,
+  ProjectRole,
+  ResetPasswordRequest,
+  RunDetail,
+  RunFilters,
+  RunPage,
+  Runner,
+  SetupRequest,
+  SetupState,
+  Stats,
+  UpdateProfileRequest,
+  UpdateUserRequest,
+  User,
+  UsersList,
+} from './types.ts';
+
+const seg = encodeURIComponent;
+
+export const api = {
+  // auth
+  me: () => request<Me>('/auth/me'),
+  setupState: () => request<SetupState>('/auth/setup'),
+  updateProfile: (body: UpdateProfileRequest) => request<Me>('/auth/profile', { method: 'PATCH', json: body }),
+  setup: (body: SetupRequest) => request<Me>('/auth/setup', { method: 'POST', json: body }),
+  login: (body: LoginRequest) => request<Me>('/auth/login', { method: 'POST', json: body }),
+  logout: () => request<void>('/auth/logout', { method: 'POST' }),
+  changePassword: (body: ChangePasswordRequest) => request<void>('/auth/password', { method: 'POST', json: body }),
+  oidc: () => request<OidcConfig>('/auth/oidc'),
+
+  // users
+  users: () => request<UsersList>('/users'),
+  userByEmail: (email: string) => request<UsersList>('/users', { query: { email } }),
+  createUser: (body: CreateUserRequest) => request<User>('/users', { method: 'POST', json: body }),
+  resetPassword: (id: string, body: ResetPasswordRequest) =>
+    request<User>(`/users/${seg(id)}/password`, { method: 'POST', json: body }),
+  updateUser: (id: string, body: UpdateUserRequest) =>
+    request<User>(`/users/${seg(id)}`, { method: 'PATCH', json: body }),
+
+  // projects
+  projects: () => request<{ items: Project[] }>('/projects'),
+  project: (slug: string) => request<Project>(`/projects/${seg(slug)}`),
+  createProject: (body: CreateProjectRequest) => request<Project>('/projects', { method: 'POST', json: body }),
+  facets: (slug: string) => request<Facets>(`/projects/${seg(slug)}/facets`),
+  members: (slug: string) => request<{ items: Member[] }>(`/projects/${seg(slug)}/members`),
+  setMember: (slug: string, userId: string, role: ProjectRole) =>
+    request<Member>(`/projects/${seg(slug)}/members/${seg(userId)}`, { method: 'PUT', json: { role } }),
+  removeMember: (slug: string, userId: string) =>
+    request<void>(`/projects/${seg(slug)}/members/${seg(userId)}`, { method: 'DELETE' }),
+
+  // runners
+  issueToken: (slug: string, expiresInMinutes?: number) =>
+    request<IssuedToken>(`/projects/${seg(slug)}/enrollment-tokens`, {
+      method: 'POST',
+      json: expiresInMinutes ? { expiresInMinutes } : {},
+    }),
+  enrollmentTokens: (slug: string) => request<{ items: EnrollmentToken[] }>(`/projects/${seg(slug)}/enrollment-tokens`),
+  revokeEnrollmentToken: (slug: string, tokenId: string) =>
+    request<void>(`/projects/${seg(slug)}/enrollment-tokens/${seg(tokenId)}`, { method: 'DELETE' }),
+  runners: (slug: string) => request<{ items: Runner[] }>(`/projects/${seg(slug)}/runners`),
+  revokeRunner: (slug: string, runnerId: string) =>
+    request<void>(`/projects/${seg(slug)}/runners/${seg(runnerId)}`, { method: 'DELETE' }),
+
+  // runs
+  runs: (slug: string, filters: RunFilters) => request<RunPage>(`/projects/${seg(slug)}/runs`, { query: filters }),
+  run: (runId: string) => request<RunDetail>(`/runs/${seg(runId)}`),
+  approve: (runId: string, body: ApprovalRequest) =>
+    request<Approval>(`/runs/${seg(runId)}/approvals`, { method: 'POST', json: body }),
+
+  // manual bundles (blobs go through putBlob in client.ts for progress)
+  createManualBundle: (slug: string, manifest: BundleManifest) =>
+    request<BundleState>(`/projects/${seg(slug)}/manual-bundles`, { method: 'POST', json: manifest }),
+  completeBundle: (bundleId: string) => request<BundleState>(`/bundles/${seg(bundleId)}/complete`, { method: 'POST' }),
+
+  // notifications
+  notifications: (slug: string) => request<{ items: NotificationRule[] }>(`/projects/${seg(slug)}/notifications`),
+  createNotification: (slug: string, body: NotificationRuleInput) =>
+    request<NotificationRule>(`/projects/${seg(slug)}/notifications`, { method: 'POST', json: body }),
+  deleteNotification: (slug: string, ruleId: string) =>
+    request<void>(`/projects/${seg(slug)}/notifications/${seg(ruleId)}`, { method: 'DELETE' }),
+
+  // audit & stats
+  audit: (slug: string, cursor?: string) =>
+    request<AuditPage>(`/projects/${seg(slug)}/audit`, { query: { cursor, limit: 50 } }),
+  auditHead: () => request<AuditHead>('/audit/head'),
+  verifyAudit: (anchor?: AuditVerifyQuery) => request<AuditVerify>('/audit/verify', { query: anchor }),
+  stats: (slug: string, days = 30) => request<Stats>(`/projects/${seg(slug)}/stats`, { query: { days } }),
+};
+
+/** Query keys, so invalidation after a mutation names exactly what changed. */
+export const keys = {
+  me: ['me'] as const,
+  oidc: ['oidc'] as const,
+  setup: ['setup'] as const,
+  facets: (slug: string) => ['project', slug, 'facets'] as const,
+  users: ['users'] as const,
+  projects: ['projects'] as const,
+  project: (slug: string) => ['project', slug] as const,
+  members: (slug: string) => ['project', slug, 'members'] as const,
+  runners: (slug: string) => ['project', slug, 'runners'] as const,
+  tokens: (slug: string) => ['project', slug, 'enrollment-tokens'] as const,
+  auditHead: ['audit-head'] as const,
+  runs: (slug: string, filters?: RunFilters) => ['project', slug, 'runs', filters ?? {}] as const,
+  run: (runId: string) => ['run', runId] as const,
+  notifications: (slug: string) => ['project', slug, 'notifications'] as const,
+  audit: (slug: string) => ['project', slug, 'audit'] as const,
+  stats: (slug: string, days: number) => ['project', slug, 'stats', days] as const,
+};
