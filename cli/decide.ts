@@ -22,6 +22,12 @@
  * evidence: tests that catch fewer planted bugs than the policy asks, a score that could not be measured, or no current
  * evidence need a human (docs/mutation.md). Never a block: mutation measures the tests, not the code's correctness.
  *
+ * With `policy.resources: required` in vgate.yaml, a change to a service's source needs that service's `vgate resources`
+ * evidence (docs/resources.md): the same workload against the merge base's code and the change's, for leaks, latency,
+ * memory and CPU. A breach (a leak, an absolute ceiling) blocks; a regression against the base, or a run that could not
+ * tell, needs a human; missing, stale or other-base evidence blocks, since producing it is the author's job. Without the
+ * policy, current evidence that is present still counts (a measured leak blocks), but none is required.
+ *
  * With `hooks.requireClaim` in vgate.yaml it also asks who wrote the change: the author's own hook invocation writes a
  * signed `vgate.claim/1` claim into the evidence directory (packages/verification/claim.ts), bound to the commit and the
  * working-tree fingerprint. A claim that does not verify, that names another tree, or that is not there leaves the author
@@ -37,6 +43,12 @@ import { join, relative, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { touchedMigrations } from '../framework/env/migrate.ts';
 import type { Policy, ProjectConfig } from '../framework/project.ts';
+import {
+  RESOURCES_FILE,
+  RESOURCES_SCHEMA,
+  type ResourceFinding,
+  type ResourcesReport,
+} from '../framework/resources/types.ts';
 import { GUARDRAILS_FILE, type LintReport } from '../packages/guardrails/index.ts';
 import { buildReviewBundle, type ReviewBundle } from '../packages/verification/artifacts.ts';
 import {
@@ -60,6 +72,7 @@ import { git, type Finding, type GuardReport } from './guard.ts';
 import type { KnownFailureHit, TestFailure } from './junit.ts';
 import type { MigrationsReport } from './migrations.ts';
 import { mutationSources, servicePathsOf, type MutationReport } from './mutate.ts';
+import { resourceSources } from './resource-sources.ts';
 import { CLI, EXIT, UsageError, type Result } from './output.ts';
 import { assessRisk, tierAbove, type RiskReport } from './risk.ts';
 
@@ -135,6 +148,28 @@ export interface MutationCheck {
   }>;
 }
 
+/**
+ * Whether a service's changed code stays as fast and lean as the merge base's, from its `vgate resources` evidence
+ * (docs/resources.md).
+ */
+export interface ResourcesCheck {
+  service: string;
+  /**
+   * The evidence's verdict, or `missing` when there is no current evidence (none, stale, or from another merge base).
+   * breach blocks, always; regressed and inconclusive need a person; missing blocks only with policy.resources required.
+   */
+  state: 'pass' | 'regressed' | 'breach' | 'inconclusive' | 'missing' | 'not-applicable';
+  /** Every finding of current evidence, notes included (they are shown, never decide). Empty when missing. */
+  findings: ResourceFinding[];
+  /**
+   * Why, in words. They decide only when `blocking` (blocked) or when the state is regressed or inconclusive
+   * (needs-approval); for unrequired missing evidence they only say why it did not count.
+   */
+  reasons: string[];
+  /** The reasons block the merge: a breach, or required evidence that is missing. */
+  blocking: boolean;
+}
+
 /** Who wrote the change, when a verified `vgate.claim/1` claim travelled with the evidence. */
 export interface AuthorAttestation {
   harness: string;
@@ -170,6 +205,8 @@ export interface Decision {
   migrations: MigrationCheck[];
   /** Absent in decisions written before `vgate mutate` existed. */
   mutation?: MutationCheck[];
+  /** Absent in decisions written before `vgate resources` existed. */
+  resources?: ResourcesCheck[];
   /** Independent live-app verifier result stacked fail-closed over deterministic gates. */
   verifier?: VerifierCheck;
   /** The attested author, when a verified claim for this tree travelled with the evidence. Absent otherwise. */
@@ -189,8 +226,20 @@ export interface Decision {
 
 interface Evidence {
   verdicts: Map<string, Verdict & { file: string; patchId?: string | null }>;
+  /** The worst migrations / mutation / resources report per service, current or not (for a quick look). */
   migrations: Map<string, MigrationsReport & { file: string }>;
   mutation: Map<string, MutationReport & { file: string }>;
+  resources: Map<string, ResourcesReport & { file: string }>;
+  /**
+   * Every such report per service, in file order. The decision judges these: only the ones about this change (its
+   * merge base, its tree) count, and the worst of those wins (currentWorst). Picking the worst before checking that it
+   * is current would let a stale file hide a current one.
+   */
+  all: {
+    migrations: Map<string, Array<MigrationsReport & { file: string }>>;
+    mutation: Map<string, Array<MutationReport & { file: string }>>;
+    resources: Map<string, Array<ResourcesReport & { file: string }>>;
+  };
   guards: Map<string, Array<GuardReport & { file: string }>>;
   verifier?: VerifierReport & { file: string };
   flake?: FlakeEvaluation & { file: string };
@@ -210,6 +259,7 @@ function walk(dir: string): string[] {
       'guard.json',
       'migrations.json',
       'mutation.json',
+      RESOURCES_FILE,
       'verifier.json',
       'flake.json',
       'lint.json',
@@ -268,6 +318,8 @@ export function readEvidence(dir: string, cwd: string): Evidence {
     guards: new Map(),
     migrations: new Map(),
     mutation: new Map(),
+    resources: new Map(),
+    all: { migrations: new Map(), mutation: new Map(), resources: new Map() },
     signatureErrors: [],
     read: [],
     ignored: [],
@@ -334,21 +386,62 @@ export function readEvidence(dir: string, cwd: string): Evidence {
       const report = { ...(data as unknown as MigrationsReport), file };
       const previous = evidence.migrations.get(report.service);
       // The worse verdict wins: an extra file that claims `safe` cannot hide a blocked or risky migration.
-      if (!previous || MIGRATION_WEIGHT[report.verdict] > MIGRATION_WEIGHT[previous.verdict])
-        evidence.migrations.set(report.service, report);
+      if (!previous || migrationRank(report) > migrationRank(previous)) evidence.migrations.set(report.service, report);
+      collect(evidence.all.migrations, report);
       evidence.read.push(shown);
     } else if (data.schema === 'vgate.mutation/1') {
       const report = { ...(data as unknown as MutationReport), file };
       const previous = evidence.mutation.get(report.service);
       // The weaker result wins: an extra file that claims a high score cannot hide a low one.
       if (!previous || mutationRank(report) < mutationRank(previous)) evidence.mutation.set(report.service, report);
+      collect(evidence.all.mutation, report);
+      evidence.read.push(shown);
+    } else if (data.schema === RESOURCES_SCHEMA) {
+      const report = { ...(data as unknown as ResourcesReport), file };
+      const previous = evidence.resources.get(report.service);
+      // The worse result wins: an extra file that claims a pass, or that the change touched nothing, cannot hide a
+      // measured leak or regression.
+      if (!previous || resourcesRank(report) > resourcesRank(previous)) evidence.resources.set(report.service, report);
+      collect(evidence.all.resources, report);
       evidence.read.push(shown);
     } else evidence.ignored.push(`${shown} (unknown schema ${String(data.schema)})`);
   }
   return evidence;
 }
 
+function collect<T extends { service: string }>(into: Map<string, T[]>, report: T): void {
+  into.set(report.service, [...(into.get(report.service) ?? []), report]);
+}
+
+/**
+ * Of a service's reports (one, several or none), the worst by `rank` among those about this change: measured against
+ * this merge base, on this tree. Only when none is current does the evidence count as missing, and `why` says what
+ * was there instead. A stale file can then neither hide a current failure nor stand in for a current pass.
+ */
+export function currentWorst<T extends { mergeBase?: unknown; commit?: TreeState }>(
+  given: T | T[] | undefined,
+  mergeBase: string,
+  now: TreeState,
+  rank: (report: T) => number,
+): { report: T } | { why: 'none' } | { why: 'other-base' } | { why: 'stale'; detail: string } {
+  const reports = given === undefined ? [] : Array.isArray(given) ? given : [given];
+  if (reports.length === 0) return { why: 'none' };
+  const sameBase = reports.filter((r) => r.mergeBase === mergeBase);
+  if (sameBase.length === 0) return { why: 'other-base' };
+  const current = sameBase.filter((r) => staleTree(r.commit, now) === undefined);
+  if (current.length === 0) return { why: 'stale', detail: staleTree(sameBase[0].commit, now) ?? 'another tree' };
+  // Strictly worse replaces: of equals, the first in file order stays. A rank that is not a number (a malformed score)
+  // counts as the worst, so it can neither hide a worse report nor be hidden.
+  const ranked = (r: T) => {
+    const value = rank(r);
+    return Number.isNaN(value) ? Infinity : value;
+  };
+  return { report: current.reduce((worst, r) => (ranked(r) > ranked(worst) ? r : worst)) };
+}
+
 const MIGRATION_WEIGHT: Record<string, number> = { 'not-configured': 0, safe: 1, 'needs-approval': 2, blocked: 3 };
+/** A verdict this version does not know is judged missing, which blocks: it ranks above everything. */
+const migrationRank = (report: Pick<MigrationsReport, 'verdict'>) => MIGRATION_WEIGHT[report.verdict] ?? 4;
 
 /**
  * Lower is weaker: unmeasured below any score; a score of null counts as -1. "Nothing to mutate" is the strongest
@@ -360,13 +453,100 @@ function mutationRank(report: Pick<MutationReport, 'verdict' | 'counts'>): numbe
   return report.counts?.score ?? -1;
 }
 
+const RESOURCES_RANK: Record<ResourcesReport['verdict'], number> = {
+  'not-applicable': 0,
+  pass: 1,
+  regressed: 2,
+  inconclusive: 3,
+  breach: 4,
+};
+
+/**
+ * The verdict a resources report stands for, fail-closed: its findings can only make it worse (a `block` finding is a
+ * breach, an `approve` finding at least a regression, whatever the verdict field says), and a verdict this version does
+ * not know is inconclusive.
+ */
+const resourcesRank = (report: Pick<ResourcesReport, 'verdict' | 'findings'>) =>
+  RESOURCES_RANK[resourcesVerdict(report)];
+
+function resourcesVerdict(report: Pick<ResourcesReport, 'verdict' | 'findings'>): ResourcesReport['verdict'] {
+  const findings = Array.isArray(report.findings) ? report.findings : [];
+  const known = Object.hasOwn(RESOURCES_RANK, report.verdict) ? report.verdict : 'inconclusive';
+  const worst = findings.some((f) => f?.severity === 'block')
+    ? 'breach'
+    : findings.some((f) => f?.severity === 'approve')
+      ? 'regressed'
+      : known;
+  return RESOURCES_RANK[worst] > RESOURCES_RANK[known] ? worst : known;
+}
+
+/**
+ * Resource budgets of a service whose source code the change touches, from its `vgate resources` evidence: the worst
+ * of its current reports. Evidence from another merge base or another tree says nothing about this change: it counts
+ * as missing, which blocks only when the project requires the measurement (policy.resources: required). A breach
+ * blocks whether or not it was required.
+ */
+export function judgeResources(
+  service: string,
+  reports: (ResourcesReport & { file?: string }) | Array<ResourcesReport & { file?: string }> | undefined,
+  mergeBase: string,
+  now: TreeState,
+  required: boolean,
+): ResourcesCheck {
+  const missing = (why: string): ResourcesCheck => ({
+    service,
+    state: 'missing',
+    findings: [],
+    reasons: [
+      `${service}: resource budgets not measured: ${why} (run ${CLI} resources --service ${service} --base <base>)`,
+    ],
+    blocking: required,
+  });
+  const picked = currentWorst(reports, mergeBase, now, resourcesRank);
+  if (!('report' in picked))
+    return missing(
+      picked.why === 'none'
+        ? `no ${RESOURCES_FILE} for this service in the evidence`
+        : picked.why === 'other-base'
+          ? 'the evidence was measured against another base'
+          : `the evidence is stale: ${picked.detail}`,
+    );
+  const { report } = picked;
+  const findings = (Array.isArray(report.findings) ? report.findings : []).filter(
+    (f): f is ResourceFinding => typeof f === 'object' && f !== null,
+  );
+  const headline = Array.isArray(report.reasons) && typeof report.reasons[0] === 'string' ? report.reasons[0] : '';
+  const details = (severity: ResourceFinding['severity']) =>
+    findings.filter((f) => f.severity === severity).map((f) => `${service}: ${String(f.detail)}`);
+  const state = resourcesVerdict({ verdict: report.verdict, findings });
+  if (state === 'breach') {
+    const blocks = details('block');
+    return {
+      service,
+      state,
+      findings,
+      reasons: blocks.length > 0 ? blocks : [`${service}: resource budgets breached (${headline || 'see the report'})`],
+      blocking: true,
+    };
+  }
+  if (state === 'regressed' || state === 'inconclusive') {
+    const asks = details('approve');
+    const fallback =
+      state === 'regressed'
+        ? `${service}: uses more resources than the base (${headline || 'see the report'}): a person accepts or rejects it`
+        : `${service}: the resource measurement could not tell (${headline || 'see the report'}): a person decides`;
+    return { service, state, findings, reasons: asks.length > 0 ? asks : [fallback], blocking: false };
+  }
+  return { service, state, findings, reasons: [], blocking: false };
+}
+
 /**
  * The test strength of a service whose source code the change touches, from its `vgate mutate` evidence. Evidence from
  * another merge base or another tree says nothing about this change: it counts as missing.
  */
 export function judgeMutation(
   service: string,
-  report: (MutationReport & { file?: string }) | undefined,
+  reports: (MutationReport & { file?: string }) | Array<MutationReport & { file?: string }> | undefined,
   mergeBase: string,
   now: TreeState,
   threshold: number | undefined,
@@ -377,10 +557,17 @@ export function judgeMutation(
     state: 'missing',
     reasons: [`${service}: test strength not measured: ${why}`],
   });
-  if (!report) return missing(`no mutation evidence (run ${CLI} mutate --service ${service} --base <base>)`);
-  if (report.mergeBase !== mergeBase) return missing('the evidence was measured against another base');
-  const otherTree = staleTree(report.commit, now);
-  if (otherTree) return missing(`the evidence is stale: ${otherTree}`);
+  // The weakest current report: a lower mutationRank is weaker.
+  const picked = currentWorst(reports, mergeBase, now, (r) => -mutationRank(r));
+  if (!('report' in picked))
+    return missing(
+      picked.why === 'none'
+        ? `no mutation evidence (run ${CLI} mutate --service ${service} --base <base>)`
+        : picked.why === 'other-base'
+          ? 'the evidence was measured against another base'
+          : `the evidence is stale: ${picked.detail}`,
+    );
+  const { report } = picked;
   const counts = report.counts ?? { killed: 0, survived: 0, score: null };
   const survivors = (report.mutants ?? [])
     .filter((m) => m.status === 'survived')
@@ -396,7 +583,8 @@ export function judgeMutation(
   const pct = (n: number) => `${Math.round(n * 100)}%`;
   const judged = { ...base, score: counts.score, killed: counts.killed, survived: counts.survived, survivors };
   if (report.verdict === 'not-applicable') return { ...judged, state: 'pass', reasons: [] };
-  if (counts.score === null)
+  // A score that is not a finite number (null, or a malformed file's) measured nothing.
+  if (typeof counts.score !== 'number' || !Number.isFinite(counts.score))
     return {
       ...judged,
       state: 'unmeasured',
@@ -420,7 +608,7 @@ export function judgeMutation(
 export function judgeMigrations(
   service: string,
   touched: string[],
-  report: (MigrationsReport & { file?: string }) | undefined,
+  reports: (MigrationsReport & { file?: string }) | Array<MigrationsReport & { file?: string }> | undefined,
   mergeBase: string,
   now: TreeState,
 ): MigrationCheck {
@@ -432,10 +620,16 @@ export function judgeMigrations(
       `${service}: the change touches ${touched.length} migration file${touched.length === 1 ? '' : 's'}, ${why}`,
     ],
   });
-  if (!report) return missing(`but they were not verified (run ${CLI} migrations --service ${service} --base <base>)`);
-  if (report.mergeBase !== mergeBase) return missing('and their verification ran against another base');
-  const otherTree = staleTree(report.commit, now);
-  if (otherTree) return missing(`and their verification is stale: ${otherTree}`);
+  const picked = currentWorst(reports, mergeBase, now, migrationRank);
+  if (!('report' in picked))
+    return missing(
+      picked.why === 'none'
+        ? `but they were not verified (run ${CLI} migrations --service ${service} --base <base>)`
+        : picked.why === 'other-base'
+          ? 'and their verification ran against another base'
+          : `and their verification is stale: ${picked.detail}`,
+    );
+  const { report } = picked;
   if (report.verdict === 'blocked' || report.verdict === 'needs-approval')
     return {
       service,
@@ -621,6 +815,7 @@ export function decideFrom(input: {
   deploy?: DeploySafety;
   migrations?: MigrationCheck[];
   mutation?: MutationCheck[];
+  resources?: ResourcesCheck[];
   verifier?: VerifierCheck;
   flake?: FlakeEvaluation;
   lint?: { ok: boolean; violations: number };
@@ -646,6 +841,8 @@ export function decideFrom(input: {
     ...(block ? checks.filter((c) => c.compat.state === 'breaking').map((c) => breakingReason(c)) : []),
     // A migration that does not apply, cannot be undone or breaks the running version; or one nobody verified.
     ...(input.migrations ?? []).filter((m) => m.state === 'blocked' || m.state === 'missing').flatMap((m) => m.reasons),
+    // A measured leak or a ceiling broken (required or not); or a measurement the project requires that nobody made.
+    ...(input.resources ?? []).filter((r) => r.blocking).flatMap((r) => r.reasons),
     // Stacked fail-closed AI verifier: FAIL or missing required verifier blocks; PASS can never override red gates.
     ...(input.verifier && (input.verifier.state === 'fail' || input.verifier.state === 'missing')
       ? input.verifier.reasons
@@ -677,6 +874,9 @@ export function decideFrom(input: {
       );
   }
   for (const m of input.migrations ?? []) if (m.state === 'needs-approval') reasons.push(...m.reasons);
+  // Slower or hungrier than the base, or a run that could not tell: a person accepts or rejects it.
+  for (const r of input.resources ?? [])
+    if (!r.blocking && (r.state === 'regressed' || r.state === 'inconclusive')) reasons.push(...r.reasons);
   // Weak or unmeasured tests need a person only where the project asks for a score (policy.mutationScore).
   if (input.policy.mutationScore !== undefined)
     for (const m of input.mutation ?? []) if (m.state !== 'pass') reasons.push(...m.reasons);
@@ -838,6 +1038,66 @@ function renderMutation(checks: MutationCheck[], threshold: number | undefined):
   return lines;
 }
 
+const SEVERITY_WORDS: Record<ResourceFinding['severity'], string> = {
+  block: 'blocks',
+  approve: 'needs a person',
+  note: 'note',
+};
+const SEVERITY_ORDER: Record<ResourceFinding['severity'], number> = { block: 0, approve: 1, note: 2 };
+const SIGNAL_WORDS: Record<ResourceFinding['signal'], string> = {
+  fds: 'open files',
+  tcp: 'connections',
+  threads: 'threads',
+  memory: 'memory',
+  latency: 'response time',
+  cpu: 'CPU time',
+  workload: 'the test run',
+};
+
+/** A measured number for a table cell: '-' when unmeasured, at most two decimals. */
+function measured(value: number | null | undefined): string {
+  return typeof value === 'number' && Number.isFinite(value) ? String(Math.round(value * 100) / 100) : '-';
+}
+
+/** Leaks, latency, memory and CPU of the changed code against the merge base's; nothing when none was judged. */
+function renderResources(checks: ResourcesCheck[]): string[] {
+  if (checks.length === 0) return [];
+  const lines = ["**Resource budgets** (the change's code against the merge base's, under the same tests)", ''];
+  for (const r of checks) {
+    const state = {
+      pass: '✅ within budget, no leak',
+      'not-applicable': '➖ the change touches none of its code',
+      regressed: '🟡 slower or hungrier than the base: a person accepts or rejects it',
+      inconclusive: '🟡 the measurement could not tell: a person decides',
+      breach: '❌ a leak or a broken limit: the change must fix it',
+      missing: r.blocking ? '❌ not measured, and the project requires it' : '⚪ not measured for this change',
+    }[r.state];
+    lines.push(`- ${mdText(r.service)}: ${state}`);
+    if (r.state === 'missing')
+      for (const reason of r.reasons) lines.push(`  - ${mdText(reason.replace(`${r.service}: `, ''))}`);
+  }
+  lines.push('');
+  for (const r of checks.filter((c) => c.findings.length > 0)) {
+    const shown = [...r.findings].sort((a, b) => (SEVERITY_ORDER[a.severity] ?? 3) - (SEVERITY_ORDER[b.severity] ?? 3));
+    lines.push(
+      `**${mdText(r.service)}: what was measured**`,
+      '',
+      '| | Signal | What | Base | Head | Limit |',
+      '| --- | --- | --- | --- | --- | --- |',
+    );
+    for (const f of shown.slice(0, 15)) {
+      const words = Object.hasOwn(SIGNAL_WORDS, f.signal) ? SIGNAL_WORDS[f.signal] : mdText(f.signal);
+      const signal = f.operation ? `${words} (${mdText(f.operation)})` : words;
+      lines.push(
+        `| ${SEVERITY_WORDS[f.severity] ?? mdText(f.severity)} | ${signal} | ${mdText(f.detail)} | ${measured(f.base)} | ${measured(f.head)} | ${measured(f.limit)} |`,
+      );
+    }
+    if (shown.length > 15) lines.push('', `… and ${shown.length - 15} more (see resources.json)`);
+    lines.push('');
+  }
+  return lines;
+}
+
 export function renderMarkdown(d: Decision): string {
   const banner =
     d.decision === 'merge'
@@ -867,6 +1127,7 @@ export function renderMarkdown(d: Decision): string {
   lines.push(...renderDeploy(d.deploy));
   lines.push(...renderMigrations(d.migrations ?? []));
   lines.push(...renderMutation(d.mutation ?? [], d.policy.mutationScore));
+  lines.push(...renderResources(d.resources ?? []));
   if (d.lint) {
     lines.push(
       `**Guardrails lint**: ${d.lint.ok ? '✅ pass' : `❌ fail (${d.lint.violations} violation(s))`} (${d.lint.baselined} baselined)`,
@@ -1003,7 +1264,14 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
       const autoMerge: Policy['autoMerge'] =
         am === 'none' || am === 'low' || am === 'medium' || am === 'high' ? am : project.policy.autoMerge;
       const ms = typeof r.mutationScore === 'number' ? r.mutationScore : project.policy.mutationScore;
-      return { autoMerge, ...(ms !== undefined ? { mutationScore: ms } : {}) };
+      // Required on the base stays required: a PR that turns policy.resources off cannot skip the measurement. A PR
+      // may require it at once (stricter).
+      const resources = r.resources === 'required' || project.policy.resources === 'required';
+      return {
+        autoMerge,
+        ...(ms !== undefined ? { mutationScore: ms } : {}),
+        ...(resources ? { resources: 'required' as const } : {}),
+      };
     }
     return project.policy;
   })();
@@ -1104,13 +1372,14 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
     // The directories of now and of the base: moving `migrate.dir` or dropping `migrate:` hides no migration.
     const touched = touchedMigrations(change.files, serviceMigrationDirs(project, change, name));
     if (touched.length > 0)
-      migrations.push(judgeMigrations(name, touched, evidence.migrations.get(name), change.mergeBase, now));
+      migrations.push(judgeMigrations(name, touched, evidence.all.migrations.get(name), change.mergeBase, now));
   }
   // Test strength: required with policy.mutationScore, shown whenever a service's changed source was measured.
   const mutation: MutationCheck[] = [];
   for (const { name } of affected.services) {
-    const report = evidence.mutation.get(name);
-    if (project.policy.mutationScore === undefined && !report) continue;
+    const reports = evidence.all.mutation.get(name);
+    // The threshold as on the merge base (effectivePolicy): a pull request that removes it skips nothing.
+    if (effectivePolicy.mutationScore === undefined && !reports) continue;
     let sources: string[];
     try {
       sources = mutationSources(project, change, { name, paths: servicePathsOf(project, name) });
@@ -1118,7 +1387,22 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
       sources = change.files; // an unreadable service.yaml: assume its code changed rather than skip the check
     }
     if (sources.length > 0)
-      mutation.push(judgeMutation(name, report, change.mergeBase, now, project.policy.mutationScore));
+      mutation.push(judgeMutation(name, reports, change.mergeBase, now, effectivePolicy.mutationScore));
+  }
+  // Resource budgets: required with policy.resources (as on the merge base), counted whenever current evidence exists.
+  const resourcesRequired = effectivePolicy.resources === 'required';
+  const resources: ResourcesCheck[] = [];
+  for (const { name } of affected.services) {
+    const reports = evidence.all.resources.get(name);
+    if (!resourcesRequired && !reports) continue;
+    let sources: string[];
+    try {
+      // Anything that reaches the running app (a dependency bump, a Dockerfile, a migration), not only mutable code.
+      sources = resourceSources(project, change, { name, paths: servicePathsOf(project, name) });
+    } catch {
+      sources = change.files; // an unreadable service.yaml: assume its code changed rather than skip the check
+    }
+    if (sources.length > 0) resources.push(judgeResources(name, reports, change.mergeBase, now, resourcesRequired));
   }
   const verifierRequired = effectiveVerifierRequired;
   const allowSkip =
@@ -1160,6 +1444,7 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
     deploy,
     migrations,
     mutation,
+    resources,
     verifier: verifierJudged,
     flake: evidence.flake,
     lint: lintSummary,
@@ -1185,12 +1470,14 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
     mergeBase: change.mergeBase,
     head: dirty ? `${headSha}+uncommitted` : headSha,
     patchId: semanticPatch.patchId,
-    policy: project.policy,
+    // The policy the decision applied (the merge base's where it is stricter), not the one the change proposes.
+    policy: effectivePolicy,
     risk,
     services,
     deploy,
     migrations,
     mutation,
+    resources,
     ...(verifierJudged ? { verifier: verifierJudged } : {}),
     ...(claim ? { author: authorAttestation(claim) } : {}),
     ...(evidence.flake ? { flake: evidence.flake } : {}),
@@ -1216,7 +1503,12 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
     data: result,
     next:
       decision === 'blocked'
-        ? blockedOn.map((name) => `${CLI} gate --service ${name}`)
+        ? [
+            ...blockedOn.map((name) => `${CLI} gate --service ${name}`),
+            ...resources
+              .filter((r) => r.blocking && r.state === 'missing')
+              .map((r) => `${CLI} resources --service ${r.service} --base ${change.base}`),
+          ]
         : decision === 'needs-approval'
           ? [`a human reviews ${relative(process.cwd(), mdFile) || mdFile} and approves`]
           : [],

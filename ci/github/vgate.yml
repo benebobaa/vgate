@@ -148,8 +148,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # `vgate migrations --base` and `vgate mutate --base` read the merge base from git: the history down to it
-          # must be present. A shallow checkout answers "Unknown base ref" and fails the job after a passing gate.
+          # `vgate migrations --base`, `vgate mutate --base` and `vgate resources --base` read the merge base from git:
+          # the history down to it must be present. A shallow checkout answers "Unknown base ref" and fails the job
+          # after a passing gate.
           fetch-depth: 0
       - name: Install vgate
         env:
@@ -226,6 +227,20 @@ jobs:
           else
             echo "policy.mutationScore is not set in vgate.yaml: no mutation run"
           fi
+      - name: Resource budgets
+        # Does the change leak (fds, connections, threads, memory) or run slower or hungrier than the merge base's code?
+        # Only when vgate.yaml sets `policy.resources: required` (it builds and runs the app twice, docs/resources.md);
+        # without the policy decide requires no measurement. A missing resources.json is missing evidence: decide blocks.
+        if: always() && needs.plan.outputs.base != ''
+        working-directory: ${{ env.VGATE_PROJECT_DIR }}
+        env:
+          BASE: ${{ needs.plan.outputs.base }}
+        run: |
+          if grep -Eq '^[^#]*resources['\''"]?[[:space:]]*:[[:space:]]*['\''"]?required' vgate.yaml; then
+            vgate resources --service "$SERVICE" --base "$BASE" || true
+          else
+            echo "policy.resources is not required in vgate.yaml: no resource run"
+          fi
       - name: Collect the evidence
         if: always()
         working-directory: ${{ env.VGATE_PROJECT_DIR }}
@@ -238,6 +253,7 @@ jobs:
             || echo "::warning::no verdict for $SERVICE: the gate did not finish"
           cp "$VGATE_REPORTS_DIR/migrations.json" "$stage/$SERVICE/migrations.json" 2>/dev/null || true
           cp "$VGATE_REPORTS_DIR/mutation.json" "$stage/$SERVICE/mutation.json" 2>/dev/null || true
+          cp "$VGATE_REPORTS_DIR/resources.json" "$stage/$SERVICE/resources.json" 2>/dev/null || true
           echo "evidence_dir=$stage" >>"$GITHUB_ENV"
       - uses: actions/upload-artifact@v7
         if: always()

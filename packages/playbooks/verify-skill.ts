@@ -45,6 +45,9 @@ export function generateVerifySkill(input: GenerateVerifySkillInput): string {
       lines.push(`- Check health: \`vgate status --service ${service} --json\``);
       lines.push(`- Run gate: \`vgate gate --service ${service} --json\``);
       lines.push(`- Check guard: \`vgate guard --service ${service} --base origin/main --json\``);
+      lines.push(
+        `- Resource budgets, when this service's source changed: \`vgate resources --service ${service} --base origin/main --json\``,
+      );
       lines.push(`- Teardown: \`vgate down --service ${service}\``);
 
       if (existsSync(join(svcDir, 'features'))) {
@@ -66,6 +69,7 @@ export function generateVerifySkill(input: GenerateVerifySkillInput): string {
     '- Copy all steps into your task list before starting.',
     '- Inspect `reports/verdict.json`, `reports/guard.json`, and `reports/review-bundle.json` (never trust self-reports).',
     '- If any step is skipped, log the exact step name, reason, and risk explicitly in your summary.',
+    '- Read `reports/resources.json` before claiming done: a `breach` is a leak or a ceiling your change caused. Fix the code (close what it opens, bound what it caches); never loosen `budgets:` in `service.yaml`, which needs a person. `regressed` and `inconclusive` go to a person with the numbers.',
     '',
   );
 

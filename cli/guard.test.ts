@@ -659,3 +659,74 @@ describe('guard', () => {
     assert.equal(guard(bare, { service: 'svc', base: 'main' }).exitCode, EXIT.notReady);
   });
 });
+
+describe('configRule: resource budgets (docs/resources.md)', () => {
+  const budgets = {
+    workload: { grep: '@perf', rounds: 5 },
+    latency: { regressPct: 20, minDeltaMs: 5, p95Ms: 500, operations: { 'POST /orders': { p95Ms: 300 } } },
+    memory: { peakMb: 512, regressPct: 25, leakMbPerRound: 2 },
+    cpu: { regressPct: 30 },
+    handles: { tolerance: 2 },
+  };
+  const withBudgets = (b: unknown) => stringify({ spec: 'openapi.yaml', ...(b === undefined ? {} : { budgets: b }) });
+  /** `head` against `budgets` on the base, or against the base given (undefined: no block there). */
+  const loosened = (head: unknown, ...base: unknown[]) => {
+    const outcome = configRule(
+      'orders/service.yaml',
+      withBudgets(base.length > 0 ? base[0] : budgets),
+      withBudgets(head),
+    );
+    for (const f of outcome.findings) {
+      assert.equal(f.rule, 'config-loosened');
+      assert.equal(f.file, 'orders/service.yaml');
+    }
+    return details(outcome);
+  };
+  const edit = (change: (b: any) => void) => {
+    const head = structuredClone(budgets) as any;
+    change(head);
+    return loosened(head);
+  };
+
+  it('lets the budgets stay or get stricter, and a block be added where there was none', () => {
+    assert.deepEqual(loosened(budgets), []);
+    assert.deepEqual(
+      edit((b) => {
+        b.latency.p95Ms = 400;
+        b.memory.peakMb = 256;
+        b.handles.tolerance = 1;
+        b.workload.rounds = 7;
+      }),
+      [],
+    );
+    const strict = { latency: { regressPct: 10, p95Ms: 400 }, memory: { peakMb: 256 }, handles: { tolerance: 1 } };
+    assert.deepEqual(loosened(strict, undefined), [], 'adding a block stricter than the defaults is not a loosening');
+    assert.deepEqual(loosened(strict, null), [], 'budgets: ~ on the base is no block');
+    assert.deepEqual(loosened(undefined, undefined), [], 'no block on either side: nothing changed');
+  });
+
+  it('holds a new block to the defaults the base ran with: a looser one, or a narrower workload, is flagged', () => {
+    assert.ok(loosened({ latency: { regressPct: 90 } }, undefined).length > 0, 'regressPct 90 > default 20');
+    assert.ok(loosened({ workload: { grep: '@perf' } }, undefined).length > 0, 'a workload narrower than the suite');
+    assert.ok(loosened({ workload: { rounds: 3 } }, null).length > 0, 'fewer rounds than the default 5');
+  });
+
+  it('flags every loosening as config-loosened on the service.yaml', () => {
+    const cases: Array<[string, (b: any) => void]> = [
+      ['a raised ceiling', (b) => (b.latency.p95Ms = 900)],
+      ['a removed ceiling', (b) => delete b.memory.peakMb],
+      ["a removed operation's ceiling", (b) => delete b.latency.operations],
+      ['a raised percentage', (b) => (b.cpu.regressPct = 60)],
+      ['a raised tolerance', (b) => (b.handles.tolerance = 10)],
+      ['a laxer leak threshold', (b) => (b.memory.leakMbPerRound = 50)],
+      ['fewer rounds', (b) => (b.workload.rounds = 3)],
+      ['another workload', (b) => (b.workload.grep = '@smoke')],
+    ];
+    for (const [what, change] of cases) assert.ok(edit(change).length > 0, what);
+  });
+
+  it('flags removing the whole block', () => {
+    assert.equal(loosened(undefined).length, 1);
+    assert.equal(loosened(null).length, 1, 'budgets: ~ removes it too');
+  });
+});

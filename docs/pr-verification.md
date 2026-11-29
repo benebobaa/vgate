@@ -36,11 +36,11 @@ clicking through the service to see whether it still works.
 `vgate decide --base <merge base> --evidence <dir>` reads every `verdict.json` (from `vgate gate`) and `guard.json`
 (from `vgate guard`) under the evidence directory and decides:
 
-| Decision         | When                                                                                                                                            | What happens                                                   |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| `blocked`        | an affected service's gate failed, or its verdict is missing, partial or stale; on GitHub also a gate job that failed after writing its verdict | the check fails; the author fixes the change                   |
-| `needs-approval` | every gate passed, but a guard said `needs-human` or did not run, a service was deleted, or the change's risk tier is above `policy.autoMerge`  | the check waits for one approval of the reasons listed         |
-| `merge`          | every affected service's gate passed, every guard said `auto`, and the risk tier is within `policy.autoMerge`                                   | the check passes; with auto-merge on, the change merges itself |
+| Decision         | When                                                                                                                                                                                                                                             | What happens                                                   |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------- |
+| `blocked`        | an affected service's gate failed, or its verdict is missing, partial or stale; on GitHub also a gate job that failed after writing its verdict; a resource leak or ceiling breach, or resource evidence the policy requires is missing or stale | the check fails; the author fixes the change                   |
+| `needs-approval` | every gate passed, but a guard said `needs-human` or did not run, a service was deleted, the change's risk tier is above `policy.autoMerge`, or a resource run found a regression against the base or could not tell                             | the check waits for one approval of the reasons listed         |
+| `merge`          | every affected service's gate passed, every guard said `auto`, and the risk tier is within `policy.autoMerge`                                                                                                                                    | the check passes; with auto-merge on, the change merges itself |
 
 `decide` recomputes which services the change affects instead of trusting the jobs that ran, so a job that was
 skipped, cancelled or never configured is missing evidence, and missing evidence blocks. The decision fails closed.
@@ -137,17 +137,19 @@ review asks for.
 
 Each `needs-approval` reason is a specific question, and the comment names it:
 
-| Reason                      | The question                                                                                       |
-| --------------------------- | -------------------------------------------------------------------------------------------------- |
-| a service was deleted       | Is it intended that this service, and every expectation about it, is gone?                         |
-| the guard did not run       | Why is there no guard result? (Re-run the job; approve only if the change is clearly harmless.)    |
-| guard `contract-breaking`   | Is it intended that clients see this change (a removed field, a response, a newly required input)? |
-| guard `plan-weakened`       | Is this scenario no longer a requirement? (Removed from the plan, or newly excluded.)              |
-| guard `tests-weakened`      | Why does this test check less than before?                                                         |
-| guard `config-loosened`     | Is it right that the gate checks this less strictly from now on (or, for `paths`, less often)?     |
-| guard `known-failure-added` | Should the gate tolerate this failure until the date given, under this ticket?                     |
-| guard `machinery-changed`   | Is this change to the judge itself (vgate.yaml, the workflow, the configs) intended?               |
-| risk tier above policy      | This change is in a risky area: do the passing scenarios cover what worries you here?              |
+| Reason                      | The question                                                                                                                                       |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| a service was deleted       | Is it intended that this service, and every expectation about it, is gone?                                                                         |
+| the guard did not run       | Why is there no guard result? (Re-run the job; approve only if the change is clearly harmless.)                                                    |
+| guard `contract-breaking`   | Is it intended that clients see this change (a removed field, a response, a newly required input)?                                                 |
+| guard `plan-weakened`       | Is this scenario no longer a requirement? (Removed from the plan, or newly excluded.)                                                              |
+| guard `tests-weakened`      | Why does this test check less than before?                                                                                                         |
+| guard `config-loosened`     | Is it right that the gate checks this less strictly from now on (or, for `paths`, less often)?                                                     |
+| guard `known-failure-added` | Should the gate tolerate this failure until the date given, under this ticket?                                                                     |
+| guard `machinery-changed`   | Is this change to the judge itself (vgate.yaml, the workflow, the configs) intended?                                                               |
+| risk tier above policy      | This change is in a risky area: do the passing scenarios cover what worries you here?                                                              |
+| resources `regressed`       | The change makes the service slower or hungrier than the merge base (or a signal could not be measured), by the numbers shown: is that acceptable? |
+| resources `inconclusive`    | The resource run could not compare the two versions (the reason is shown): re-run it, or accept the change unmeasured?                             |
 
 The reviewer approves in the platform (GitHub: the protected environment `vgate-expectations`; GitLab: an approval
 of the merge request by an eligible approver), and the check passes. A new push needs a new approval.
@@ -201,6 +203,21 @@ evidence:
 - never blocked: it measures the tests, not the code.
 
 See [mutation.md](mutation.md).
+
+## Resource budgets
+
+A green gate says the service still answers correctly; it cannot say the change kept it fast and lean. With
+`policy.resources: required` in vgate.yaml, the gate job also runs `vgate resources --service <s> --base <base>`. It
+runs the service's own tests, in rounds, against the merge base's code and the change's code built side by side, and
+compares open files, connections, threads, memory, latency and CPU. `decide` reads the evidence:
+
+- a leak (handles or memory that grow every round) or an absolute ceiling the project set → **blocked**; so is
+  missing or stale evidence, because producing it is the author's job;
+- slower or hungrier than the base, or a run that could not tell → **needs-approval**, with the numbers for both sides
+  in the comment.
+
+Without the policy, a `resources.json` that is present still counts, but none is required. See
+[resources.md](resources.md).
 
 ## Frontend pull requests
 

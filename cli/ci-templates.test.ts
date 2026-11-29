@@ -124,6 +124,55 @@ describe('gate workflows: the mutation step', { skip }, () => {
   });
 });
 
+// The gate job's resource step: it runs `vgate resources` only when vgate.yaml sets `policy.resources: required`.
+const resourcesStep = gate.jobs.gate.steps.find((step) => step.name === 'Resource budgets')?.run ?? '';
+
+function measures(vgateYaml: string): string {
+  const dir = mkdtempSync(join(tmpdir(), 'vgate-resources-step-'));
+  dirs.push(dir);
+  mkdirSync(join(dir, 'bin'));
+  writeFileSync(join(dir, 'bin', 'vgate'), `#!/usr/bin/env bash\necho "$*" > '${join(dir, 'ran')}'\nexit 1\n`);
+  chmodSync(join(dir, 'bin', 'vgate'), 0o755);
+  writeFileSync(join(dir, 'vgate.yaml'), vgateYaml);
+  const run = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', resourcesStep], {
+    cwd: dir,
+    env: { PATH: `${join(dir, 'bin')}:${process.env.PATH ?? ''}`, SERVICE: 'api', BASE: 'main' },
+  });
+  // A regressed or breached run exits 1: the step still succeeds, decide weighs the evidence.
+  assert.equal(run.status, 0);
+  return existsSync(join(dir, 'ran')) ? readFileSync(join(dir, 'ran'), 'utf8').trim() : '';
+}
+
+describe('gate workflows: the resource step', { skip }, () => {
+  it('runs whenever vgate.yaml sets policy.resources: required, whatever the YAML style', () => {
+    assert.equal(measures('version: 0.3.0\npolicy:\n  resources: required\n'), 'resources --service api --base main');
+    assert.ok(measures('version: 0.3.0\npolicy: { autoMerge: low, resources: required }\n'));
+    assert.ok(measures("version: 0.3.0\npolicy:\n  'resources': 'required'\n"));
+    assert.ok(measures('version: 0.3.0\npolicy:\n  "resources" :  "required" # measured\n'));
+  });
+
+  it('does not run without the policy, or with it commented out', () => {
+    assert.equal(measures('version: 0.3.0\npolicy:\n  autoMerge: low\n'), '');
+    assert.equal(measures('version: 0.3.0\npolicy:\n  resources: off\n'), '');
+    assert.equal(measures('version: 0.3.0\npolicy:\n  autoMerge: low\n  # resources: required\n'), '');
+  });
+
+  it('collects resources.json as evidence and runs only on changes, which have a merge base', () => {
+    const step = gate.jobs.gate.steps.find((s) => s.name === 'Resource budgets') as { if?: string } | undefined;
+    assert.match(step?.if ?? '', /needs\.plan\.outputs\.base != ''/);
+    const collect = gate.jobs.gate.steps.find((s) => s.name === 'Collect the evidence')?.run ?? '';
+    assert.match(collect, /cp "\$VGATE_REPORTS_DIR\/resources\.json" "\$stage\/\$SERVICE\/resources\.json"/);
+  });
+
+  it('GitLab reads the policy the same way and keeps only a resources report for its own service', () => {
+    const pattern = /grep -Eq '[^\n]*resources[^\n]*?' /.exec(resourcesStep)?.[0] ?? 'none';
+    assert.ok(gitlab.includes(pattern), pattern);
+    assert.ok(gitlab.includes('vgate resources --root "$CI_PROJECT_DIR" --service "$SERVICE" --base'));
+    assert.ok(gitlab.includes('select(.schema == "vgate.resources/1" and .service == $s)'));
+    assert.ok(gitlab.includes('> "vgate-evidence/$SERVICE/resources.json"'));
+  });
+});
+
 // The gate job's own result: decide and automerge must not trust a passing verdict.json from a gate job that failed
 // after writing it (a migrations or mutation step, a shallow checkout), and approval must run whatever the gate did.
 type Step = {
@@ -196,7 +245,7 @@ function automerges(gate: string, decision = 'merge'): string {
 }
 
 describe('gate workflow: the gate job result', { skip }, () => {
-  it('checks out the full history in the gate job: migrations and mutation read the merge base from git', () => {
+  it('checks out the full history in the gate job: migrations, mutation and resources read the merge base from git', () => {
     const checkout = job('gate').steps.find((step) => step.uses?.startsWith('actions/checkout@'));
     assert.equal(checkout?.with?.['fetch-depth'], 0);
   });

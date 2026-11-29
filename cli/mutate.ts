@@ -13,26 +13,11 @@
  * reads when vgate.yaml sets `policy.mutationScore`. Exit 0 at or above the threshold (or nothing to mutate), 1 below
  * it (or unmeasured with a threshold set), 3 not ready (the stack or the unmutated tests do not run).
  */
-import { spawn, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import {
-  cpSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
 import { parse } from 'yaml';
 import { writeSignedOrPlainJson } from '../packages/verification/signing.ts';
 import { loadService, parsePaths, type ServiceConfig } from '../framework/config.ts';
-import { envDown, envUp, type EnvState } from '../framework/env/lifecycle.ts';
 import { apply, candidates, hint, sample, type Candidate } from '../framework/mutate/operators.ts';
 import {
   changedLines,
@@ -49,13 +34,29 @@ import { changeSet, serviceMigrationDirs, type ChangeSet } from './affected.ts';
 import { treeState, type TreeState } from './commit.ts';
 import { matchesGlob } from './glob.ts';
 import { git } from './guard.ts';
-import { parseJunit, testcases, type TestFailure, type TestSummary } from './junit.ts';
+import { type TestFailure } from './junit.ts';
 import { CLI, EXIT, UsageError, type Result } from './output.ts';
-import { prepare, stepEnv, toolEnv, type Runtime } from './runtime.ts';
+import { prepare, type Runtime } from './runtime.ts';
+import {
+  children,
+  killGroup,
+  removeScratch,
+  runTests,
+  sameProcess,
+  scratchCopy,
+  startStack,
+  sweepScratch,
+  tail,
+  type Stack,
+  type StackHow,
+  type TestRun,
+} from './scratch.ts';
+
+export { filtersFor } from './scratch.ts';
 
 export const MUTATION_FILE = 'mutation.json';
 
-export type MutationHow = 'declared-rebuild' | 'declared-restart' | 'script-restart';
+export type MutationHow = StackHow;
 
 export interface MutationReport {
   schema: 'vgate.mutation/1';
@@ -124,123 +125,6 @@ export function mutationSources(
   );
 }
 
-interface Ran {
-  code: number | null;
-  out: string;
-  timedOut: boolean;
-  durationMs: number;
-}
-
-/** The process groups this run started and that are still running: an interrupt stops them before cleaning up. */
-const children = new Set<number>();
-
-/** Runs a program to the end (or kills its whole process group at `timeoutMs`), keeping its output. */
-function run(
-  command: string,
-  args: string[],
-  options: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; live?: boolean } = {},
-): Promise<Ran> {
-  const started = Date.now();
-  return new Promise((done) => {
-    const child = spawn(command, args, {
-      cwd: options.cwd,
-      env: options.env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: true,
-    });
-    if (child.pid !== undefined) children.add(child.pid);
-    let out = '';
-    let timedOut = false;
-    const take = (chunk: Buffer) => {
-      out += chunk.toString();
-      if (options.live) process.stderr.write(chunk);
-    };
-    child.stdout.on('data', take);
-    child.stderr.on('data', take);
-    const timer =
-      options.timeoutMs === undefined
-        ? undefined
-        : setTimeout(() => {
-            timedOut = true;
-            try {
-              process.kill(-(child.pid ?? 0), 'SIGKILL');
-            } catch {
-              child.kill('SIGKILL');
-            }
-          }, options.timeoutMs);
-    const finish = (code: number | null) => {
-      if (timer) clearTimeout(timer);
-      if (child.pid !== undefined) children.delete(child.pid);
-      done({ code, out, timedOut, durationMs: Date.now() - started });
-    };
-    child.on('error', (error) => ((out += error.message), finish(null)));
-    child.on('close', (code) => finish(code));
-  });
-}
-
-const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
-
-async function healthy(url: string, seconds: number): Promise<boolean> {
-  const deadline = Date.now() + seconds * 1000;
-  for (;;) {
-    try {
-      if ((await fetch(url, { signal: AbortSignal.timeout(3000) })).ok) return true;
-    } catch {
-      /* not yet */
-    }
-    if (Date.now() > deadline) return false;
-    await sleep(1000);
-  }
-}
-
-const tail = (text: string, lines = 6) =>
-  text
-    .split('\n')
-    .map((l) => l.trimEnd())
-    .filter((l) => l.trim() !== '')
-    .slice(-lines)
-    .join('\n');
-
-/** A scratch copy of the working tree: a worktree at HEAD, the uncommitted changes, the untracked files. */
-function scratchCopy(project: ProjectConfig, change: ChangeSet, service: string): string {
-  const dir = mkdtempSync(join(tmpdir(), 'vgate-mutate-'));
-  rmSync(dir, { recursive: true, force: true });
-  const added = git(change.top, ['worktree', 'add', '--detach', '--quiet', dir, 'HEAD']);
-  if (added.code !== 0) throw new Error(`could not create a scratch worktree: ${added.err.trim()}`);
-  const diff = spawnSync('git', ['diff', '--binary', '--no-ext-diff', 'HEAD'], {
-    cwd: change.top,
-    maxBuffer: 1 << 28,
-  });
-  if (diff.status !== 0) throw new Error(`could not read the uncommitted changes: ${diff.stderr.toString()}`);
-  if (diff.stdout.length > 0) {
-    const applied = spawnSync('git', ['apply', '--binary', '--whitespace=nowarn', '-'], {
-      cwd: dir,
-      input: diff.stdout,
-    });
-    if (applied.status !== 0)
-      throw new Error(`could not copy the uncommitted changes: ${applied.stderr.toString().trim()}`);
-  }
-  const reports = relative(change.top, join(realpathSync(project.root), relative(project.root, project.reportsDir)));
-  const services = `${change.prefix}${project.servicesDirName}/`;
-  const others = git(change.top, ['ls-files', '-z', '--others', '--exclude-standard']).out.split('\0');
-  for (const file of others) {
-    if (file === '' || file === reports || file.startsWith(`${reports}/`)) continue;
-    // vgate's own links beside the services (to the runtime): the scratch copy gets its own from prepare().
-    if (
-      file.startsWith(services) &&
-      /^(node_modules|tsconfig\.json|package\.json)(\/|$)/.test(file.slice(services.length))
-    )
-      continue;
-    mkdirSync(dirname(join(dir, file)), { recursive: true });
-    cpSync(join(change.top, file), join(dir, file));
-  }
-  // The contract types the tests are typed against are generated, never committed: bring the service's along.
-  const generated = join(project.servicesDir, service, 'generated');
-  if (existsSync(generated))
-    cpSync(generated, join(dir, change.prefix, project.servicesDirName, service, 'generated'), { recursive: true });
-  return dir;
-}
-
 /**
  * What a run leaves on disk while it works, so that one stopped hard (SIGKILL, a crash, a closed terminal) can be
  * cleaned up by the next `vgate mutate` or `vgate down --service <s>`: the scratch worktree and the reports dir its
@@ -268,49 +152,6 @@ function readMarker(project: ProjectConfig, service: string): RunMarker | undefi
   }
 }
 
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-/** When a process started (ms), from `ps`; undefined when that cannot be told. */
-function startTime(pid: number): number | undefined {
-  const ps = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
-    encoding: 'utf8',
-    env: { ...process.env, LC_ALL: 'C' },
-  });
-  const at = ps.status === 0 ? Date.parse(ps.stdout.trim()) : NaN;
-  return Number.isNaN(at) ? undefined : at;
-}
-
-/**
- * Is `pid` still the process a marker recorded? A pid is reused once its process is gone (a reboot, days later): the
- * run's own process started before its marker was written, an app it started after. `ps` shows whole seconds.
- */
-function sameProcess(pid: number, marker: RunMarker, role: 'run' | 'app'): boolean {
-  if (!alive(pid)) return false;
-  const started = startTime(pid);
-  const written = Date.parse(marker.startedAt);
-  if (started === undefined || Number.isNaN(written)) return role === 'run'; // unknown: never kill, never sweep a run
-  return role === 'run' ? started <= written + 1000 : started >= written - 1000;
-}
-
-function killGroup(pid: number, signal: NodeJS.Signals): void {
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    try {
-      process.kill(pid, signal);
-    } catch {
-      /* already gone */
-    }
-  }
-}
-
 export interface Sweep {
   /** What was removed, in words; empty when nothing was left. */
   removed: string[];
@@ -326,207 +167,11 @@ export interface Sweep {
 export async function sweepMutate(project: ProjectConfig, service: string, self?: number): Promise<Sweep> {
   const marker = readMarker(project, service);
   if (!marker) return { removed: [] };
-  if (marker.pid !== self && sameProcess(marker.pid, marker, 'run')) return { removed: [], busy: marker.pid };
-  const removed: string[] = [];
-  if (await envDown(marker.scratchReports, service)) removed.push('its sealed environment');
-  // A host app its stack.sh started (lib.sh keeps the pid of each app it starts).
-  const pids = join(marker.scratchReports, 'stack');
-  if (existsSync(pids))
-    for (const file of readdirSync(pids).filter((f) => f.endsWith('.pid'))) {
-      const pid = Number(readFileSync(join(pids, file), 'utf8').trim());
-      if (Number.isInteger(pid) && pid > 0 && sameProcess(pid, marker, 'app')) {
-        killGroup(pid, 'SIGTERM');
-        removed.push(`a host app (pid ${pid})`);
-      }
-    }
-  // Images built for mutants carry the run's labels, tagged, untagged or intermediate (`--all`): a child goes before
-  // its parent, so what a first pass cannot remove goes on a second.
-  const labelled = async () => {
-    const listed = await run('docker', [
-      'images',
-      '--all',
-      '--quiet',
-      '--filter',
-      `label=dev.vgate.reports=${resolve(marker.scratchReports)}`,
-    ]);
-    return listed.code === 0
-      ? [
-          ...new Set(
-            listed.out
-              .split('\n')
-              .map((l) => l.trim())
-              .filter(Boolean),
-          ),
-        ]
-      : [];
-  };
-  const ids = await labelled();
-  if (ids.length > 0) {
-    await run('docker', ['image', 'rm', '--force', ...ids]);
-    const left = await labelled();
-    if (left.length > 0) await run('docker', ['image', 'rm', '--force', ...left]);
-    removed.push(`${ids.length} mutant image(s)`);
-  }
-  if (existsSync(marker.scratch)) {
-    git(marker.gitTop, ['worktree', 'remove', '--force', marker.scratch]);
-    rmSync(marker.scratch, { recursive: true, force: true });
-    removed.push('its scratch worktree');
-  }
+  if (marker.pid !== self && sameProcess(marker.pid, marker.startedAt, 'run')) return { removed: [], busy: marker.pid };
+  const removed = await sweepScratch(marker, service);
   git(marker.gitTop, ['worktree', 'prune']);
   rmSync(markerPath(project, service), { force: true });
   return { removed };
-}
-
-/** The running app, however the service starts: restartable with or without a mutant in place. */
-interface Stack {
-  how: MutationHow;
-  healthUrl: string;
-  /** Rebuilds and restarts with the code now in the scratch tree. `undefined`: up and healthy. */
-  restart(): Promise<{ problem?: 'build' | 'start'; detail?: string }>;
-  stop(): Promise<void>;
-}
-
-async function startStack(
-  scratch: ProjectConfig,
-  runtime: Runtime,
-  service: string,
-  env: string,
-  live: boolean,
-): Promise<Stack> {
-  const svc = loadService(service, env, scratch.root);
-  const reload = () => loadService(service, env, scratch.root);
-  const healthOf = (s: ServiceConfig) => `${s.env.baseUrl}${s.env.healthPath ?? '/'}`;
-  if (svc.environment) {
-    const decl = svc.environment;
-    const up = () => envUp({ service, decl, reportsDir: scratch.reportsDir, live: false, projectRoot: scratch.root });
-    let state: EnvState = await up();
-    const images = new Set<string>();
-    const remember = async () => {
-      if (!state.appImage) return;
-      const id = await run('docker', ['image', 'inspect', '--format', '{{.Id}}', state.appImage]);
-      if (id.code === 0) images.add(id.out.trim());
-    };
-    await remember();
-    const compose = (args: string[]) =>
-      run('docker', ['compose', '-p', state.project, '-f', state.composeFile, ...args], { live: false });
-    const rebuild = state.appInside && decl.app.build !== undefined;
-    return {
-      how: rebuild ? 'declared-rebuild' : 'declared-restart',
-      healthUrl: healthOf(reload()),
-      async restart() {
-        if (rebuild) {
-          const built = await compose(['build', 'app']);
-          if (built.code !== 0) return { problem: 'build', detail: tail(built.out) };
-          await remember();
-          const started = await compose(['up', '-d', '--no-deps', '--force-recreate', 'app']);
-          if (started.code !== 0) return { problem: 'start', detail: tail(started.out) };
-        } else {
-          try {
-            state = await up();
-          } catch (error) {
-            return { problem: 'start', detail: tail((error as Error).message) };
-          }
-        }
-        return (await healthy(healthOf(reload()), 60))
-          ? {}
-          : { problem: 'start', detail: 'the app did not become healthy' };
-      },
-      async stop() {
-        await envDown(scratch.reportsDir, service);
-        if (images.size > 0) await run('docker', ['image', 'rm', '--force', ...images]);
-      },
-    };
-  }
-
-  // A service started by its stack.sh: restarted the same way, in the scratch tree.
-  const script = join(scratch.servicesDir, service, 'stack.sh');
-  if (!existsSync(script)) throw new Error(`${service} declares no environment and has no stack.sh`);
-  const ready = prepare(scratch, runtime, live);
-  if (!ready.ok) throw new Error(ready.error ?? 'the vgate runtime is not ready');
-  const stack = (action: 'up' | 'down') =>
-    run('bash', [script, action], {
-      cwd: scratch.root,
-      env: { ...toolEnv(), ...stepEnv(scratch, runtime), SERVICE: service, TEST_ENV: env },
-      timeoutMs: 180_000,
-    });
-  const first = await stack('up');
-  if (first.code !== 0) throw new Error(`${service} did not start in the scratch copy:\n${tail(first.out, 12)}`);
-  return {
-    how: 'script-restart',
-    healthUrl: healthOf(svc),
-    async restart() {
-      await stack('down');
-      const again = await stack('up');
-      if (again.code !== 0) return { problem: 'start', detail: tail(again.out) };
-      return (await healthy(healthOf(svc), 60)) ? {} : { problem: 'start', detail: 'the app did not become healthy' };
-    },
-    async stop() {
-      await stack('down');
-    },
-  };
-}
-
-interface TestRun {
-  summary?: TestSummary;
-  /** Every test case that ran (file and full title). */
-  cases: Array<{ file: string; title: string }>;
-  code: number | null;
-  timedOut: boolean;
-  durationMs: number;
-  out: string;
-}
-
-const escapeRegex = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-/**
- * Playwright filters for exactly these tests: their files (anchored) and their own titles (the last part of the
- * report's title). Exported for the tests.
- */
-export function filtersFor(tests: Array<{ file: string; title: string }>): string[] {
-  const files = [...new Set(tests.map((t) => t.file))].map((f) => `${escapeRegex(f)}$`);
-  const titles = [...new Set(tests.map((t) => t.title.split(' › ').pop() ?? t.title))].map(escapeRegex);
-  return [...files, '--grep', titles.join('|')];
-}
-
-/** The service's API tests (not the fault tests, which pause containers) against the running scratch app. */
-async function runTests(
-  scratch: ProjectConfig,
-  runtime: Runtime,
-  service: string,
-  env: string,
-  options: { stopAtFirstFailure: boolean; timeoutMs?: number; only?: Array<{ file: string; title: string }> },
-): Promise<TestRun> {
-  const junit = join(scratch.reportsDir, 'junit', 'playwright-api.xml');
-  rmSync(junit, { force: true });
-  const ran = await run(
-    join(runtime.root, 'node_modules', '.bin', 'playwright'),
-    [
-      'test',
-      '--config',
-      join(runtime.root, 'playwright.config.ts'),
-      '--project',
-      'api',
-      '--pass-with-no-tests',
-      ...(options.stopAtFirstFailure ? ['--max-failures', '1'] : []),
-      ...(options.only ? filtersFor(options.only) : []),
-    ],
-    {
-      cwd: runtime.root,
-      env: {
-        ...toolEnv(),
-        ...stepEnv(scratch, runtime),
-        SERVICE: service,
-        TEST_ENV: env,
-        PW_SUITE: 'api',
-        RUN_ID: randomBytes(3).toString('hex'),
-      },
-      timeoutMs: options.timeoutMs,
-    },
-  );
-  const xml = existsSync(junit) ? readFileSync(junit, 'utf8') : undefined;
-  const summary = xml === undefined ? undefined : parseJunit(xml);
-  const cases = xml === undefined ? [] : testcases(xml);
-  return { summary, cases, code: ran.code, timedOut: ran.timedOut, durationMs: ran.durationMs, out: ran.out };
 }
 
 /**
@@ -765,10 +410,7 @@ export async function mutate(project: ProjectConfig, runtime: Runtime, options: 
     (cleaning ??= (async () => {
       if (stack) await stack.stop().catch(() => undefined);
       if (scratch) await sweepMutate(project, options.service, process.pid).catch(() => undefined);
-      if (dir) {
-        git(change.top, ['worktree', 'remove', '--force', dir]);
-        rmSync(dir, { recursive: true, force: true });
-      }
+      if (dir) removeScratch(change.top, dir);
       rmSync(markerPath(project, options.service), { force: true });
     })());
   let interrupted: NodeJS.Signals | undefined;

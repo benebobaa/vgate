@@ -9,6 +9,7 @@
  *   policy:
  *     autoMerge: low        # the highest risk tier a PR may merge at without a human (default: none)
  *     mutationScore: 0.7    # the share of planted bugs the tests must catch in changed code (default: not enforced)
+ *     resources: required   # a change to a service's source needs current `vgate resources` evidence (default: off)
  *   mutation:               # `vgate mutate` (docs/mutation.md)
  *     budget: 20            # the most mutants per run
  *     timeout: 10m          # the most time per run
@@ -56,6 +57,12 @@ export interface Policy {
    * person looks. Absent: test strength is reported when measured, never required.
    */
   mutationScore?: number;
+  /**
+   * `required`: a change to a service's source needs that service's current `vgate resources` evidence (leaks,
+   * latency, memory, CPU against the merge base); without it the decision is blocked (docs/resources.md). Absent (or
+   * `off` in vgate.yaml): evidence that is present still counts, but none is required.
+   */
+  resources?: 'required';
 }
 
 /** `mutation:` in vgate.yaml: how much `vgate mutate` may do per run (its flags override). */
@@ -255,9 +262,13 @@ function parsePolicy(value: unknown, file: string): Policy {
   const score = raw.mutationScore;
   if (score !== undefined && score !== null && (typeof score !== 'number' || !(score >= 0 && score <= 1)))
     throw new Error(`${file}: policy.mutationScore must be a share between 0 and 1, e.g. 0.7`);
+  const resources = raw.resources;
+  if (resources !== undefined && resources !== null && resources !== 'required' && resources !== 'off')
+    throw new Error(`${file}: policy.resources must be required or off`);
   return {
     autoMerge: autoMerge as Policy['autoMerge'],
     ...(typeof score === 'number' ? { mutationScore: score } : {}),
+    ...(resources === 'required' ? { resources: 'required' as const } : {}),
   };
 }
 

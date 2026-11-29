@@ -6,19 +6,28 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { readProject, type Policy } from '../framework/project.ts';
+import type { ResourceFinding, ResourcesReport } from '../framework/resources/types.ts';
 import { affectedServices, changeSet, computeAffected } from './affected.ts';
-import { treeState } from './commit.ts';
+import { treeState, type TreeState } from './commit.ts';
 import {
+  currentWorst,
   decide,
   decideFrom,
   DECISION_MARKER,
+  judgeMigrations,
+  judgeMutation,
+  judgeResources,
   mdCode,
   mdText,
+  readEvidence,
   renderMarkdown,
   type Decision,
+  type ResourcesCheck,
   type ServiceDecision,
 } from './decide.ts';
 import { matchesGlob } from './glob.ts';
+import type { MigrationsReport } from './migrations.ts';
+import type { MutationReport } from './mutate.ts';
 import { EXIT } from './output.ts';
 import { assessRisk, type RiskReport } from './risk.ts';
 
@@ -446,6 +455,16 @@ describe('decision comment escaping', () => {
       },
     ],
     knownFailures: [{ id: hostile, ticket: hostile, title: hostile, service: hostile }],
+    resources: [
+      {
+        service: hostile,
+        state: 'breach',
+        findings: [{ signal: hostile, kind: 'leak', severity: 'block', operation: hostile, detail: hostile, base: 1 }],
+        reasons: [hostile],
+        blocking: true,
+      },
+      { service: hostile, state: 'missing', findings: [], reasons: [hostile], blocking: true },
+    ],
     changedFiles: 1,
     detailsUrl: 'javascript:alert(1)',
     evidence: { read: [], ignored: [] },
@@ -460,7 +479,7 @@ describe('decision comment escaping', () => {
     const text = outsideCode(md.slice(DECISION_MARKER.length));
     assert.ok(!/<img|<!--/.test(text), 'no raw HTML or comment');
     for (const line of lines.filter((l) => l.includes('onerror')))
-      assert.match(line, /^(- |\| |\*\*)/, `stays inside its list item, row or heading: ${line}`);
+      assert.match(line, /^( {2})?(- |\| |\*\*)/, `stays inside its list item, row or heading: ${line}`);
     assert.ok(!/(^|[^\\])\[click/.test(text), 'no link');
     assert.ok(!/(^|[^\\])!\[/.test(text), 'no image');
     assert.ok(!text.includes('@everyone'), 'no mention');
@@ -470,6 +489,11 @@ describe('decision comment escaping', () => {
     const row = md.split('\n').find((l) => l.startsWith('| ') && l.includes('onerror'));
     assert.ok(row);
     assert.equal(row.replace(/\\\|/g, '').split('|').length - 1, 6);
+  });
+  it('keeps the resource findings table to its six columns', () => {
+    const row = md.split('\n').find((l) => l.startsWith('| blocks |'));
+    assert.ok(row);
+    assert.equal(row.replace(/\\\|/g, '').split('|').length - 1, 7);
   });
   it('fences code spans past any backtick run, on one line', () => {
     assert.equal(mdCode('a`b'), '``a`b``');
@@ -542,9 +566,432 @@ describe('vgate.yaml policy and risk', () => {
       { tier: 'high', path: 'db/**', reason: 'schema' },
     ]);
   });
+  it('reads policy.resources: required, and off or absent as not required', () => {
+    assert.deepEqual(project('policy: { autoMerge: low, resources: required }\n')().policy, {
+      autoMerge: 'low',
+      resources: 'required',
+    });
+    assert.deepEqual(project('policy: { autoMerge: low, resources: off }\n')().policy, { autoMerge: 'low' });
+    assert.deepEqual(project('policy: { autoMerge: low }\n')().policy, { autoMerge: 'low' });
+    assert.throws(project('policy: { resources: always }\n'), /policy\.resources must be required or off/);
+    assert.throws(project('policy: { resources: true }\n'), /policy\.resources must be required or off/);
+  });
   it('refuses an unknown tier or policy value with the field named', () => {
     assert.throws(project('policy: { autoMerge: always }\n'), /policy\.autoMerge/);
     assert.throws(project('risk: { critical: [] }\n'), /risk\.critical is not a tier/);
     assert.throws(project('risk: { high: [{ reason: x }] }\n'), /risk\.high\[0\] needs a path/);
+  });
+});
+
+describe('resource budgets (docs/resources.md)', () => {
+  const tree: TreeState = { sha: 'a'.repeat(40), dirty: false, fingerprint: 'f' };
+  const finding = (
+    severity: ResourceFinding['severity'],
+    overrides: Partial<ResourceFinding> = {},
+  ): ResourceFinding => ({
+    signal: 'fds',
+    kind: severity === 'block' ? 'leak' : severity === 'approve' ? 'regression' : 'improvement',
+    severity,
+    detail:
+      severity === 'block'
+        ? 'open file descriptors grew by 4 per round on the change (0 on the base): a leak'
+        : severity === 'approve'
+          ? 'POST /orders p95 went from 12 ms to 19 ms (+58%, budget 20%)'
+          : 'GET /orders got faster: 30 ms -> 20 ms',
+    base: 0,
+    head: 4,
+    limit: 2,
+    ...overrides,
+  });
+  const FINDINGS: Record<ResourcesReport['verdict'], ResourceFinding[]> = {
+    pass: [finding('note')],
+    'not-applicable': [],
+    regressed: [finding('approve', { signal: 'latency', operation: 'POST /orders', base: 12, head: 19, limit: 20 })],
+    breach: [finding('block'), finding('note')],
+    inconclusive: [],
+  };
+  function report(
+    verdict: ResourcesReport['verdict'],
+    mergeBase: string,
+    commit: TreeState,
+    overrides: Partial<ResourcesReport> = {},
+  ): ResourcesReport {
+    return {
+      schema: 'vgate.resources/1',
+      service: 'notes',
+      verdict,
+      mergeBase,
+      commit,
+      startedAt: '2026-11-29T00:00:00.000Z',
+      durationMs: 1,
+      budgets: {
+        workload: { rounds: 5 },
+        latency: { regressPct: 20, minDeltaMs: 5 },
+        memory: { regressPct: 25, leakMbPerRound: 2 },
+        cpu: { regressPct: 30 },
+        handles: { tolerance: 2 },
+      },
+      how: 'declared',
+      sides: { base: null, head: null },
+      findings: FINDINGS[verdict],
+      reasons:
+        verdict === 'inconclusive' ? ["the change's own workload failed in round 2 (3 of 40 tests)"] : [`${verdict}`],
+      ...overrides,
+    };
+  }
+
+  describe('judgeResources', () => {
+    it('blocks on a breach whether or not the project required it, naming each blocking finding', () => {
+      for (const required of [true, false]) {
+        const r = judgeResources('notes', report('breach', 'mb', tree), 'mb', tree, required);
+        assert.equal(r.state, 'breach');
+        assert.equal(r.blocking, true);
+        assert.deepEqual(r.reasons, [`notes: ${FINDINGS.breach[0].detail}`]);
+        assert.equal(r.findings.length, 2, 'notes are kept for the comment');
+      }
+    });
+    it('asks a person for a regression or an inconclusive run, and nothing of a pass or not-applicable', () => {
+      const regressed = judgeResources('notes', report('regressed', 'mb', tree), 'mb', tree, false);
+      assert.deepEqual([regressed.state, regressed.blocking], ['regressed', false]);
+      assert.deepEqual(regressed.reasons, [`notes: ${FINDINGS.regressed[0].detail}`]);
+      const inconclusive = judgeResources('notes', report('inconclusive', 'mb', tree), 'mb', tree, true);
+      assert.deepEqual([inconclusive.state, inconclusive.blocking], ['inconclusive', false]);
+      assert.match(inconclusive.reasons[0], /could not tell \(the change's own workload failed/);
+      for (const verdict of ['pass', 'not-applicable'] as const) {
+        const r = judgeResources('notes', report(verdict, 'mb', tree), 'mb', tree, true);
+        assert.deepEqual([r.state, r.blocking, r.reasons], [verdict, false, []]);
+      }
+    });
+    it('counts no, stale or other-base evidence as missing: blocking only when required', () => {
+      const cases: Array<[string, ResourcesReport | undefined, RegExp]> = [
+        ['none', undefined, /no resources\.json/],
+        ['another base', report('pass', 'other', tree), /another base/],
+        ['another commit', report('pass', 'mb', { ...tree, sha: 'b'.repeat(40) }), /stale: it was computed on commit/],
+        ['an edited tree', report('pass', 'mb', { ...tree, dirty: true, fingerprint: 'g' }), /stale: the working tree/],
+        ['no commit', report('pass', 'mb', { sha: null, dirty: false, fingerprint: null }), /not bound to a commit/],
+      ];
+      for (const [what, evidence, why] of cases) {
+        const required = judgeResources('notes', evidence, 'mb', tree, true);
+        assert.deepEqual([required.state, required.blocking], ['missing', true], what);
+        assert.match(required.reasons[0], /^notes: resource budgets not measured: /, what);
+        assert.match(required.reasons[0], why, what);
+        assert.match(required.reasons[0], /run vgate resources --service notes --base <base>/, what);
+        const optional = judgeResources('notes', evidence, 'mb', tree, false);
+        assert.deepEqual([optional.state, optional.blocking], ['missing', false], what);
+      }
+      assert.equal(
+        judgeResources('notes', report('breach', 'mb', { ...tree, sha: 'b'.repeat(40) }), 'mb', tree, false).blocking,
+        false,
+        'a stale breach says nothing about this tree',
+      );
+    });
+    it('never takes the verdict field over its findings, nor an unknown verdict for a pass', () => {
+      const forged = report('pass', 'mb', tree, { findings: [finding('block')] });
+      assert.equal(judgeResources('notes', forged, 'mb', tree, false).state, 'breach');
+      const quiet = report('not-applicable', 'mb', tree, { findings: [finding('approve')] });
+      assert.equal(judgeResources('notes', quiet, 'mb', tree, false).state, 'regressed');
+      const odd = report('pass', 'mb', tree, { verdict: 'great' as ResourcesReport['verdict'] });
+      assert.equal(judgeResources('notes', odd, 'mb', tree, false).state, 'inconclusive');
+    });
+  });
+
+  describe('decideFrom', () => {
+    const lowRisk: RiskReport = { tier: 'low', matches: [], low: 1, rules: 'built-in' };
+    const green: ServiceDecision = {
+      name: 'notes',
+      change: 'affected',
+      gate: 'pass',
+      guard: 'auto',
+      failures: [],
+      guardFindings: [],
+      knownFailures: [],
+    };
+    const decideWith = (check: ResourcesCheck) =>
+      decideFrom({
+        affected: ['notes'],
+        risk: lowRisk,
+        policy: { autoMerge: 'low' },
+        services: [green],
+        resources: [check],
+      });
+    const judged = (verdict: ResourcesReport['verdict'] | undefined, required = false) =>
+      judgeResources('notes', verdict && report(verdict, 'mb', tree), 'mb', tree, required);
+
+    it('blocks a breach, asks for a regression or an inconclusive run, merges a pass', () => {
+      assert.equal(decideWith(judged('breach')).decision, 'blocked');
+      assert.equal(decideWith(judged('regressed')).decision, 'needs-approval');
+      assert.equal(decideWith(judged('inconclusive')).decision, 'needs-approval');
+      assert.deepEqual(decideWith(judged('regressed')).reasons, [`notes: ${FINDINGS.regressed[0].detail}`]);
+      assert.equal(decideWith(judged('pass')).decision, 'merge');
+      assert.equal(decideWith(judged('not-applicable')).decision, 'merge');
+    });
+    it('blocks on missing evidence only when it is required', () => {
+      const blocked = decideWith(judged(undefined, true));
+      assert.equal(blocked.decision, 'blocked');
+      assert.match(blocked.reasons[0], /resource budgets not measured/);
+      assert.equal(decideWith(judged(undefined, false)).decision, 'merge');
+    });
+  });
+
+  describe('evidence', () => {
+    const write2 = (dir: string, files: Array<[string, ResourcesReport]>) => {
+      for (const [name, r] of files) {
+        mkdirSync(join(dir, name), { recursive: true });
+        writeFileSync(join(dir, name, 'resources.json'), JSON.stringify(r));
+      }
+    };
+    it('of two reports for one service the worse wins, in either order', () => {
+      const pairs: Array<[ResourcesReport['verdict'], ResourcesReport['verdict']]> = [
+        ['breach', 'pass'],
+        ['inconclusive', 'regressed'],
+        ['regressed', 'pass'],
+        ['pass', 'not-applicable'],
+        ['regressed', 'not-applicable'],
+      ];
+      for (const [worse, better] of pairs)
+        for (const order of [
+          [worse, better],
+          [better, worse],
+        ]) {
+          const dir = mkdtempSync(join(tmpdir(), 'vgate-res-evidence-'));
+          dirs.push(dir);
+          write2(dir, [
+            ['a', report(order[0], 'mb', tree)],
+            ['b', report(order[1], 'mb', tree)],
+          ]);
+          const evidence = readEvidence(dir, dir);
+          assert.equal(evidence.resources.get('notes')?.verdict, worse, `${order.join(' then ')}`);
+          assert.equal(evidence.read.length, 2);
+        }
+    });
+    it('ranks a report by its findings too: a pass with a blocking finding is a breach', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'vgate-res-evidence-'));
+      dirs.push(dir);
+      write2(dir, [
+        ['a', report('pass', 'mb', tree, { findings: [finding('block')] })],
+        ['b', report('regressed', 'mb', tree)],
+      ]);
+      assert.equal(readEvidence(dir, dir).resources.get('notes')?.findings[0]?.severity, 'block');
+    });
+  });
+
+  describe('decide (git and evidence files)', () => {
+    const requiredYaml = 'version: 0.2.0\nservicesDir: regression\npolicy:\n  autoMerge: low\n  resources: required\n';
+    /** A feature branch that changes the notes service's code. */
+    function featureRepo(vgate?: string): { root: string; head: TreeState; mergeBase: string } {
+      const root = monorepo(vgate);
+      run(root, 'checkout', '-q', '-b', 'feature');
+      write(root, 'apps/notes/main.go', 'package main // feature\n');
+      run(root, 'commit', '-qam', 'feature');
+      const head = treeState(readProject(root));
+      write(root, 'evidence/notes/verdict.json', verdict(root, 'notes', { commit: head }));
+      write(root, 'evidence/notes/guard.json', JSON.stringify({ ...(JSON.parse(guardJson('notes')) as object), head }));
+      return { root, head, mergeBase: run(root, 'merge-base', 'main', 'HEAD') };
+    }
+    const decision = async (root: string) => {
+      const result = await decide(readProject(root), { base: 'main', evidence: join(root, 'evidence') });
+      return { result, d: result.data as Decision, md: readFileSync(join(root, 'reports/decision.md'), 'utf8') };
+    };
+    const evidence = (root: string, r: ResourcesReport, at = 'evidence/notes/resources.json') =>
+      write(root, at, JSON.stringify(r));
+
+    it('blocks on a measured breach without the policy, and says what leaked in the comment', async () => {
+      const { root, head, mergeBase } = featureRepo();
+      evidence(root, report('breach', mergeBase, head));
+      const { d, md } = await decision(root);
+      assert.equal(d.decision, 'blocked');
+      assert.deepEqual(d.reasons, [`notes: ${FINDINGS.breach[0].detail}`]);
+      assert.equal(d.resources?.[0]?.state, 'breach');
+      assert.match(md, /\*\*Resource budgets\*\*/);
+      assert.match(md, /- notes: ❌ a leak or a broken limit/);
+      assert.match(md, /\| \| Signal \| What \| Base \| Head \| Limit \|/);
+      assert.match(md, /\| blocks \| open files \| open file descriptors grew by 4 per round .* \| 0 \| 4 \| 2 \|/);
+      assert.match(md, /\| note \| open files \| GET \/orders got faster/);
+      const json = JSON.parse(readFileSync(join(root, 'reports/decision.json'), 'utf8')) as Decision;
+      assert.equal(json.resources?.[0]?.state, 'breach');
+    });
+    it('asks a person for a regression or an inconclusive run, and merges a pass', async () => {
+      for (const [verdict, expected] of [
+        ['regressed', 'needs-approval'],
+        ['inconclusive', 'needs-approval'],
+        ['pass', 'merge'],
+      ] as const) {
+        const { root, head, mergeBase } = featureRepo(requiredYaml);
+        evidence(root, report(verdict, mergeBase, head));
+        const { d, md } = await decision(root);
+        assert.equal(d.decision, expected, `${verdict}: ${d.reasons.join('; ')}`);
+        if (verdict === 'regressed')
+          assert.match(md, /\| needs a person \| response time \(POST \/orders\) \| POST \/orders p95 went from 12 ms/);
+      }
+    });
+    it('with policy.resources required, blocks on missing, stale or other-base evidence, and says how to fix it', async () => {
+      const { root } = featureRepo(requiredYaml);
+      const missing = await decision(root);
+      assert.equal(missing.d.decision, 'blocked');
+      assert.match(missing.d.reasons[0], /^notes: resource budgets not measured: no resources\.json/);
+      assert.ok(
+        missing.result.next?.includes('vgate resources --service notes --base main'),
+        missing.result.next?.join(),
+      );
+      assert.match(missing.md, /- notes: ❌ not measured, and the project requires it/);
+
+      for (const [what, stale] of [
+        ['another commit', (head: TreeState, mb: string) => report('pass', mb, { ...head, sha: 'b'.repeat(40) })],
+        ['another base', (head: TreeState) => report('pass', 'c'.repeat(40), head)],
+      ] as const) {
+        const repo = featureRepo(requiredYaml);
+        evidence(repo.root, stale(repo.head, repo.mergeBase));
+        const { d } = await decision(repo.root);
+        assert.equal(d.decision, 'blocked', what);
+        assert.match(
+          d.reasons.join('\n'),
+          /resource budgets not measured: the evidence (is stale|was measured against another base)/,
+        );
+      }
+    });
+    it('without the policy, missing or stale evidence has no effect', async () => {
+      const { root, head, mergeBase } = featureRepo();
+      assert.equal((await decision(root)).d.decision, 'merge');
+      evidence(root, report('breach', mergeBase, { ...head, sha: 'b'.repeat(40) }));
+      const { d } = await decision(root);
+      assert.equal(d.decision, 'merge', d.reasons.join('; '));
+      assert.equal(d.resources?.[0]?.state, 'missing');
+    });
+    it('never lets a stale file hide a current breach or regression (without the policy)', async () => {
+      const { root, head, mergeBase } = featureRepo();
+      const older = { ...head, sha: 'b'.repeat(40) };
+      // File order puts the stale one first; equally bad, it used to be the one kept, and then judged missing.
+      evidence(root, report('breach', mergeBase, older), 'evidence/a/resources.json');
+      evidence(root, report('breach', mergeBase, head), 'evidence/b/resources.json');
+      const breach = await decision(root);
+      assert.equal(breach.d.decision, 'blocked', breach.d.reasons.join('; '));
+      assert.equal(breach.d.resources?.[0]?.state, 'breach');
+      evidence(root, report('regressed', mergeBase, head), 'evidence/b/resources.json');
+      const regressed = await decision(root);
+      assert.equal(regressed.d.decision, 'needs-approval', regressed.d.reasons.join('; '));
+      assert.equal(regressed.d.resources?.[0]?.state, 'regressed');
+    });
+    it('never lets a stale or other-base file stand in for a current pass (with the policy)', async () => {
+      const { root, head, mergeBase } = featureRepo(requiredYaml);
+      evidence(root, report('pass', mergeBase, head), 'evidence/a/resources.json');
+      evidence(root, report('breach', mergeBase, { ...head, sha: 'b'.repeat(40) }), 'evidence/b/resources.json');
+      evidence(root, report('inconclusive', 'c'.repeat(40), head), 'evidence/c/resources.json');
+      const { d } = await decision(root);
+      assert.equal(d.decision, 'merge', d.reasons.join('; '));
+      assert.equal(d.resources?.[0]?.state, 'pass');
+    });
+    it('renders a report with a change-only phase (sides.extra) and neutral context notes', async () => {
+      const { root, head, mergeBase } = featureRepo();
+      const side = {
+        side: 'head' as const,
+        start: { at: 0, rssBytes: null, fds: null, tcp: null, threads: null, cpuSeconds: null },
+        rounds: [],
+        probe: 'container' as const,
+      };
+      evidence(
+        root,
+        report('pass', mergeBase, head, {
+          sides: { base: side, head: side, extra: side },
+          findings: [
+            finding('note', {
+              kind: 'context',
+              signal: 'workload',
+              detail: '2 tests the change adds ran on its code alone',
+            }),
+          ],
+        }),
+      );
+      const { d, md } = await decision(root);
+      assert.equal(d.decision, 'merge', d.reasons.join('; '));
+      assert.match(md, /\| note \| the test run \| 2 tests the change adds ran on its code alone \|/);
+    });
+    it('lets the worse of two reports decide', async () => {
+      const { root, head, mergeBase } = featureRepo();
+      evidence(root, report('pass', mergeBase, head), 'evidence/a/resources.json');
+      evidence(root, report('breach', mergeBase, head), 'evidence/b/resources.json');
+      evidence(root, report('not-applicable', mergeBase, head), 'evidence/c/resources.json');
+      assert.equal((await decision(root)).d.decision, 'blocked');
+    });
+    it('requires nothing of a change that touches no service source (docs only)', async () => {
+      const root = monorepo(requiredYaml);
+      run(root, 'checkout', '-q', '-b', 'docs');
+      write(root, 'README.md', '# repo, better explained\n');
+      run(root, 'commit', '-qam', 'docs');
+      mkdirSync(join(root, 'evidence'), { recursive: true });
+      const { d } = await decision(root);
+      assert.equal(d.decision, 'merge', d.reasons.join('; '));
+      assert.deepEqual(d.resources, []);
+    });
+    it("holds the change to the merge base's policy: turning policy.resources off in the pull request does not skip it", async () => {
+      const root = monorepo(requiredYaml);
+      run(root, 'checkout', '-q', '-b', 'feature');
+      write(root, 'vgate.yaml', 'version: 0.2.0\nservicesDir: regression\npolicy:\n  autoMerge: low\n');
+      write(root, 'apps/notes/main.go', 'package main // feature\n');
+      run(root, 'commit', '-qam', 'feature');
+      mkdirSync(join(root, 'evidence'), { recursive: true });
+      const { d } = await decision(root);
+      assert.equal(d.decision, 'blocked');
+      assert.ok(
+        d.reasons.some((r) => /^notes: resource budgets not measured/.test(r)),
+        d.reasons.join('\n'),
+      );
+    });
+  });
+});
+
+describe('evidence about this change only: the worst of the current reports', () => {
+  const tree: TreeState = { sha: 'a'.repeat(40), dirty: false, fingerprint: 'f' };
+  const older: TreeState = { ...tree, sha: 'b'.repeat(40) };
+  it('migrations: a stale blocked file neither blocks a current safe one nor hides a current blocked one', () => {
+    const m = (verdict: MigrationsReport['verdict'], commit: TreeState, mergeBase = 'mb') =>
+      ({
+        schema: 'vgate.migrations/1',
+        service: 'items',
+        mergeBase,
+        commit,
+        verdict,
+        reasons: [verdict],
+      }) as unknown as MigrationsReport;
+    const judge = (reports: MigrationsReport[]) => judgeMigrations('items', ['db/1.sql'], reports, 'mb', tree).state;
+    assert.equal(judge([m('blocked', older), m('safe', tree)]), 'safe');
+    assert.equal(judge([m('blocked', tree, 'other'), m('safe', tree)]), 'safe');
+    assert.equal(judge([m('blocked', older), m('blocked', tree)]), 'blocked');
+    assert.equal(judge([m('safe', tree), m('needs-approval', tree)]), 'needs-approval', 'the worst current one');
+    assert.equal(judge([m('safe', older)]), 'missing');
+  });
+  it('mutation: a stale low score neither stands in for a current one nor hides a current low one', () => {
+    const r = (score: number, commit: TreeState, mergeBase = 'mb') =>
+      ({
+        schema: 'vgate.mutation/1',
+        service: 'orders',
+        mergeBase,
+        commit,
+        verdict: 'pass',
+        counts: { killed: Math.round(score * 10), survived: 10 - Math.round(score * 10), score },
+        mutants: [],
+        reasons: [],
+      }) as unknown as MutationReport;
+    const judge = (reports: MutationReport[]) => judgeMutation('orders', reports, 'mb', tree, 0.7);
+    assert.equal(judge([r(0.1, older), r(0.9, tree)]).state, 'pass');
+    assert.equal(judge([r(0.1, tree, 'other'), r(0.9, tree)]).state, 'pass');
+    const low = judge([r(0.1, older), r(0.5, tree), r(0.9, tree)]);
+    assert.deepEqual([low.state, low.score], ['below', 0.5], 'the weakest current one');
+    assert.match(judge([r(0.9, older)]).reasons[0], /stale/);
+  });
+});
+
+describe('malformed evidence ranks', () => {
+  it('a NaN rank counts as the worst and never hides a worse report', () => {
+    const now: TreeState = { sha: 'abc', fingerprint: 'f' } as TreeState;
+    const a = { mergeBase: 'm', commit: now, rank: Number.NaN };
+    const b = { mergeBase: 'm', commit: now, rank: 3 };
+    for (const order of [
+      [a, b],
+      [b, a],
+    ]) {
+      const picked = currentWorst(order, 'm', now, (r) => r.rank);
+      assert.ok('report' in picked);
+      assert.equal(Number.isNaN(picked.report.rank), true);
+    }
   });
 });

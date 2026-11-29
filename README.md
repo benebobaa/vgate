@@ -8,7 +8,7 @@ Works with **Claude Code**, **Cursor**, **Codex**, **Antigravity**, **OpenCode**
 
 ## Why vgate
 
-- **Deterministic first**: Polyglot architecture guardrails (`guardrails.yaml` + ratchets) and real runtime gates (API contracts, Chromium UI, migrations, mutation strength) judge PRs without model guesswork.
+- **Deterministic first**: Polyglot architecture guardrails (`guardrails.yaml` + ratchets) and real runtime gates (API contracts, Chromium UI, migrations, mutation strength, resource budgets against the merge base) judge PRs without model guesswork.
 - **Un-gameable judge**: CI pins the binary and reads policy/`guardrails.yaml` from trunk, supports HMAC/Ed25519 verdict signing, and routes UX-touching diffs to human approval (`vgate decide`).
 - **Vendor-agnostic**: A single binary projects non-clobbering `vgate-*` skills across agent harnesses, dispatches cross-vendor verifiers, and speaks stdio MCP (`vgate mcp`).
 
@@ -26,7 +26,7 @@ vgate doctor --fix && vgate gate --service api
 | Pillar                | Mechanism                                                                           | Guide                                                                        |
 | --------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | Guardrails & Ratchets | Boundaries, banned patterns with `replaceWith`, presets, fixtures (`--test`)        | [docs/guard.md](docs/guard.md)                                               |
-| Live Runtime Gates    | OpenAPI, Schemathesis, Playwright UI, migrations, `vgate mutate`                    | [docs/deploy-safety.md](docs/deploy-safety.md)                               |
+| Live Runtime Gates    | OpenAPI, Schemathesis, Playwright UI, migrations, `vgate mutate`, `vgate resources` | [docs/deploy-safety.md](docs/deploy-safety.md)                               |
 | Trunk-Executed Guard  | `vgate guard` & `repo-guard` block weakened specs, ratchets, or judge files         | [docs/pr-verification.md](docs/pr-verification.md)                           |
 | Cross-Vendor Verifier | Separate-family live-app verifier layered fail-closed over deterministic gates      | [docs/architecture-agentic-factory.md](docs/architecture-agentic-factory.md) |
 | Harness Skills & MCP  | Multi-harness `vgate-*` skills, 1-source `vgate-verify`, stdio JSON-RPC `vgate mcp` | [docs/cli.md](docs/cli.md)                                                   |
@@ -59,7 +59,7 @@ Full command reference: [docs/cli.md](docs/cli.md) or `vgate help --json`.
 - [Installation](docs/install.md) — version pinning, minisign verification, Linux/macOS setup
 - [CI Integration](docs/ci.md) — GitHub Actions (`repo-guard` + `decide`) and GitLab components
 - [PR Verification](docs/pr-verification.md) — risk tiers, human-taste UX rules, failure triage
-- [Frontend](docs/frontend.md) · [Deploy Safety](docs/deploy-safety.md) · [Mutation](docs/mutation.md) · [Dependencies](docs/dependencies.md) · [Releasing](docs/releasing.md)
+- [Frontend](docs/frontend.md) · [Deploy Safety](docs/deploy-safety.md) · [Mutation](docs/mutation.md) · [Resources](docs/resources.md) · [Dependencies](docs/dependencies.md) · [Releasing](docs/releasing.md)
 
 ## Development & License
 
