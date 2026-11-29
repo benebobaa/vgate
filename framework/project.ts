@@ -67,6 +67,16 @@ export interface MutationSettings {
 
 export const DEFAULT_MUTATION: MutationSettings = { budget: 20, timeoutMs: 10 * 60_000 };
 
+/** `hooks:` in vgate.yaml: what the agent's own hooks must attest before a change merges (verification/claim.ts). */
+export interface HooksSettings {
+  /** A change must carry a verified author claim; without one a person approves (default false: today's behaviour). */
+  requireClaim: boolean;
+  /** A hook that cannot decide denies (default true). */
+  failClosed: boolean;
+}
+
+export const DEFAULT_HOOKS: HooksSettings = { requireClaim: false, failClosed: true };
+
 /**
  * Where the version running in an environment publishes its contract: a git ref of the deployed version
  * (`tag:<glob>` = the newest tag matching, by version order; or any branch, tag or sha), or the live contract's URL.
@@ -213,6 +223,8 @@ export interface ProjectConfig {
   deploy?: DeployConfig;
   /** `mutation:` with its defaults (absent in hand-built configs: use DEFAULT_MUTATION). */
   mutation?: MutationSettings;
+  /** `hooks:` with its defaults (absent in hand-built configs: use DEFAULT_HOOKS). */
+  hooks?: HooksSettings;
   /** Optional vendor-agnostic agent harness/runner settings. */
   agents?: AgentsSettings;
   /** Optional cross-vendor role assignments for author/verifier/coordinator separation. */
@@ -259,6 +271,29 @@ function parseMutation(value: unknown, file: string): MutationSettings {
   let timeoutMs = DEFAULT_MUTATION.timeoutMs;
   if (raw.timeout !== undefined) timeoutMs = durationMs(raw.timeout, `${file}: mutation.timeout`);
   return { budget, timeoutMs };
+}
+
+const ALLOWED_HOOKS_KEYS = new Set(['requireClaim', 'failClosed']);
+
+/** `hooks: { requireClaim: false, failClosed: true }`, both optional and defaulted; an unknown key is an error. */
+function parseHooks(value: unknown, file: string): HooksSettings {
+  if (value === undefined || value === null) return DEFAULT_HOOKS;
+  if (typeof value !== 'object' || Array.isArray(value)) throw new Error(`${file}: hooks must be a mapping`);
+  const raw = value as Record<string, unknown>;
+  const unknownKeys = Object.keys(raw).filter((k) => !ALLOWED_HOOKS_KEYS.has(k));
+  if (unknownKeys.length > 0) {
+    throw new Error(
+      `${file}: unknown hooks key(s): ${unknownKeys.join(', ')}. Allowed: ${[...ALLOWED_HOOKS_KEYS].join(', ')}`,
+    );
+  }
+  const hooks: HooksSettings = { ...DEFAULT_HOOKS };
+  for (const key of ['requireClaim', 'failClosed'] as const) {
+    const given = raw[key];
+    if (given === undefined) continue;
+    if (typeof given !== 'boolean') throw new Error(`${file}: hooks.${key} must be true or false`);
+    hooks[key] = given;
+  }
+  return hooks;
 }
 
 /** `10m`, `90s`, `1h`, or a number of seconds, in milliseconds. */
@@ -310,6 +345,7 @@ const ALLOWED_PROJECT_KEYS = new Set([
   'risk',
   'deploy',
   'mutation',
+  'hooks',
   'agents',
   'roles',
   'budgets',
@@ -333,6 +369,7 @@ export function readProject(root: string): ProjectConfig {
       declared: false,
       policy: DEFAULT_POLICY,
       mutation: DEFAULT_MUTATION,
+      hooks: DEFAULT_HOOKS,
     };
   }
   const raw = (parse(readFileSync(file, 'utf8')) ?? {}) as Record<string, unknown>;
@@ -387,6 +424,7 @@ export function readProject(root: string): ProjectConfig {
     risk: parseRisk(raw.risk, file),
     deploy: parseDeploy(raw.deploy, file),
     mutation: parseMutation(raw.mutation, file),
+    hooks: parseHooks(raw.hooks, file),
     ...(agents ? { agents } : {}),
     ...(roles ? { roles } : {}),
     ...(budgets ? { budgets } : {}),

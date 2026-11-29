@@ -36,7 +36,7 @@ function matchVendorFamily(text: string): string | undefined {
   if (/(^|[^a-z0-9])(grok|xai|x-ai)([^a-z0-9]|$)/.test(lower) || lower.includes('grok')) {
     return 'xai';
   }
-  if (lower.includes('deepseek')) {
+  if (lower.includes('deepseek') || /(^|[^a-z0-9])dsh([^a-z0-9]|$)/.test(lower)) {
     return 'deepseek';
   }
   if (/(^|[^a-z0-9])(llama|meta)([^a-z0-9]|$)/.test(lower) || lower.includes('llama')) {

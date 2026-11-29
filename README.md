@@ -30,6 +30,7 @@ vgate doctor --fix && vgate gate --service api
 | Trunk-Executed Guard  | `vgate guard` & `repo-guard` block weakened specs, ratchets, or judge files         | [docs/pr-verification.md](docs/pr-verification.md)                           |
 | Cross-Vendor Verifier | Separate-family live-app verifier layered fail-closed over deterministic gates      | [docs/architecture-agentic-factory.md](docs/architecture-agentic-factory.md) |
 | Harness Skills & MCP  | Multi-harness `vgate-*` skills, 1-source `vgate-verify`, stdio JSON-RPC `vgate mcp` | [docs/cli.md](docs/cli.md)                                                   |
+| Enforcement Plane     | `vgate hook` lifecycle checks + signed `vgate.claim/1` author claims                | [docs/hooks.md](docs/hooks.md)                                               |
 | Metrics & Factory     | 5-KPI ledger, advisory maturity, experimental primitives (`DockerSandbox`)          | [docs/architecture-agentic-factory.md](docs/architecture-agentic-factory.md) |
 
 ## Core Commands

@@ -22,6 +22,12 @@
  * evidence: tests that catch fewer planted bugs than the policy asks, a score that could not be measured, or no current
  * evidence need a human (docs/mutation.md). Never a block: mutation measures the tests, not the code's correctness.
  *
+ * With `hooks.requireClaim` in vgate.yaml it also asks who wrote the change: the author's own hook invocation writes a
+ * signed `vgate.claim/1` claim into the evidence directory (packages/verification/claim.ts), bound to the commit and the
+ * working-tree fingerprint. A claim that does not verify, that names another tree, or that is not there leaves the author
+ * family `unknown`; with `hooks.requireClaim` an unattested change needs a person, never a block. A verified claim also
+ * lets decide check separation of powers against the families the verifier lanes recorded.
+ *
  * It writes reports/decision.json (`vgate.decision/1`) and reports/decision.md, the pull-request comment: a person
  * who never reads code can see what was verified and why the change can or cannot merge.
  */
@@ -33,6 +39,14 @@ import { touchedMigrations } from '../framework/env/migrate.ts';
 import type { Policy, ProjectConfig } from '../framework/project.ts';
 import { GUARDRAILS_FILE, type LintReport } from '../packages/guardrails/index.ts';
 import { buildReviewBundle, type ReviewBundle } from '../packages/verification/artifacts.ts';
+import {
+  CLAIM_SCHEMA,
+  claimAuthorFamily,
+  claimPath,
+  readClaim,
+  verifyClaim,
+  type AuthorClaim,
+} from '../packages/verification/claim.ts';
 import type { FlakeEvaluation } from '../packages/verification/flake.ts';
 import { canCarryVerdict, computeSemanticPatchId } from '../packages/verification/patch-id.ts';
 import { verifyEvidenceSignature, type SignedEnvelope } from '../packages/verification/signing.ts';
@@ -121,6 +135,19 @@ export interface MutationCheck {
   }>;
 }
 
+/** Who wrote the change, when a verified `vgate.claim/1` claim travelled with the evidence. */
+export interface AuthorAttestation {
+  harness: string;
+  family: string;
+  model?: string;
+  sessionId?: string;
+  /** The environment variables the detection rested on, exactly as the claim recorded them. */
+  evidence: Record<string, string>;
+  /** What the caller declared on the command line, when it did: kept to expose disagreements with the detection. */
+  declared?: { harness?: string; model?: string };
+  at: string;
+}
+
 export interface VerifierCheck {
   state: 'pass' | 'pass-notes' | 'fail' | 'missing' | 'not-required';
   reasons: string[];
@@ -145,6 +172,8 @@ export interface Decision {
   mutation?: MutationCheck[];
   /** Independent live-app verifier result stacked fail-closed over deterministic gates. */
   verifier?: VerifierCheck;
+  /** The attested author, when a verified claim for this tree travelled with the evidence. Absent otherwise. */
+  author?: AuthorAttestation;
   /** Flake policy evaluation when live-app flake telemetry is present. */
   flake?: FlakeEvaluation;
   /** Codebase guardrails lint report when present in evidence. */
@@ -509,6 +538,74 @@ function judgeGuard(
   return { guard: 'auto', guardFindings: [] };
 }
 
+/**
+ * The author claim for the tree being judged, from the evidence directory, when it verifies. A claim that is missing,
+ * that is not a readable `vgate.claim/1`, that is signed but cannot be verified (no key configured, or another key),
+ * or that names another commit or another working tree is *absent*: never trusted. The reason is returned so the
+ * decision can say why, in `evidence.ignored`.
+ */
+export function readAuthorClaim(
+  evidenceDir: string,
+  tree: TreeState,
+  verifyKey: string | undefined,
+): { claim?: AuthorClaim; reason?: string } {
+  const file = claimPath(evidenceDir, tree.sha);
+  const claim = readClaim(file);
+  if (!claim) return { reason: existsSync(file) ? `not a readable ${CLAIM_SCHEMA} author claim` : undefined };
+  if (!verifyKey) return { reason: 'the author claim is signed but no VGATE_SIGNING key is configured to verify it' };
+  const checked = verifyClaim(claim, verifyKey);
+  if (!checked.ok || !checked.claim) return { reason: checked.reason ?? 'the author claim did not verify' };
+  if (checked.claim.tree.headSha !== tree.sha)
+    return { reason: 'the author claim describes another commit than the one judged' };
+  if (tree.fingerprint === null || checked.claim.tree.fingerprint !== tree.fingerprint)
+    return { reason: 'the author claim describes another working tree than the one judged' };
+  return { claim: checked.claim };
+}
+
+/**
+ * Separation of powers where one side is now attested: the claim says which vendor family wrote the change, so a
+ * verifier lane in that same family (or one whose family cannot be resolved) cannot show independence, and a verifier
+ * report that names another author than the claim disagrees with it. Only meaningful with a verified claim.
+ */
+export function separationOfPowers(
+  authorFamily: string,
+  report: VerifierReport | undefined,
+): { ok: boolean; reasons: string[] } {
+  if (!report || authorFamily === 'unknown') return { ok: true, reasons: [] };
+  const reasons: string[] = [];
+  for (const lane of report.lanes) {
+    const family = typeof lane.family === 'string' && lane.family.trim() !== '' ? lane.family.trim() : 'unknown';
+    if (family === 'unknown')
+      reasons.push(
+        `separation of powers: verifier lane "${lane.lane}" (${lane.harness}) records no vendor family, so that its verification is independent of the ${authorFamily} author cannot be shown`,
+      );
+    else if (family === authorFamily)
+      reasons.push(
+        `separation of powers: the change was written by a ${authorFamily} agent (attested claim) and verified by "${lane.lane}" (${lane.harness}), which runs in that same vendor family: a person confirms the verification is independent`,
+      );
+  }
+  const recorded = typeof report.authorFamily === 'string' ? report.authorFamily.trim() : '';
+  if (recorded !== '' && recorded !== 'unknown' && recorded !== authorFamily)
+    reasons.push(
+      `the verifier's report names "${recorded}" as the author's vendor family, the attested claim says "${authorFamily}": a person confirms which agent wrote the change`,
+    );
+  return { ok: reasons.length === 0, reasons };
+}
+
+/** What `decision.json` records about an attested author. */
+function authorAttestation(claim: AuthorClaim): AuthorAttestation {
+  const { detected } = claim;
+  return {
+    harness: detected.harness,
+    family: detected.family,
+    ...(detected.model ? { model: detected.model } : {}),
+    ...(detected.sessionId ? { sessionId: detected.sessionId } : {}),
+    evidence: detected.evidence,
+    ...(claim.declared ? { declared: claim.declared } : {}),
+    at: claim.at,
+  };
+}
+
 export interface DecideOptions {
   base: string | undefined;
   evidence: string | undefined;
@@ -528,6 +625,12 @@ export function decideFrom(input: {
   flake?: FlakeEvaluation;
   lint?: { ok: boolean; violations: number };
   signatureErrors?: string[];
+  /** The verified author claim for this tree, when the evidence carried one: read and verified by the caller. */
+  claim?: AuthorClaim;
+  /** `hooks.requireClaim`: without a verified claim, authorship is unattested and a person approves. */
+  requireClaim?: boolean;
+  /** Separation-of-powers findings about the attested author and the verifier, judged by the caller. */
+  separation?: { ok: boolean; reasons: string[] };
 }): { decision: DecisionKind; reasons: string[] } {
   const reasons: string[] = [];
   const affected = input.services.filter((s) => s.change === 'affected');
@@ -602,6 +705,12 @@ export function decideFrom(input: {
         ? `policy: every change needs a human (policy.autoMerge: none in vgate.yaml)`
         : `risk ${input.risk.tier} is above what may merge alone (policy.autoMerge: ${input.policy.autoMerge})`,
     );
+  // Authorship nobody attested, when the project asks for a claim: a person confirms who wrote this. Never a block.
+  if (input.requireClaim === true && !input.claim)
+    reasons.push(
+      'authorship could not be attested: no verified author claim travels with the evidence for this change (hooks.requireClaim in vgate.yaml), so a person confirms which agent wrote it before it merges',
+    );
+  if (input.separation && !input.separation.ok) reasons.push(...input.separation.reasons);
   if (reasons.length > 0) return { decision: 'needs-approval', reasons };
   if (input.affected.length === 0) return { decision: 'merge', reasons: ['no service is affected by this change'] };
   return {
@@ -764,6 +873,13 @@ export function renderMarkdown(d: Decision): string {
       '',
     );
   }
+  if (d.author) {
+    const who = `${mdText(d.author.harness)} / ${mdText(d.author.family)}`;
+    lines.push(
+      `**Author (attested)**: ${who}${d.author.model ? ` (${mdCode(d.author.model)})` : ''}${d.author.sessionId ? `, session ${mdCode(d.author.sessionId)}` : ''}`,
+      '',
+    );
+  }
   if (d.verifier && d.verifier.state !== 'not-required') {
     const icon = d.verifier.state === 'pass' ? '✅' : d.verifier.state === 'pass-notes' ? '🟡' : '❌';
     lines.push(
@@ -906,6 +1022,13 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
     trunkVerifier.wordingOnlyGlobs.every((g): g is string => typeof g === 'string')
       ? trunkVerifier.wordingOnlyGlobs
       : project.verifier?.wordingOnlyGlobs;
+  const trunkHooks =
+    trunkVgate?.hooks && typeof trunkVgate.hooks === 'object' && !Array.isArray(trunkVgate.hooks)
+      ? (trunkVgate.hooks as Record<string, unknown>)
+      : undefined;
+  // From the merge base like the policy: a PR that turns hooks.requireClaim off in vgate.yaml cannot dodge the check.
+  const requireClaim =
+    typeof trunkHooks?.requireClaim === 'boolean' ? trunkHooks.requireClaim : project.hooks?.requireClaim === true;
   const guardrailsOnTrunk =
     git(change.top, ['cat-file', '-e', `${change.mergeBase}:${projectPrefix}${GUARDRAILS_FILE}`]).code === 0;
 
@@ -914,6 +1037,17 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
   const evidence = readEvidence(evidenceDir, process.cwd());
   // The tree this decision is about; the evidence directory is vgate's own input, not part of the change.
   const now = treeState(project, [evidenceDir]);
+  // Claims travel with the evidence; only one that verifies and describes this very tree counts as attested.
+  const claimed = readAuthorClaim(
+    evidenceDir,
+    now,
+    process.env.VGATE_SIGNING_PUBLIC_KEY ?? process.env.VGATE_SIGNING_KEY,
+  );
+  const claim = claimed.claim;
+  if (claimed.reason)
+    evidence.ignored.push(
+      `${relative(process.cwd(), claimPath(evidenceDir, now.sha)) || 'author claim'}: ${claimed.reason}`,
+    );
   const semanticPatch = computeSemanticPatchId(change.top, change.mergeBase);
 
   const services: ServiceDecision[] = [
@@ -1030,6 +1164,9 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
     flake: evidence.flake,
     lint: lintSummary,
     signatureErrors: [...evidence.signatureErrors, ...extraBlockers],
+    ...(claim ? { claim } : {}),
+    requireClaim,
+    ...(claim ? { separation: separationOfPowers(claimAuthorFamily(claim), evidence.verifier) } : {}),
   });
   const headSha = git(change.top, ['rev-parse', '--short', 'HEAD']).out.trim() || 'unknown';
   const dirty = git(change.top, ['status', '--porcelain']).out.trim() !== '';
@@ -1055,6 +1192,7 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
     migrations,
     mutation,
     ...(verifierJudged ? { verifier: verifierJudged } : {}),
+    ...(claim ? { author: authorAttestation(claim) } : {}),
     ...(evidence.flake ? { flake: evidence.flake } : {}),
     ...(lintSummary ? { lint: lintSummary } : {}),
     reviewBundle: { file: relative(project.root, bundleFile) || bundleFile, artifacts: bundle.artifacts.length },

@@ -210,6 +210,9 @@ servicesDir: ${input.servicesDir}
         `${input.servicesDir}/package.json`,
         `${input.servicesDir}/*/generated/`,
         `${input.reportsDir}/`,
+        // The hook trail (docs/hooks.md): local evidence of what an agent was refused, never part of the diff a gate
+        // judges. Committing it would change the working-tree fingerprint between the author's machine and CI.
+        '.vgate/',
       ].join('\n'),
     },
   );

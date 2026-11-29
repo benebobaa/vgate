@@ -40,6 +40,8 @@ import {
 } from './factory-commands.ts';
 import { gate, STEPS, VERDICT_FILE } from './gate.ts';
 import { GUARD_FILE, guard } from './guard.ts';
+import { hook, hooks, parseHookEvent } from './hook.ts';
+import { HOOK_EVENTS } from '../packages/adapters/hook-protocol.ts';
 import { init } from './init.ts';
 import { CLI, emit, EXIT, UsageError, type Result } from './output.ts';
 import { listServices, requireProject, resolveService } from './project.ts';
@@ -66,6 +68,7 @@ const BOOLEANS = [
   'skip-native',
   'verify-mutation',
   'production-tuned',
+  'allow-unverified',
 ] as const;
 
 /** Everything `help` says, as data: `help --json` is how an agent discovers the tool. */
@@ -84,6 +87,18 @@ const CATALOGUE = {
       usage: `${CLI} doctor [--service <name>] [--fix]`,
       about:
         'Is this machine and project ready to run the gate? Every failed check names its fix; --fix runs the ones that only touch this project.',
+    },
+    {
+      name: 'hook',
+      usage: `${CLI} hook --event ${HOOK_EVENTS.join('|')} [--harness <id>]`,
+      about:
+        'One hook call from a coding-agent harness: allow or deny it from the evidence already on disk (a verdict for this commit and tree), append the tool call to the trail, and refresh the signed author claim. Answers in the harness protocol; exit 0 allows, non-zero denies. Runs inside the agent, so it is feedback, not the trust decision (docs/hooks.md).',
+    },
+    {
+      name: 'hooks',
+      usage: `${CLI} hooks install|status|uninstall [--harness <id>] [--dry-run] [--allow-unverified]`,
+      about:
+        'Wire the vgate hook into a harness (claude, dsh, codex, cursor, opencode, amp, agy, pi, omp, grokbot). Merges into existing config without clobbering other tools, refuses to write a format it has not verified, and reports the enforcement level it bought.',
     },
     {
       name: 'skills',
@@ -518,6 +533,16 @@ async function run(argv: string[]): Promise<Result> {
   // Every command that judges or runs the project needs the version it is pinned to.
   const pinned = pinMismatch(command, project);
   if (pinned) return pinned;
+
+  // A harness calls this at its own lifecycle points; it judges from evidence already on disk, so it runs unpinned-safe
+  // only after the same pin gate every other judging command passes.
+  if (command === 'hook') return hook(project, { event: parseHookEvent(str(args.event)), harness: str(args.harness) });
+  if (command === 'hooks')
+    return hooks(project, rest[0], {
+      harness: str(args.harness),
+      dryRun: args['dry-run'] === true,
+      allowUnverified: args['allow-unverified'] === true,
+    });
 
   if (command === 'verify') {
     if (args.base === true) throw new UsageError('--base needs a git ref, e.g. origin/main');
