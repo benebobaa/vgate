@@ -317,7 +317,9 @@ export function hook(project: ProjectConfig, options: HookOptions): Result {
   const request = normaliseRequest(options.event, harness, payload, project.root);
 
   try {
-    const tree = treeState(project, [join(project.root, '.vgate')]);
+    // `.vgate/` is vgate's own state: cli/commit.ts excludes it for every caller, so the fingerprint the gate wrote
+    // and the one compared here describe the same tree.
+    const tree = treeState(project);
     const pass = freshVerdict(project, tree);
     const decision = decideEvent(options.event, tree, pass, gateCommand);
     const rows = appendRow(project, request, decision, now);

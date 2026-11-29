@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { readProject, type ProjectConfig } from '../framework/project.ts';
 import { freshVerdict, hook, hooks, parseHookEvent } from './hook.ts';
+import { readAuthorClaim } from './decide.ts';
 import { detectAuthor } from '../packages/verification/claim.ts';
 import { treeState, type TreeState } from './commit.ts';
 
@@ -198,6 +199,35 @@ describe('vgate hook', () => {
     assert.equal(existsSync(join(config.root, '.claude', 'settings.json')), false, 'a file vgate created is removed');
     const after = (hooks(config, 'status', {}).data as { harnesses: { harness: string; status: string }[] }).harnesses;
     assert.equal(after.find((row) => row.harness === 'claude')?.status, 'missing');
+  });
+
+  it('a verdict stands on a tree that carries a trail, and the claim verifies for that same tree', () => {
+    const { project: config } = project();
+    process.env['VGATE_SIGNING_KEY'] = 'test-key-0123456789';
+    try {
+      hook(config, { event: 'session-start', harness: 'claude', stdin: '{}' });
+      assert.ok(existsSync(join(config.root, '.vgate', 'trail.jsonl')), 'the trail is on disk');
+
+      // cli/commit.ts owns the exclusion of `.vgate/`, so the fingerprint the gate would record and the one the hook
+      // compares describe the same tree. Excluding it in only one of them made every gated tree look changed.
+      const tree = treeState(config);
+      passing(config, tree);
+      assert.equal(freshVerdict(config, tree).ok, true, 'the trail is vgate state, not part of the judged tree');
+      assert.equal(hook(config, { event: 'pre-commit', harness: 'claude' }).ok, true);
+
+      const verified = readAuthorClaim(config.reportsDir, tree, 'test-key-0123456789');
+      // Attested by the environment (this session is DSH), not by what the caller declared.
+      assert.equal(verified.claim?.detected.harness, detectAuthor(process.env).harness);
+      assert.equal(verified.claim?.declared?.harness, 'claude');
+      assert.equal(readAuthorClaim(config.reportsDir, tree, 'another-key').claim, undefined, 'a wrong key is absent');
+      assert.equal(
+        readAuthorClaim(config.reportsDir, { ...tree, fingerprint: 'another-tree' }, 'test-key-0123456789').claim,
+        undefined,
+        'a claim for another tree is absent',
+      );
+    } finally {
+      delete process.env['VGATE_SIGNING_KEY'];
+    }
   });
 
   it('--event is required and must be one of the five', () => {

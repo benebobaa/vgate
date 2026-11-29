@@ -19,18 +19,24 @@ export interface TreeState {
 }
 
 /**
- * The paths vgate itself writes while it verifies (reports, the runtime links, generated contract types): never part
- * of the code under judgement, whether or not the project's .gitignore lists them.
+ * The paths vgate itself writes (reports, the hook trail, the runtime links, generated contract types): never part of
+ * the code under judgement, whether or not the project's .gitignore lists them.
+ *
+ * `.vgate/` belongs here rather than at a call site because the fingerprint is compared *across* writers and readers:
+ * the gate records one, the hook compares one, `decide` re-derives one. Any of them excluding the trail while another
+ * does not makes every tree with a trail look changed, and the disagreement shows up as a denial, not as an error.
  */
 function vgateOutput(project: ProjectConfig, top: string, extra: string[]): (path: string) => boolean {
   // Through the real root: the project path may run through a symlink (macOS /var -> /private/var), git's never does.
   const root = realpathSync(project.root);
   const reports = relative(top, join(root, relative(project.root, project.reportsDir)));
   const services = relative(top, join(root, relative(project.root, project.servicesDir)));
+  const local = relative(top, join(root, '.vgate'));
   const others = extra.map((dir) => relative(top, dir)).filter((dir) => !dir.startsWith('..'));
   const under = (dir: string, path: string) => dir !== '' && (path === dir || path.startsWith(`${dir}/`));
   return (path) =>
     under(reports, path) ||
+    under(local, path) ||
     others.some((dir) => under(dir, path)) ||
     ['node_modules', 'tsconfig.json', 'package.json'].some((name) => under(`${services}/${name}`, path)) ||
     (path.startsWith(`${services}/`) && path.slice(services.length + 1).split('/')[1] === 'generated');
