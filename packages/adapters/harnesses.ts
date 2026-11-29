@@ -2,13 +2,23 @@
  * Built-in vendor-agnostic harness definitions and cross-vendor model family inference.
  */
 
-export const BUILTIN_HARNESSES = ['agy', 'claude', 'cursor', 'codex', 'opencode', 'pi', 'omp', 'grokbot'] as const;
+export const BUILTIN_HARNESSES = [
+  'agy',
+  'claude',
+  'cursor',
+  'codex',
+  'dsh',
+  'opencode',
+  'pi',
+  'omp',
+  'grokbot',
+] as const;
 
 export type BuiltinHarness = (typeof BUILTIN_HARNESSES)[number];
 
 export type InstructionsFormat = 'agents-md' | 'claude-md' | 'cursor-mdc';
 
-export type VendorFamily = 'google' | 'anthropic' | 'openai' | 'xai' | 'cursor' | 'multi';
+export type VendorFamily = 'google' | 'anthropic' | 'openai' | 'xai' | 'cursor' | 'deepseek' | 'multi';
 
 export interface HeadlessSpec {
   command: string;
@@ -20,6 +30,18 @@ export interface HeadlessSpec {
   extraArgs?: string[];
 }
 
+/**
+ * What a harness can carry of vgate's surface. Only capabilities verified on this machine are true: `hooks` stays
+ * false where the hook install format could not be checked, because a silent no-op gate is worse than none.
+ */
+export interface HarnessCapabilities {
+  skills: boolean;
+  mcp: boolean;
+  hooks: boolean;
+  structuredOutput: boolean;
+  subagents: boolean;
+}
+
 export interface HarnessSpec {
   id: BuiltinHarness;
   displayName: string;
@@ -28,6 +50,7 @@ export interface HarnessSpec {
   format: InstructionsFormat;
   headless: HeadlessSpec;
   vendorFamily: VendorFamily;
+  capabilities?: HarnessCapabilities;
 }
 
 export const HARNESSES: Record<BuiltinHarness, HarnessSpec> = {
@@ -44,6 +67,7 @@ export const HARNESSES: Record<BuiltinHarness, HarnessSpec> = {
       modelFlag: '--model',
     },
     vendorFamily: 'google',
+    capabilities: { skills: true, mcp: false, hooks: false, structuredOutput: false, subagents: false },
   },
   claude: {
     id: 'claude',
@@ -58,6 +82,7 @@ export const HARNESSES: Record<BuiltinHarness, HarnessSpec> = {
       modelFlag: '--model',
     },
     vendorFamily: 'anthropic',
+    capabilities: { skills: true, mcp: true, hooks: true, structuredOutput: true, subagents: true },
   },
   cursor: {
     id: 'cursor',
@@ -72,6 +97,7 @@ export const HARNESSES: Record<BuiltinHarness, HarnessSpec> = {
       modelFlag: '--model',
     },
     vendorFamily: 'cursor',
+    capabilities: { skills: true, mcp: true, hooks: true, structuredOutput: false, subagents: true },
   },
   codex: {
     id: 'codex',
@@ -86,6 +112,24 @@ export const HARNESSES: Record<BuiltinHarness, HarnessSpec> = {
       modelFlag: '--model',
     },
     vendorFamily: 'openai',
+    capabilities: { skills: true, mcp: true, hooks: true, structuredOutput: false, subagents: true },
+  },
+  // DeepSeek Harness: skills under the shared `.agents/skills` directory, agents-md instructions, and a headless run
+  // mode of its own. Its enforcement surface is a plugin (`packages/adapters/hooks.ts`), not a command hook.
+  dsh: {
+    id: 'dsh',
+    displayName: 'DeepSeek Harness (dsh)',
+    skillsDir: '.agents/skills',
+    instructionsFile: 'AGENTS.md',
+    format: 'agents-md',
+    headless: {
+      command: 'dsh',
+      args: ['-p', '{{prompt}}'],
+      promptMode: 'arg',
+      modelFlag: '--model',
+    },
+    vendorFamily: 'deepseek',
+    capabilities: { skills: true, mcp: true, hooks: true, structuredOutput: true, subagents: true },
   },
   opencode: {
     id: 'opencode',
@@ -100,6 +144,7 @@ export const HARNESSES: Record<BuiltinHarness, HarnessSpec> = {
       modelFlag: '--model',
     },
     vendorFamily: 'multi',
+    capabilities: { skills: true, mcp: true, hooks: false, structuredOutput: false, subagents: false },
   },
   pi: {
     id: 'pi',
@@ -114,6 +159,7 @@ export const HARNESSES: Record<BuiltinHarness, HarnessSpec> = {
       modelFlag: '--model',
     },
     vendorFamily: 'multi',
+    capabilities: { skills: true, mcp: true, hooks: false, structuredOutput: true, subagents: false },
   },
   omp: {
     id: 'omp',
@@ -128,6 +174,7 @@ export const HARNESSES: Record<BuiltinHarness, HarnessSpec> = {
       modelFlag: '--model',
     },
     vendorFamily: 'multi',
+    capabilities: { skills: true, mcp: false, hooks: false, structuredOutput: false, subagents: false },
   },
   grokbot: {
     id: 'grokbot',
@@ -142,6 +189,7 @@ export const HARNESSES: Record<BuiltinHarness, HarnessSpec> = {
       modelFlag: '--model',
     },
     vendorFamily: 'xai',
+    capabilities: { skills: true, mcp: false, hooks: false, structuredOutput: false, subagents: false },
   },
 };
 

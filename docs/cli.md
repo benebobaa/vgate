@@ -14,12 +14,12 @@ Run `vgate help --json` at any time for the live structured catalogue.
 | `--env <name>`     | `$TEST_ENV` / `local` | Target environment in `service.yaml`                |
 | `--root <dir>`     | nearest `vgate.yaml`  | Project root override                               |
 
-| Exit Code | Meaning                                                                                                         |
-| --------- | --------------------------------------------------------------------------------------------------------------- |
-| `0`       | Success (`guard`: `auto`; `decide`: `merge`)                                                                    |
-| `1`       | Verification failed or requires human approval (`guard`: `needs-human`; `decide`: `needs-approval` / `blocked`) |
-| `2`       | Invalid usage, unknown command, unknown flag, or strict schema error                                            |
-| `3`       | Not ready (missing dependency, base ref, stack, or runtime problem)                                             |
+| Exit Code | Meaning                                                                                                                                          |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `0`       | Success (`guard`: `auto`; `decide`: `merge`)                                                                                                     |
+| `1`       | Verification failed or requires human approval (`guard`: `needs-human`; `decide`: `needs-approval` / `blocked`)                                  |
+| `2`       | Invalid usage, unknown command, unknown flag, or strict schema error (`hook`: also a deny for `claude` and `cursor`, whose protocol blocks on 2) |
+| `3`       | Not ready (missing dependency, base ref, stack, or runtime problem)                                                                              |
 
 ## Setup & Agent Interop
 
@@ -29,6 +29,8 @@ Run `vgate help --json` at any time for the live structured catalogue.
 | `vgate doctor [--service <name>] [--fix]`                                                                                                                            | Check required host tools and container runtime; `--fix` unpacks/hydrates the versioned runtime into `~/.cache/vgate/`.                                                                                                                   |
 | `vgate skills list\|install [<skill>...] [--dir <dir>] [--agents all\|agy,claude,cursor,codex,opencode,pi,omp,grokbot] [--packs core,rigor,scale\|full] [--dry-run]` | Inspect or project canonical `vgate-*` skills (auto-generating `vgate-verify` from `vgate.yaml` + `features/`) without clobbering existing user files.                                                                                    |
 | `vgate mcp`                                                                                                                                                          | Start `vgate` as a stdio JSON-RPC 2.0 MCP server exposing core commands (`vgate_lint`, `vgate_gate`, `vgate_guard`, `vgate_decide`, `vgate_verify`, `vgate_doctor`, `vgate_services`, `vgate_maturity`, `vgate_metrics`, `vgate_status`). |
+| `vgate hook --event <session-start\|pre-write\|pre-commit\|post-tool\|stop> [--harness <id>]`                                                                        | Answer a harness lifecycle event: normalize the payload on stdin, decide allow/deny from the evidence already on disk, answer in the harness's own protocol, trail each tool call, and refresh the signed `vgate.claim/1` author claim.   |
+| `vgate hooks install\|status\|uninstall [--harness <id>] [--dry-run] [--allow-unverified]`                                                                           | Merge, report or remove per-harness hook config without clobbering user hooks; prints manual instructions for adapters whose config format is unverified (`--allow-unverified` writes anyway).                                            |
 
 ## Guardrails, Verification & Merge Decision
 

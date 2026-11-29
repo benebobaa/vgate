@@ -26,7 +26,17 @@ after(() => rmSync(scratch, { recursive: true, force: true }));
 
 describe('harnesses', () => {
   it('defines all 8 built-in harnesses with expected paths, formats, and headless specs', () => {
-    assert.deepEqual(BUILTIN_HARNESSES, ['agy', 'claude', 'cursor', 'codex', 'opencode', 'pi', 'omp', 'grokbot']);
+    assert.deepEqual(BUILTIN_HARNESSES, [
+      'agy',
+      'claude',
+      'cursor',
+      'codex',
+      'dsh',
+      'opencode',
+      'pi',
+      'omp',
+      'grokbot',
+    ]);
 
     assert.equal(HARNESSES.agy.skillsDir, '.agents/skills');
     assert.equal(HARNESSES.agy.instructionsFile, 'AGENTS.md');
@@ -82,9 +92,9 @@ describe('harnesses', () => {
   });
 
   it('resolves all, comma-separated, array, and deduplicated harness inputs', () => {
-    assert.equal(resolveHarnesses(undefined).length, 8);
-    assert.equal(resolveHarnesses('all').length, 8);
-    assert.equal(resolveHarnesses([]).length, 8);
+    assert.equal(resolveHarnesses(undefined).length, 9);
+    assert.equal(resolveHarnesses('all').length, 9);
+    assert.equal(resolveHarnesses([]).length, 9);
 
     const list = resolveHarnesses('claude, agy , claude,cursor');
     assert.deepEqual(

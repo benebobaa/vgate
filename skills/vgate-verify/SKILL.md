@@ -16,3 +16,8 @@ Prove changed behavior against the live application. Compilation and unit tests 
 4. **Evidence**: Collect `reports/verdict.json`, traces, screenshots/videos, and side-effect checks (DB rows, files, events). Verify dry-run modes never hit external networks.
 5. **Cleanup**: Run `vgate down --service <svc>` (never kill by generic process name) and verify evidence artifacts survived teardown in `reports/`.
 6. **Skip-Logging Discipline**: If any verification step is skipped, record the exact step name, reason, and risk in your final summary. Silent skips are forbidden.
+
+## Claim discipline
+
+Run the gate before you claim the work is done; a green summary without `reports/verdict.json` for this tree is not evidence.
+Where `vgate hooks` is installed, vgate answers the harness's own `pre-commit` and `stop` events and refuses to let you finish without it.

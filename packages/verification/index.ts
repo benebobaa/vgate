@@ -73,3 +73,21 @@ export type {
   SignedEnvelope,
   VerifySignatureOptions,
 } from './signing.ts';
+
+export {
+  CLAIM_SCHEMA,
+  TRAIL_GENESIS,
+  appendTrail,
+  buildClaim,
+  claimAuthorFamily,
+  claimPath,
+  detectAuthor,
+  readClaim,
+  readTrail,
+  signClaim,
+  trailSummary,
+  verifyClaim,
+  verifyTrail,
+  writeClaim,
+} from './claim.ts';
+export type { AuthorClaim, DetectedAuthor, TrailRow } from './claim.ts';
