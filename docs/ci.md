@@ -15,15 +15,15 @@ owner review (step 5) is what stops that.
 `vgate init --ci github` copies `ci/github/vgate.yml` to `.github/workflows/vgate.yml`, and
 `ci/github/CODEOWNERS.example` to `.github/CODEOWNERS.vgate.example`.
 
-| Job         | When                                                                 | Does                                                                                                                                       |
-| ----------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `plan`      | always                                                               | the pinned version, the merge base, `vgate affected` (which services), `vgate risk` (how risky)                                            |
-| `gate`      | per affected service (every service on a push to the default branch) | `doctor --fix`, `up`, `gate`, `down`, then migrations and mutation against the merge base; the verdict as evidence, the full reports       |
-| `guard`     | pull requests and merge queues, per affected or deleted service      | `vgate guard` against the merge base; its result as evidence                                                                               |
-| `decide`    | pull requests and merge queues, always                               | `vgate decide` over all evidence, `blocked` whenever a `gate` job failed or was cancelled; one sticky comment; the decision in the summary |
-| `approval`  | only on `needs-approval`, also when no service was gated             | waits in the protected environment `vgate-expectations` for a required reviewer                                                            |
-| `verdict`   | always                                                               | **the check to require**: passes on `merge`, or on `needs-approval` once approved                                                          |
-| `automerge` | pull requests from the same repository                               | on `merge` after a passed (or skipped) `gate` with `VGATE_AUTOMERGE: 'true'`, turns on GitHub auto-merge; otherwise turns it off           |
+| Job         | When                                                                 | Does                                                                                                                                            |
+| ----------- | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `plan`      | always                                                               | the pinned version, the merge base, `vgate affected` (which services), `vgate risk` (how risky)                                                 |
+| `gate`      | per affected service (every service on a push to the default branch) | `doctor --fix`, `up`, `gate`, `down`, then migrations, mutation and resources against the merge base; the verdict as evidence, the full reports |
+| `guard`     | pull requests and merge queues, per affected or deleted service      | `vgate guard` against the merge base; its result as evidence                                                                                    |
+| `decide`    | pull requests and merge queues, always                               | `vgate decide` over all evidence, `blocked` whenever a `gate` job failed or was cancelled; one sticky comment; the decision in the summary      |
+| `approval`  | only on `needs-approval`, also when no service was gated             | waits in the protected environment `vgate-expectations` for a required reviewer                                                                 |
+| `verdict`   | always                                                               | **the check to require**: passes on `merge`, or on `needs-approval` once approved                                                               |
+| `automerge` | pull requests from the same repository                               | on `merge` after a passed (or skipped) `gate` with `VGATE_AUTOMERGE: 'true'`, turns on GitHub auto-merge; otherwise turns it off                |
 
 Settings in the workflow's `env`:
 
@@ -153,6 +153,30 @@ What the runners need:
 
 Build and check the image locally: `pnpm task image:build`, then
 `docker run --rm vgate:dev vgate doctor --service example --fix`.
+
+## Steps that vgate.yaml turns on
+
+Two measurements cost a rebuild or more per service, so the gate job (GitHub) and `vgate:gate:<service>` (GitLab) run
+them only on a change (which has a merge base) and only when `vgate.yaml` asks:
+
+| Step      | Runs when `vgate.yaml` sets  | Evidence         | What it costs                                                                                         |
+| --------- | ---------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------- |
+| mutation  | `policy.mutationScore: 0.7`  | `mutation.json`  | a rebuild and test run per planted bug ([mutation.md](mutation.md))                                   |
+| resources | `policy.resources: required` | `resources.json` | two builds of the app and the API suite run (rounds + 1) times on each ([resources.md](resources.md)) |
+
+```yaml
+# vgate.yaml
+policy:
+  autoMerge: low
+  resources: required
+```
+
+Both steps read the merge base's code from git, which is why both templates fetch the full history (GitHub
+`fetch-depth: 0`, GitLab `GIT_DEPTH: '0'`); a shallow clone answers "Unknown base ref". A run that finds a problem
+does not fail its job: its report travels as evidence and `vgate decide` weighs it. With `policy.resources: required`,
+a service whose source changed and has no current `resources.json` (the step did not run, or its job timed out) is
+`blocked`, so give the GitHub gate job's `timeout-minutes` room for the extra runs of a slow suite, or narrow the
+workload with `budgets.workload.grep`.
 
 ## What was tested, and what was not
 

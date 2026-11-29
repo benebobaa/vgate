@@ -10,14 +10,14 @@ A project is any directory with a `vgate.yaml`. `vgate init` writes it:
 ```yaml
 version: 0.1.1 # the vgate this project is pinned to
 servicesDir: regression # default regression: <servicesDir>/<service>/service.yaml
-reportsDir: reports # default reports: verdict.json, guard.json, JUnit, traces, logs
+reportsDir: reports # default reports: verdict.json, guard.json and the other evidence, JUnit, traces, logs
 ```
 
 ```
 vgate.yaml
 regression/
   <service>/
-    service.yaml            what is verified and how to reach it (rules, environments, users, dependencies)
+    service.yaml            what is verified and how to reach it (rules, environments, users, dependencies, budgets)
     openapi.yaml            the vendored contract
     inventory.yaml          the test plan
     known-failures.yaml     optional, human-only (docs/known-failures.md)

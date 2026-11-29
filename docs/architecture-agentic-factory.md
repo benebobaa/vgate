@@ -41,6 +41,6 @@ All modules live under `packages/` and compile into the single `vgate` binary wi
 
 ## The Three Planes
 
-- **Evidence plane — what is proven.** Deterministic gates, the guard, the cross-vendor verifier and signed verdicts (`vgate.signature/1`), bound to a commit and a tree fingerprint, judged by a binary and policy that come from trunk.
+- **Evidence plane — what is proven.** Deterministic gates (including resource budgets: leaks, latency, memory and CPU of the change's code measured against the merge base's, [resources.md](resources.md)), the guard, the cross-vendor verifier and signed verdicts (`vgate.signature/1`), bound to a commit and a tree fingerprint, judged by a binary and policy that come from trunk.
 - **Enforcement plane — what the agent is held to while it works.** `vgate hook` at five harness lifecycle points, the signed `vgate.claim/1` author claim and the hash-chained `.vgate/trail.jsonl`. Honest boundary: the agent's own runtime hosts these hooks, so they are removable and bypassable — they buy fast feedback and prevent wasted work, never the trust decision, which stays server-side on signed evidence ([hooks.md](hooks.md)).
 - **Governance plane — who may go unattended.** The autonomy ladder (`vgate maturity` Phases 1–5, out-of-band `VGATE_ALLOW_AUTONOMY`) is capped by the enforcement level each harness actually reaches (`full` → `gate-only` → `advisory`) and steered by the 5-KPI ledger (`vgate metrics`): no autonomy grant outruns the evidence and the enforcement that exist today.

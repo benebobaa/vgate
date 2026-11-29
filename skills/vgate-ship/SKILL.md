@@ -10,7 +10,7 @@ Drive a change from code-ready to merged without weakening the judge or bypassin
 
 ## Stacked Shipping Pipeline
 
-1. **Code-Ready Local Checks**: Run `vgate lint --json`, `vgate gate --service <svc> --json`, and `vgate guard --service <svc> --base <base> --json`.
+1. **Code-Ready Local Checks**: Run `vgate lint --json`, `vgate gate --service <svc> --json`, and `vgate guard --service <svc> --base <base> --json`. When the service's source changed, also run `vgate resources --service <svc> --base <base> --json`: fix a `breach` (a leak or a ceiling) in the code, never by loosening `budgets:`.
 2. **Independent Live-App Proof**: Run `vgate verify --base <base> --json` (uses a separate cross-vendor verifier strictly auditing live behavior and receipts).
 3. **Merge Decision & Artifacts**: Run `vgate decide --base <base> --evidence reports --json`. Inspect `reports/decision.md` and the artifact bundle (`reports/review-bundle.json`).
 4. **Babysit Rules**:

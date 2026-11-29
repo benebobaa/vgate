@@ -54,7 +54,8 @@ spec:
     SERVICE: $[[ inputs.service ]]
     TEST_ENV: $[[ inputs.environment ]]
     VGATE_REPORTS_DIR: $[[ inputs.reports_dir ]]
-    # affected and guard read the base's files from git: the history down to the merge base.
+    # affected, guard, migrations, mutate and resources read the base's files from git: the history down to the merge
+    # base.
     GIT_DEPTH: '0'
   interruptible: true
   before_script:
@@ -174,6 +175,18 @@ vgate:gate:$[[ inputs.service ]]:
         jq -e --arg s "$SERVICE" '.data | select(.schema == "vgate.mutation/1" and .service == $s)' \
           "$VGATE_TMP/mutation.json" > "vgate-evidence/$SERVICE/mutation.json" 2>/dev/null \
           || rm -f "vgate-evidence/$SERVICE/mutation.json"
+      fi
+      # Resource budgets, when vgate.yaml sets `policy.resources: required` (it builds and runs the app twice): does the
+      # change leak or run slower than the merge base's code (docs/resources.md)? A leak or a ceiling blocks, a
+      # regression asks a human; a missing report is missing evidence, and decide blocks.
+      if [ -n "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" ] \
+        && grep -Eq '^[^#]*resources['\''"]?[[:space:]]*:[[:space:]]*['\''"]?required' "$CI_PROJECT_DIR/vgate.yaml"; then
+        vgate resources --root "$CI_PROJECT_DIR" --service "$SERVICE" --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" \
+          --json > "$VGATE_TMP/resources.json"
+        jq -r '.summary' "$VGATE_TMP/resources.json" 2>/dev/null || true
+        jq -e --arg s "$SERVICE" '.data | select(.schema == "vgate.resources/1" and .service == $s)' \
+          "$VGATE_TMP/resources.json" > "vgate-evidence/$SERVICE/resources.json" 2>/dev/null \
+          || rm -f "vgate-evidence/$SERVICE/resources.json"
       fi
       exit $status
   artifacts:

@@ -12,6 +12,7 @@ import { join, relative } from 'node:path';
 import { parse } from 'yaml';
 import { OpenApiContract, type DocumentedPair } from '../framework/http/openapi.ts';
 import { readProject } from '../framework/project.ts';
+import { budgetsLoosened } from '../framework/resources/budgets.ts';
 import { impactLoosening, parseUi } from '../framework/ui/config.ts';
 import {
   GUARDRAILS_FILE,
@@ -556,6 +557,14 @@ export function configRule(file: string, base: string | undefined, head: string 
   const streamingAfter = at(after, 'rules', 'streaming');
   if (streamingBefore !== undefined && shown(streamingAfter) !== shown(streamingBefore))
     find(`rules.streaming changed ${shown(streamingBefore)} -> ${shown(streamingAfter)}`);
+  // `budgets:` (docs/resources.md): `vgate resources` already judges by the stricter of the base's and the change's
+  // budgets, so a looser one only bites after it merges: a raised or removed ceiling, a laxer tolerance or percentage,
+  // fewer rounds or another workload goes to a person first. Removing the whole block loosens; adding one does not.
+  // `budgets: ~` is no block at all: the defaults. Without a block on either side nothing about them changed.
+  const budgetsOf = (doc: unknown) => at(doc, 'budgets') ?? undefined;
+  const [budgetsBefore, budgetsAfter] = [budgetsOf(before), budgetsOf(after)];
+  if (budgetsBefore !== undefined || budgetsAfter !== undefined)
+    for (const detail of budgetsLoosened(budgetsBefore, budgetsAfter)) find(detail);
   return result;
 }
 

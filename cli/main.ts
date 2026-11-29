@@ -16,6 +16,7 @@ import { compat } from './compat.ts';
 import { configCheck } from './config-check.ts';
 import { migrations } from './migrations.ts';
 import { mutate } from './mutate.ts';
+import { resources } from './resources.ts';
 import { drift } from './drift.ts';
 import { incidentAdd, incidentReport } from './incident.ts';
 import { canary, parseDuration } from './canary.ts';
@@ -183,6 +184,12 @@ const CATALOGUE = {
       usage: `${CLI} mutate --service <name> --base <git ref> [--budget 20] [--timeout 10m] [--all-tests]`,
       about:
         "Do the tests catch bugs in the code this change touched? Plants one small bug at a time in the changed lines (comparisons, boundaries, conditions, flags, arithmetic, negation, numbers, returned text), rebuilds and restarts the app in a scratch copy, and runs the service's tests: score = caught / (caught + survived). Lists each survivor with the scenario that would catch it. Writes reports/mutation.json for decide (policy.mutationScore). Exit 1 below the policy.",
+    },
+    {
+      name: 'resources',
+      usage: `${CLI} resources --service <name> --base <git ref> [--rounds 5] [--timeout 20m]`,
+      about:
+        "Does the change make the service slower, hungrier or leaky? Runs the service's API tests (or budgets.workload.grep) against the merge base's app and the change's, side by side in scratch copies, one warm-up and then alternating measured rounds, and samples each app's processes: file descriptors, outbound TCP connections, threads, memory, CPU, and p95 latency per operation. Judges by the stricter of the base's and the change's `budgets:` in service.yaml. Writes reports/resources.json for decide (policy.resources). Exit 1 regressed, breach or inconclusive; 0 pass or the change touches none of the service's code.",
     },
     {
       name: 'incident',
@@ -616,6 +623,28 @@ async function run(argv: string[]): Promise<Result> {
       budget: budget === undefined ? undefined : Number(budget),
       timeoutMs,
       allTests: args['all-tests'] === true,
+      live,
+    });
+  }
+  if (command === 'resources') {
+    if (args.base === true) throw new UsageError('--base needs a git ref, e.g. origin/main');
+    const rounds = str(args.rounds);
+    if (args.rounds === true || (rounds !== undefined && !/^\d{1,3}$/.test(rounds)) || Number(rounds ?? 3) < 3)
+      throw new UsageError('--rounds needs a number of measured rounds per side, at least 3, e.g. --rounds 5');
+    if (args.timeout === true) throw new UsageError('--timeout needs a duration, e.g. --timeout 20m');
+    const timeout = str(args.timeout);
+    let timeoutMs: number | undefined;
+    try {
+      timeoutMs = timeout === undefined ? undefined : durationMs(timeout, '--timeout');
+    } catch (error) {
+      throw new UsageError((error as Error).message);
+    }
+    return resources(project, runtime, {
+      service: resolveService(root, serviceFlag),
+      base: str(args.base),
+      env: envName,
+      rounds: rounds === undefined ? undefined : Number(rounds),
+      timeoutMs,
       live,
     });
   }

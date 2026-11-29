@@ -164,10 +164,11 @@ export class CallRecorder {
   record(call: CallRecord): void {
     this.calls.push(call);
     if (this.observedFile) {
-      const { method, path, status, code, validated } = call;
+      // `path` is the operation's template (`/orders/{id}`); `durationMs` feeds the latency budgets (vgate resources).
+      const { method, path, status, code, validated, durationMs } = call;
       appendFileSync(
         this.observedFile,
-        `${JSON.stringify({ method, path, status, code: code ?? null, validated, test: this.test })}\n`,
+        `${JSON.stringify({ method, path, status, code: code ?? null, validated, test: this.test, durationMs })}\n`,
       );
     }
   }
