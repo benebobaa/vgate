@@ -1,7 +1,7 @@
 /** A temporary password made in the browser for an admin to hand over: strong, unambiguous to read out or type. */
 
 /** No 0/O, 1/l/I: the person may have to type it from a chat message. */
-export const PASSWORD_ALPHABET = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+export const PASSWORD_ALPHABET = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // gitleaks:allow (an alphabet, not a secret)
 
 /** `length` characters chosen uniformly with crypto.getRandomValues (rejection sampling: no modulo bias). */
 export function generatePassword(

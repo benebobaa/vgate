@@ -16,7 +16,7 @@ import { readState, vgate, webhookReceiver, type Delivery } from './support/stac
 
 test.describe.configure({ mode: 'serial' });
 
-const PASSWORD = 'kopi-susu-gula-aren-2026';
+const PASSWORD = 'kopi-susu-gula-aren-2026'; // gitleaks:allow (throwaway test account)
 const ADMIN = { name: 'Rina Wijaya', email: 'rina@tokokopi.example' };
 const STAKEHOLDER = { name: 'Budi Santoso', email: 'budi@tokokopi.example' };
 const ENGINEER = { name: 'Agus Pratama', email: 'agus@tokokopi.example' };

@@ -402,3 +402,30 @@ describe('7, 8: password hashing, SMTP deadlines', () => {
     }
   });
 });
+
+describe('shutdown', () => {
+  test('closes within the grace period even with an idle keep-alive connection and a request nobody finishes', async () => {
+    const server = await startTestServer();
+    const { connect } = await import('node:net');
+    const open = (request: string) =>
+      new Promise<import('node:net').Socket>((done) => {
+        const socket = connect(server.port, '127.0.0.1', () => {
+          socket.write(request);
+          done(socket);
+        });
+        socket.on('error', () => undefined);
+      });
+    // A finished request whose connection stays open, and a request whose body never arrives.
+    const idle = await open('GET /api/v1/healthz HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n');
+    const stuck = await open(
+      'POST /api/v1/auth/login HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{',
+    );
+    await Bun.sleep(200);
+    const started = Date.now();
+    await server.stop();
+    // Shutdown waits at most its grace period (10 s) for in-flight work, then closes what is left.
+    assert.ok(Date.now() - started < 15_000, `shutdown took ${Date.now() - started} ms`);
+    idle.destroy();
+    stuck.destroy();
+  }, 30_000);
+});

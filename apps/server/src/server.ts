@@ -13,6 +13,9 @@ import { createOidcService } from './oidc.ts';
 import { createStorage } from './storage.ts';
 
 /** Migrations sit next to src/ in development and next to dist/ in the bundle; VGATE_MIGRATIONS_DIR overrides. */
+
+/** How long a shutdown waits for in-flight requests before closing the connections that remain. */
+const SHUTDOWN_GRACE_MS = 10_000;
 export function defaultMigrationsDir(): string {
   if (process.env.VGATE_MIGRATIONS_DIR) return resolve(process.env.VGATE_MIGRATIONS_DIR);
   const here = dirname(fileURLToPath(import.meta.url));
@@ -87,8 +90,14 @@ export async function startServer(
         gcTimer = null;
         // A collection pass in flight finishes first: it never stops between deleting rows and their objects.
         await gcRunning;
-        // Stops accepting connections and waits for in-flight requests to finish.
-        await server.stop();
+        // Stops accepting connections and gives in-flight requests SHUTDOWN_GRACE_MS to finish; then closes whatever is
+        // left (idle keep-alive connections, a response nobody reads), which would otherwise hold the process until the
+        // idle timeout and outlast `docker stop`.
+        let graceTimer: ReturnType<typeof setTimeout> | undefined;
+        const grace = new Promise<void>((done) => (graceTimer = setTimeout(done, SHUTDOWN_GRACE_MS)));
+        await Promise.race([server.stop(), grace]);
+        clearTimeout(graceTimer);
+        await server.stop(true);
         await notifier.stop();
         await db.end();
       })();

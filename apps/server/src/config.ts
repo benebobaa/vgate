@@ -97,7 +97,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         bucket,
         region: env.VGATE_S3_REGION || 'us-east-1',
         accessKeyId: env.VGATE_S3_ACCESS_KEY || undefined,
-        secretAccessKey: env.VGATE_S3_SECRET_KEY || undefined,
+        secretAccessKey: env.VGATE_S3_SECRET_KEY || undefined, // gitleaks:allow (read from the environment)
         forcePathStyle: flag(env, 'VGATE_S3_FORCE_PATH_STYLE'),
       },
     };

@@ -353,7 +353,7 @@ export class MockApi {
           state: 'active',
         });
         return json(201, {
-          token: 'vgr_enr_3kQ9xT2mW7pL5nB8vC1zR4yH',
+          token: 'vgr_enr_3kQ9xT2mW7pL5nB8vC1zR4yH', // gitleaks:allow (invented test fixture)
           expiresAt: new Date(Date.now() + minutes * 60_000).toISOString(),
         });
       }
@@ -400,7 +400,7 @@ export class MockApi {
           hasSecret: b.channel === 'webhook',
         };
         this.rules.push(rule);
-        return json(201, b.channel === 'webhook' ? { ...rule, secret: 'whsec_9fK2pQ7xL4mZ8nV3' } : rule);
+        return json(201, b.channel === 'webhook' ? { ...rule, secret: 'whsec_9fK2pQ7xL4mZ8nV3' } : rule); // gitleaks:allow (invented test fixture)
       }
       const nm = /^\/notifications\/([^/]+)$/.exec(rest);
       if (nm && method === 'DELETE') {
