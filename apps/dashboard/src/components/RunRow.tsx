@@ -22,6 +22,7 @@ export function RunRow({ run, slug }: { run: RunSummary; slug: string }) {
           <Chip>{run.service ?? t.runs.projectWide}</Chip>
           <Chip>{run.stage}</Chip>
           <Chip>{t.kind[run.kind]}</Chip>
+          {run.change?.revert && <Chip>{t.changes.revert}</Chip>}
           {run.screenshots ? (
             <span className="run-row__shots">
               <Icon name="image" size={13} />

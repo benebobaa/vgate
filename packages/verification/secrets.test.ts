@@ -53,7 +53,11 @@ const ALLOWED: Array<{ file: string; call: RegExp; why: string }> = [
     call: /^\(command, args, \{ cwd, encoding: 'utf8', timeout: timeoutMs, env: env \?\? process\.env/,
     why: 'capture(): a wrapper; callers running project code pass toolEnv(), the rest run git, docker info, or vgate itself',
   },
-  { file: 'packages/verification/formal.ts', call: /^\('git'/, why: 'git log for sync-commit drift' },
+  {
+    file: 'packages/verification/formal.ts',
+    call: /^\('git'/,
+    why: 'git log / ls-files for sync drift (syncCommit, syncHash)',
+  },
   { file: 'packages/verification/patch-id.ts', call: /^\('git'/, why: 'git diff / patch-id' },
   {
     file: 'packages/adapters/hooks.ts',

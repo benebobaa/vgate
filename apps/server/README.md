@@ -44,41 +44,45 @@ notification worker, and exits.
 
 ## Configuration
 
-| Variable                        | Default                   | Meaning                                                                                                                   |
-| ------------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `PORT`                          | `8080`                    | HTTP port                                                                                                                 |
-| `VGATE_DATABASE_URL`            | (required)                | Postgres connection string the server runs with                                                                           |
-| `VGATE_MIGRATIONS_DATABASE_URL` | `VGATE_DATABASE_URL`      | The schema owner's connection, used only for migrations (see "A runtime role that cannot rewrite history")                |
-| `VGATE_PUBLIC_URL`              | `http://localhost:$PORT`  | The URL people use: notification links, OIDC redirect URI; `https` makes the cookie `__Host-vgate_session` (Secure), HSTS |
-| `VGATE_STORAGE`                 | `fs`                      | `fs` or `s3`                                                                                                              |
-| `VGATE_STORAGE_DIR`             | `./data`                  | Blob directory (`fs`); temp directory for uploads (`s3`, default the OS temp dir)                                         |
-| `VGATE_S3_ENDPOINT`             |                           | S3-compatible endpoint (MinIO, Ceph, ...); empty for AWS                                                                  |
-| `VGATE_S3_BUCKET`               | (required for `s3`)       | Bucket                                                                                                                    |
-| `VGATE_S3_REGION`               | `us-east-1`               | Region                                                                                                                    |
-| `VGATE_S3_ACCESS_KEY`           |                           | Access key; empty uses Bun's default (`S3_ACCESS_KEY_ID` / `AWS_ACCESS_KEY_ID`)                                           |
-| `VGATE_S3_SECRET_KEY`           |                           | Secret key                                                                                                                |
-| `VGATE_S3_FORCE_PATH_STYLE`     | off                       | `1` for path-style URLs (`endpoint/bucket/key`): MinIO and most self-hosted stores; off is virtual-hosted (AWS)           |
-| `VGATE_OIDC_ISSUER`             |                           | Turns on single sign-on (authorisation code + PKCE). Plain `http` only for a loopback issuer                              |
-| `VGATE_OIDC_CLIENT_ID`          | (required with issuer)    | Client id; register `${VGATE_PUBLIC_URL}/api/v1/auth/oidc/callback` as its redirect URI                                   |
-| `VGATE_OIDC_CLIENT_SECRET`      |                           | Client secret                                                                                                             |
-| `VGATE_OIDC_ALLOWED_DOMAINS`    | any                       | Comma-separated email domains that may sign in                                                                            |
-| `VGATE_OIDC_LABEL`              | `Single sign-on`          | The login button's label                                                                                                  |
-| `VGATE_SMTP_URL`                |                           | `smtp(s)://user:pass@host:port` for email notifications; without it email rules are skipped with a warning                |
-| `VGATE_SMTP_FROM`               | `vgate <vgate@localhost>` | Sender                                                                                                                    |
-| `VGATE_SESSION_TTL_HOURS`       | `168`                     | Session lifetime                                                                                                          |
-| `VGATE_ALLOW_PRIVATE_WEBHOOKS`  | off                       | `1` lets webhook and Slack targets be `http` and resolve to private, loopback or link-local addresses                     |
-| `VGATE_DASHBOARD_DIR`           |                           | The built dashboard; served at `/` with `index.html` for every other non-API path                                         |
-| `VGATE_MAX_BLOB_BYTES`          | `536870912` (512 MiB)     | The largest single file the server stores                                                                                 |
-| `VGATE_PROJECT_QUOTA_BYTES`     | `53687091200` (50 GiB)    | Stored bytes a project's bundles may reference (each blob once); `0` is unlimited. Past it a new bundle is 413            |
-| `VGATE_MAX_PENDING_BUNDLES`     | `20`                      | Pending (not yet completed) bundles per runner or uploader; past it a new bundle is 429                                   |
-| `VGATE_TRUST_PROXY`             | off                       | `1` behind a reverse proxy: the sign-in rate limit uses the last `X-Forwarded-For` hop as the client address              |
-| `VGATE_WORKER_INTERVAL_MS`      | `5000`                    | How often the notification worker looks for due deliveries                                                                |
-| `VGATE_DELIVERY_TIMEOUT_MS`     | `10000`                   | The absolute deadline for one notification delivery                                                                       |
-| `VGATE_BODY_TIMEOUT_MS`         | `10000`                   | The deadline for a JSON body to arrive (scaled up to 3x for manifests); past it 408                                       |
-| `VGATE_IDLE_TIMEOUT_S`          | `60`                      | Bun's idle timeout per connection; blob uploads and completions opt out and keep their own deadlines                      |
-| `VGATE_GC_INTERVAL_MS`          | `900000`                  | How often abandoned bundles, unreferenced blobs and expired sessions are cleaned up                                       |
-| `VGATE_MIGRATIONS_DIR`          | next to the bundle        | Where the SQL migrations are                                                                                              |
-| `VGATE_LOG_LEVEL`               | `info`                    | `debug` also logs health probes                                                                                           |
+| Variable                        | Default                   | Meaning                                                                                                                                                                         |
+| ------------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PORT`                          | `8080`                    | HTTP port                                                                                                                                                                       |
+| `VGATE_DATABASE_URL`            | (required)                | Postgres connection string the server runs with                                                                                                                                 |
+| `VGATE_MIGRATIONS_DATABASE_URL` | `VGATE_DATABASE_URL`      | The schema owner's connection, used only for migrations (see "A runtime role that cannot rewrite history")                                                                      |
+| `VGATE_PUBLIC_URL`              | `http://localhost:$PORT`  | The URL people use: notification links, OIDC redirect URI; `https` makes the cookie `__Host-vgate_session` (Secure), HSTS                                                       |
+| `VGATE_STORAGE`                 | `fs`                      | `fs` or `s3`                                                                                                                                                                    |
+| `VGATE_STORAGE_DIR`             | `./data`                  | Blob directory (`fs`); temp directory for uploads (`s3`, default the OS temp dir)                                                                                               |
+| `VGATE_S3_ENDPOINT`             |                           | S3-compatible endpoint (MinIO, Ceph, ...); empty for AWS                                                                                                                        |
+| `VGATE_S3_BUCKET`               | (required for `s3`)       | Bucket                                                                                                                                                                          |
+| `VGATE_S3_REGION`               | `us-east-1`               | Region                                                                                                                                                                          |
+| `VGATE_S3_ACCESS_KEY`           |                           | Access key; empty uses Bun's default (`S3_ACCESS_KEY_ID` / `AWS_ACCESS_KEY_ID`)                                                                                                 |
+| `VGATE_S3_SECRET_KEY`           |                           | Secret key                                                                                                                                                                      |
+| `VGATE_S3_FORCE_PATH_STYLE`     | off                       | `1` for path-style URLs (`endpoint/bucket/key`): MinIO and most self-hosted stores; off is virtual-hosted (AWS)                                                                 |
+| `VGATE_OIDC_ISSUER`             |                           | Turns on single sign-on (authorisation code + PKCE). Plain `http` only for a loopback issuer                                                                                    |
+| `VGATE_OIDC_CLIENT_ID`          | (required with issuer)    | Client id; register `${VGATE_PUBLIC_URL}/api/v1/auth/oidc/callback` as its redirect URI                                                                                         |
+| `VGATE_OIDC_CLIENT_SECRET`      |                           | Client secret                                                                                                                                                                   |
+| `VGATE_OIDC_ALLOWED_DOMAINS`    | any                       | Comma-separated email domains that may sign in                                                                                                                                  |
+| `VGATE_OIDC_LABEL`              | `Single sign-on`          | The login button's label                                                                                                                                                        |
+| `VGATE_SMTP_URL`                |                           | `smtp(s)://user:pass@host:port` for email notifications; without it email rules are skipped with a warning                                                                      |
+| `VGATE_SMTP_FROM`               | `vgate <vgate@localhost>` | Sender                                                                                                                                                                          |
+| `VGATE_SESSION_TTL_HOURS`       | `168`                     | Session lifetime                                                                                                                                                                |
+| `VGATE_ALLOW_PRIVATE_WEBHOOKS`  | off                       | `1` lets webhook and Slack targets be `http` and resolve to private, loopback or link-local addresses                                                                           |
+| `VGATE_DASHBOARD_DIR`           |                           | The built dashboard; served at `/` with `index.html` for every other non-API path                                                                                               |
+| `VGATE_MAX_BLOB_BYTES`          | `536870912` (512 MiB)     | The largest single file the server stores                                                                                                                                       |
+| `VGATE_PROJECT_QUOTA_BYTES`     | `53687091200` (50 GiB)    | Stored bytes a project's bundles may reference (each blob once); `0` is unlimited. Past it a new bundle is 413                                                                  |
+| `VGATE_MAX_PENDING_BUNDLES`     | `20`                      | Pending (not yet completed) bundles per runner or uploader; past it a new bundle is 429                                                                                         |
+| `VGATE_SECRET_KEY`              |                           | 32 bytes (hex or base64): encrypts integration tokens at rest (AES-256-GCM). Without it the GitHub integration is refused (503)                                                 |
+| `VGATE_SECRET_KEY_PREVIOUS`     |                           | The previous key while rotating: still decrypts what it encrypted (see below)                                                                                                   |
+| `VGATE_GITHUB_API_URL`          | `https://api.github.com`  | The GitHub REST API base (GitHub Enterprise: `https://host/api/v3`). Instance-level only, never per project                                                                     |
+| `VGATE_TRUST_PROXY`             | off                       | `1` behind a reverse proxy: the sign-in rate limit uses the last `X-Forwarded-For` hop as the client address                                                                    |
+| `VGATE_WORKER_INTERVAL_MS`      | `5000`                    | How often the notification worker looks for due deliveries                                                                                                                      |
+| `VGATE_DELIVERY_TIMEOUT_MS`     | `10000`                   | The absolute deadline for one notification delivery (at most `60000`; a claimed row's lease covers every delivery of its batch running to it)                                   |
+| `VGATE_DELIVERY_DB_CONNECTIONS` | `3`                       | The notification worker's own database connections (1 to 8); GitHub statuses hold one each while they are sent, so this many are sent at a time and requests keep the main pool |
+| `VGATE_BODY_TIMEOUT_MS`         | `10000`                   | The deadline for a JSON body to arrive (scaled up to 3x for manifests); past it 408                                                                                             |
+| `VGATE_IDLE_TIMEOUT_S`          | `60`                      | Bun's idle timeout per connection; blob uploads and completions opt out and keep their own deadlines                                                                            |
+| `VGATE_GC_INTERVAL_MS`          | `900000`                  | How often abandoned bundles, unreferenced blobs and expired sessions are cleaned up                                                                                             |
+| `VGATE_MIGRATIONS_DIR`          | next to the bundle        | Where the SQL migrations are                                                                                                                                                    |
+| `VGATE_LOG_LEVEL`               | `info`                    | `debug` also logs health probes                                                                                                                                                 |
 
 Logs are JSON lines on stdout (errors on stderr), one per request with its id (also returned as `X-Request-Id`).
 
@@ -131,8 +135,10 @@ and verify as Ed25519. `GET /runners/self` uses the same scheme over `GET /api/v
   timeout and run on their own deadlines.
 - **Garbage collection**: on its own connection, never the pool. Unreferenced blob rows move to `blob_tombstones` in
   one committed transaction; then each object is deleted outside any transaction, under that blob's lock, unless an
-  upload re-pinned or re-stored it. A crash leaves only an orphan object, swept on the next pass, never a row without
-  its object. Shutdown waits for a pass in flight. A missing object is a clean 404.
+  upload re-pinned or re-stored it. An upload writes its blob row only after checking, under the same lock, that its
+  object is still stored (a pin is shared by every upload of a hash and can end early). A crash leaves only an orphan
+  object, swept on the next pass, never a row without its object. Shutdown waits for a pass in flight. A missing object
+  is a clean 404. This protocol and the sign-in limit are model-checked with TLA+ in CI (`docs/formal.md`).
 - **Quotas**: per project storage (`VGATE_PROJECT_QUOTA_BYTES`), pending bundles per origin
   (`VGATE_MAX_PENDING_BUNDLES`), and a global cap on JSON bodies read at once (429 past it).
 - **Files**: inline only for the allowlist in `servedAs` (raster images, MP4/WebM, text, JSON); everything else is an
@@ -146,6 +152,13 @@ and verify as Ed25519. `GET /runners/self` uses the same scheme over `GET /api/v
   JSON (independent of locale), written in the action's own transaction under an advisory lock.
   `GET /api/v1/audit/verify` recomputes the chain; `GET /api/v1/audit/head` exports the newest entry, and
   `verify?seq=&hash=` checks the chain still reaches it (catches deleted newest entries or a rewritten chain).
+
+### Rotating VGATE_SECRET_KEY
+
+Integration tokens are encrypted with AES-256-GCM under `VGATE_SECRET_KEY`, bound to their project; each ciphertext
+names the key that wrote it. To rotate: set the new key in `VGATE_SECRET_KEY` and the old one in
+`VGATE_SECRET_KEY_PREVIOUS`, restart, save each project's GitHub integration again (re-encrypting its token with the
+new key), then drop `VGATE_SECRET_KEY_PREVIOUS`. A lost key means re-entering the tokens; nothing else depends on it.
 
 ### A runtime role that cannot rewrite history
 

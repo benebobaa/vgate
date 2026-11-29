@@ -55,7 +55,7 @@ test('cursor pagination loads more', async ({ page }) => {
   await page.goto('/p/toko-kopi/runs');
   await expect(page.locator('.run-list > li')).toHaveCount(50);
   await page.getByRole('button', { name: 'Load more' }).click();
-  await expect(page.locator('.run-list > li')).toHaveCount(54);
+  await expect(page.locator('.run-list > li')).toHaveCount(56);
   await expect(page.getByText('That is everything.')).toBeVisible();
 });
 

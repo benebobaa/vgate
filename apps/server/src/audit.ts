@@ -32,7 +32,11 @@ export type AuditAction =
   | 'auth.login'
   | 'auth.logout'
   | 'user.oidc_linked'
-  | 'bundle.created';
+  | 'bundle.created'
+  | 'incident.created'
+  | 'incident.updated'
+  | 'integration.github_configured'
+  | 'integration.github_removed';
 
 export interface Actor {
   type: 'user' | 'runner' | 'system';

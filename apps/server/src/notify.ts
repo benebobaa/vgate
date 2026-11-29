@@ -8,11 +8,14 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { createTransport, type Transporter } from 'nodemailer';
 import type { Config } from './config.ts';
-import type { Db, Queryable } from './db.ts';
+import { createPool, LOCKS, transaction, type Db, type Queryable } from './db.ts';
 import { log } from './log.ts';
+import { deliverGithubStatus, GithubPermanentError, secretBoxOf } from './github.ts';
 import { assertSafeTarget, guardedLookup } from './ssrf.ts';
 
 export const MAX_ATTEMPTS = 6;
+/** About a day: 30 s doubling to an hour, then hourly. */
+export const GITHUB_MAX_ATTEMPTS = 30;
 export const NOTIFICATION_EVENTS = ['run.failed', 'run.attention', 'run.passed', 'approval.recorded'] as const;
 export type NotificationEvent = (typeof NOTIFICATION_EVENTS)[number];
 
@@ -161,16 +164,30 @@ async function eachLimited<T>(items: T[], limit: number, work: (item: T) => Prom
 
 /** Deliveries in flight at once. */
 export const DELIVERY_CONCURRENCY = 8;
+/** Rows one worker claims at a time. */
+export const CLAIM_BATCH = 20;
+/**
+ * How long a claimed row is a worker's: at least five minutes, and long enough for every wave of a batch to run to its
+ * deadline (GitHub statuses run VGATE_DELIVERY_DB_CONNECTIONS at a time, the rest DELIVERY_CONCURRENCY at a time). A
+ * GitHub status is also under its commit's lock, so even a lease that ran out could not reorder it.
+ */
+export function outboxLeaseSeconds(config: Pick<Config, 'deliveryTimeoutMs' | 'deliveryDbConnections'>): number {
+  const lanes = Math.min(DELIVERY_CONCURRENCY, config.deliveryDbConnections);
+  const waves = Math.ceil(CLAIM_BATCH / lanes);
+  return Math.max(300, waves * Math.ceil(config.deliveryTimeoutMs / 1000) + 60);
+}
 
 interface OutboxRow {
   id: number;
-  event: NotificationEvent;
+  event: NotificationEvent | 'github.status';
   payload: NotificationPayload;
   attempts: number;
-  channel: 'slack' | 'email' | 'webhook';
+  /** null for a GitHub commit status (github_project_id set). */
+  channel: 'slack' | 'email' | 'webhook' | null;
   target: string;
   locale: 'id' | 'en';
   secret: string | null;
+  github_project_id: string | null;
 }
 
 /** Seconds to wait before the next attempt after `attempts` failures: 30s, 1m, 2m, 4m, 8m. */
@@ -184,8 +201,21 @@ export function createNotifier(db: Db, config: Config): Notifier {
   let mailer: Transporter | null = null;
   let warnedNoSmtp = false;
 
-  /** Sends one delivery; returns a note when it was skipped rather than sent. */
-  async function deliver(row: OutboxRow): Promise<string | null> {
+  const box = secretBoxOf(config);
+  /**
+   * GitHub status deliveries hold a connection while they send (the commit's lock is a transaction's): they get their
+   * own few, so a slow GitHub can never take the connections requests need.
+   */
+  let statusDb: Db | null = null;
+  const statusPool = () =>
+    (statusDb ??= createPool(config.databaseUrl, config.deliveryDbConnections, 'vgate-delivery'));
+
+  /** Sends one delivery (on `q`); returns a note when it was skipped rather than sent. */
+  async function deliver(q: Queryable, row: OutboxRow): Promise<string | null> {
+    if (row.github_project_id) {
+      const { headSha } = row.payload as unknown as { headSha: string };
+      return deliverGithubStatus(q, config, box, row.github_project_id, headSha);
+    }
     const message = renderMessage(row.payload, row.locale);
     if (row.channel === 'email') {
       if (!config.smtp) {
@@ -216,42 +246,79 @@ export function createNotifier(db: Db, config: Config): Notifier {
     return null;
   }
 
+  /** One attempt at a claimed row, recorded on `q`. */
+  async function attempt(q: Queryable, row: OutboxRow): Promise<void> {
+    try {
+      const note = await deliver(q, row);
+      await q.query(
+        `UPDATE notification_outbox SET status = 'delivered', delivered_at = now(), last_error = $2,
+                in_flight_until = NULL WHERE id = $1`,
+        [row.id, note],
+      );
+    } catch (error) {
+      const message = (error as Error).message.slice(0, 500);
+      // A commit status is retried for about a day (safe: its state is read when it is sent); others six times. A
+      // permanent failure (the repository moved) is given up at once.
+      const github = row.github_project_id !== null;
+      const final =
+        error instanceof GithubPermanentError || row.attempts >= (github ? GITHUB_MAX_ATTEMPTS : MAX_ATTEMPTS);
+      const wait = github ? Math.min(backoffSeconds(row.attempts), 3600) : backoffSeconds(row.attempts);
+      await q.query(
+        `UPDATE notification_outbox SET last_error = $2, status = $3, in_flight_until = NULL,
+                next_attempt_at = now() + make_interval(secs => $4) WHERE id = $1`,
+        [row.id, message, final ? 'failed' : 'pending', wait],
+      );
+      log(final ? 'error' : 'warn', 'notification delivery failed', {
+        outbox: row.id,
+        channel: row.channel ?? 'github',
+        attempts: row.attempts,
+        final,
+        error: message,
+      });
+    }
+  }
+
   async function deliverDue(): Promise<number> {
     // Claim a batch with a lease, so two replicas never deliver the same row at once.
     const { rows } = await db.query<OutboxRow>(
       `WITH due AS (
          SELECT id FROM notification_outbox
           WHERE status = 'pending' AND next_attempt_at <= now()
-          ORDER BY next_attempt_at LIMIT 20 FOR UPDATE SKIP LOCKED)
-       UPDATE notification_outbox o SET next_attempt_at = now() + interval '5 minutes', attempts = o.attempts + 1
-         FROM due, notification_rules r
-        WHERE o.id = due.id AND r.id = o.rule_id
-       RETURNING o.id, o.event, o.payload, o.attempts, r.channel, r.target, r.locale, r.secret`,
+          ORDER BY next_attempt_at LIMIT $1 FOR UPDATE SKIP LOCKED)
+       UPDATE notification_outbox o SET next_attempt_at = now() + make_interval(secs => $2),
+                                        attempts = o.attempts + 1, in_flight_until = now() + make_interval(secs => $2)
+         FROM due
+        WHERE o.id = due.id
+       RETURNING o.id, o.event, o.payload, o.attempts, o.github_project_id,
+                 (SELECT r.channel FROM notification_rules r WHERE r.id = o.rule_id) AS channel,
+                 (SELECT r.target FROM notification_rules r WHERE r.id = o.rule_id) AS target,
+                 (SELECT r.locale FROM notification_rules r WHERE r.id = o.rule_id) AS locale,
+                 (SELECT r.secret FROM notification_rules r WHERE r.id = o.rule_id) AS secret`,
+      [CLAIM_BATCH, outboxLeaseSeconds(config)],
     );
-    await eachLimited(rows, DELIVERY_CONCURRENCY, async (row) => {
-      try {
-        const note = await deliver(row);
-        await db.query(
-          `UPDATE notification_outbox SET status = 'delivered', delivered_at = now(), last_error = $2 WHERE id = $1`,
-          [row.id, note],
+    const statuses = rows.filter((row) => row.github_project_id !== null);
+    const others = rows.filter((row) => row.github_project_id === null);
+    const sendStatus = async (row: OutboxRow) => {
+      // A commit's status: its state is read, sent and the row marked under the commit's lock, in one transaction, so
+      // two workers (or two instances) never land an older state after a newer one. Locked elsewhere: left queued.
+      const { headSha } = row.payload as unknown as { headSha: string };
+      await transaction(statusPool(), async (tx) => {
+        const { rows: lock } = await tx.query('SELECT pg_try_advisory_xact_lock($1::int, hashtext($2)) AS ok', [
+          LOCKS.githubStatus,
+          `${row.github_project_id}:${headSha}`,
+        ]);
+        if (lock[0].ok) return attempt(tx, row);
+        await tx.query(
+          `UPDATE notification_outbox SET attempts = attempts - 1, next_attempt_at = now(), in_flight_until = NULL
+            WHERE id = $1`,
+          [row.id],
         );
-      } catch (error) {
-        const message = (error as Error).message.slice(0, 500);
-        const final = row.attempts >= MAX_ATTEMPTS;
-        await db.query(
-          `UPDATE notification_outbox SET last_error = $2, status = $3,
-                  next_attempt_at = now() + make_interval(secs => $4) WHERE id = $1`,
-          [row.id, message, final ? 'failed' : 'pending', backoffSeconds(row.attempts)],
-        );
-        log(final ? 'error' : 'warn', 'notification delivery failed', {
-          outbox: row.id,
-          channel: row.channel,
-          attempts: row.attempts,
-          final,
-          error: message,
-        });
-      }
-    });
+      });
+    };
+    await Promise.all([
+      eachLimited(others, DELIVERY_CONCURRENCY, (row) => attempt(db, row)),
+      eachLimited(statuses, config.deliveryDbConnections, sendStatus),
+    ]);
     return rows.length;
   }
 
@@ -284,6 +351,8 @@ export function createNotifier(db: Db, config: Config): Notifier {
       timer = null;
       await running;
       mailer?.close();
+      await statusDb?.end();
+      statusDb = null;
     },
   };
 }

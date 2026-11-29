@@ -39,6 +39,11 @@ export const PERMISSIONS = {
   'notifications.manage': ['admin'],
   'audit.view': ['admin', 'qa_lead'],
   'stats.view': ['admin', 'qa_lead', 'engineer', 'stakeholder'],
+  'changes.view': ['admin', 'qa_lead', 'engineer', 'stakeholder'],
+  'incidents.view': ['admin', 'qa_lead', 'engineer', 'stakeholder'],
+  'incidents.manage': ['admin', 'qa_lead', 'engineer'],
+  'integrations.view': ['admin', 'qa_lead'],
+  'integrations.manage': ['admin'],
 } as const satisfies Record<string, readonly ProjectRole[]>;
 
 export type Permission = keyof typeof PERMISSIONS;

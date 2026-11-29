@@ -69,6 +69,107 @@ jobs:
           path: reports/
           retention-days: 14
 
+  dogfood:
+    # vgate's own evidence, pushed the way a user's CI pushes it, to a throwaway server started here: no public server,
+    # no repository secret. The push step holds only the runner's credentials (docs/ci.md, docs/push.md).
+    name: dogfood (push the gate's evidence to a throwaway server)
+    needs: [gate]
+    # Red gates too: their evidence must arrive as faithfully as green ones. This job fails only for its own problems;
+    # a red gate already fails the pull request.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17.6-alpine
+        env:
+          # A database that lives for this job only, reachable from this job only: not a secret.
+          POSTGRES_USER: vgate
+          POSTGRES_PASSWORD: dogfood-throwaway # gitleaks:allow (throwaway)
+          POSTGRES_DB: vgate
+        ports: ['127.0.0.1:5432:5432']
+        # Data in memory: the database dies with the job and leaves no volume behind.
+        options: >-
+          --tmpfs /var/lib/postgresql/data
+          --health-cmd "pg_isready -U vgate" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      VGATE_SERVER: http://127.0.0.1:8787
+      SERVICES: example example-orders example-migrations example-web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable pnpm && pnpm install --frozen-lockfile
+      - run: bun install --frozen-lockfile
+        working-directory: apps/server
+      # One download per service: a gate that never uploaded its reports leaves the others to be checked.
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: reports-example
+          path: ${{ runner.temp }}/reports/reports-example
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: reports-example-orders
+          path: ${{ runner.temp }}/reports/reports-example-orders
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: reports-example-migrations
+          path: ${{ runner.temp }}/reports/reports-example-migrations
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: reports-example-web
+          path: ${{ runner.temp }}/reports/reports-example-web
+      - name: Start the server (Postgres from the service container; files under the runner's temp)
+        working-directory: apps/server
+        env:
+          VGATE_DATABASE_URL: postgres://vgate:dogfood-throwaway@127.0.0.1:5432/vgate # gitleaks:allow (throwaway)
+          PORT: '8787'
+          VGATE_PUBLIC_URL: http://127.0.0.1:8787
+          VGATE_STORAGE_DIR: ${{ runner.temp }}/vgate-data
+        run: nohup bun src/main.ts >"$RUNNER_TEMP/server.log" 2>&1 &
+      - name: Bootstrap (first admin, project vgate, one enrolment token)
+        run: |
+          umask 077
+          openssl rand -hex 24 >"$RUNNER_TEMP/admin-password"
+          DOGFOOD_ADMIN_PASSWORD_FILE="$RUNNER_TEMP/admin-password" \
+            node_modules/.bin/tsx scripts/dogfood.ts bootstrap --server "$VGATE_SERVER" --token-file "$RUNNER_TEMP/enroll-token"
+      - name: Enrol a runner (prints its secrets once, into a file only the push step reads)
+        run: |
+          umask 077
+          VGATE_ENROLL_TOKEN="$(cat "$RUNNER_TEMP/enroll-token")" \
+            node_modules/.bin/tsx cli/main.ts runner enroll --server "$VGATE_SERVER" --name dogfood --print-env --json \
+            >"$RUNNER_TEMP/enrolled.json"
+          echo "::add-mask::$(jq -r .data.env.VGATE_RUNNER_KEY "$RUNNER_TEMP/enrolled.json")"
+          jq -r '.data.env | to_entries[] | "\(.key)=\(.value)"' "$RUNNER_TEMP/enrolled.json" >"$RUNNER_TEMP/runner.env"
+          rm -f "$RUNNER_TEMP/enrolled.json" "$RUNNER_TEMP/enroll-token"
+      - name: Push each service's evidence (only the runner's secrets in this step)
+        run: |
+          set -a
+          . "$RUNNER_TEMP/runner.env"
+          set +a
+          status=0
+          for service in $SERVICES; do
+            dir="$RUNNER_TEMP/reports/reports-$service"
+            if [ ! -d "$dir" ]; then echo "no reports artifact for $service: nothing to push"; continue; fi
+            # Exit 0 also for a red gate's evidence: push failing is a dogfood problem.
+            node_modules/.bin/tsx cli/main.ts push --reports "$dir" --project vgate --stage pr || status=1
+          done
+          exit "$status"
+      - name: Check what the server made of it
+        run: |
+          DOGFOOD_ADMIN_PASSWORD_FILE="$RUNNER_TEMP/admin-password" \
+            node_modules/.bin/tsx scripts/dogfood.ts verify --server "$VGATE_SERVER" \
+            --reports-root "$RUNNER_TEMP/reports" --services "${SERVICES// /,}" --require-screenshots example-web
+      - if: failure()
+        run: tail -n 200 "$RUNNER_TEMP/server.log" || true
+
   build:
     name: release build
     runs-on: ubuntu-latest
@@ -167,6 +268,40 @@ jobs:
         with:
           name: dashboard-e2e
           path: apps/dashboard/test-results/
+          retention-days: 14
+
+  formal:
+    name: formal (TLA+ models of the server)
+    runs-on: ubuntu-latest
+    env:
+      # tla2tools.jar of TLA+ v1.7.4 (the latest stable release), pinned by its SHA-256.
+      TLA2TOOLS_VERSION: v1.7.4
+      TLA2TOOLS_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+    steps:
+      # The drift check hashes the covered files as checked out (syncHash): no history needed.
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: corepack enable pnpm && pnpm install --frozen-lockfile
+      - name: tla2tools.jar (checksum-pinned)
+        run: |
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          curl -fsSL -o "$jar" "https://github.com/tlaplus/tlaplus/releases/download/$TLA2TOOLS_VERSION/tla2tools.jar"
+          echo "$TLA2TOOLS_SHA256  $jar" | sha256sum -c -
+          echo "TLA2TOOLS_JAR=$jar" >>"$GITHUB_ENV"
+      # TLC checks every model; each scratch mutation must make it fail; a model whose covered server files no longer
+      # hash to its syncHash fails as stale (docs/formal.md).
+      - run: pnpm vgate formal --verify-mutation
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: formal
+          path: reports/formal.json
           retention-days: 14
 
   secrets:

@@ -2,15 +2,25 @@
  * A manual result: the form, files dropped or chosen, each file's SHA-256 computed here, then the same three-step
  * upload a runner uses (manifest, missing blobs with progress, complete) and on to the new run.
  */
-import { useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRef, useState, type DragEvent, type FormEvent } from 'react';
 import { useNavigate } from 'react-router';
 import { BLOB_ATTEMPTS, isRetryable, putBlobWithRetry } from '../api/client.ts';
 import type { BundleManifest } from '../api/types.ts';
-import { api } from '../api/endpoints.ts';
+import { api, keys } from '../api/endpoints.ts';
 import { can, useProjectContext } from '../auth.tsx';
 import { Icon } from '../components/Icon.tsx';
-import { Button, Field, Input, Notice, PageHeader, Section, Textarea, errorMessage } from '../components/ui.tsx';
+import {
+  Button,
+  Field,
+  Input,
+  Notice,
+  PageHeader,
+  Section,
+  Select,
+  Textarea,
+  errorMessage,
+} from '../components/ui.tsx';
 import { useI18n } from '../i18n/index.tsx';
 import {
   COMMIT_PATTERN,
@@ -54,6 +64,12 @@ export function ManualUpload() {
   const [summary, setSummary] = useState('');
   const [commit, setCommit] = useState('');
   const [branch, setBranch] = useState('');
+  const [changeId, setChangeId] = useState('');
+  const changes = useQuery({
+    queryKey: keys.changes(slug, 'picker'),
+    queryFn: () => api.changes(slug, { limit: 200 }),
+    retry: false,
+  });
   const [items, setItems] = useState<Item[]>([]);
   const [dragging, setDragging] = useState(false);
   const [touched, setTouched] = useState(false);
@@ -164,6 +180,7 @@ export function ManualUpload() {
         summary,
         commitSha: commit.trim() || undefined,
         branch: branch.trim() || undefined,
+        changeId: changeId || undefined,
       };
       const files = items.map((i) => ({
         name: i.file.name,
@@ -325,6 +342,19 @@ export function ManualUpload() {
                   spellCheck={false}
                   disabled={busy}
                 />
+              )}
+            </Field>
+            <Field label={t.upload.change} optional hint={t.upload.changeHint} className="span-2">
+              {(props) => (
+                <Select {...props} value={changeId} onChange={(e) => setChangeId(e.target.value)} disabled={busy}>
+                  <option value="">{t.incidents.changeUnknown}</option>
+                  {(changes.data?.items ?? []).map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.pullRequest?.number ? `#${c.pullRequest.number} ` : ''}
+                      {c.title}
+                    </option>
+                  ))}
+                </Select>
               )}
             </Field>
           </div>

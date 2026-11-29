@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { describe, it } from 'node:test';
 import {
   BUNDLE_SCHEMA,
+  CHANGE_ID,
+  changeIdOf,
+  isRevertMessage,
   INLINE_MEDIA_TYPES,
   LIMITS,
   outcomeOf,
@@ -459,5 +463,144 @@ describe('servedAs', () => {
   it('allows inline only image, video, plain text and JSON', () => {
     for (const type of INLINE_MEDIA_TYPES)
       assert.match(type, /^(image\/(png|jpeg|gif|webp|avif)|video\/(mp4|webm)|text\/plain|application\/json)$/);
+  });
+});
+
+describe('validateManifest: change and cost', () => {
+  it('accepts a change and a cost, each optional', () => {
+    assert.deepEqual(
+      problems(
+        with_((m) => {
+          m.change = { id: 'pr-42', revert: true };
+          m.cost = { usd: 0.42, inputTokens: 1200, outputTokens: 300, agent: 'claude-code' };
+        }),
+      ),
+      [],
+    );
+    for (const cost of [{ usd: 0 }, { inputTokens: 5 }, { outputTokens: 5, agent: 'codex' }])
+      assert.deepEqual(problems(with_((m) => void (m.cost = cost))), [], JSON.stringify(cost));
+    assert.deepEqual(problems(with_((m) => void (m.change = { id: 'branch-main-0123abcd' }))), []);
+  });
+
+  it('refuses a change id that is not pr-<n>, mr-<n> or branch-<slug>-<hash>, and a non-boolean revert', () => {
+    for (const id of [
+      'pr-0',
+      'pr-',
+      'PR-1',
+      'mr-01',
+      'branch-main',
+      'branch-Main-0123abcd',
+      'branch-x-0123ABCD',
+      '42',
+      '',
+    ])
+      mentions(
+        with_((m) => void (m.change = { id })),
+        /change\.id must match/,
+      );
+    mentions(
+      with_((m) => void ((m as Record<string, unknown>).change = { id: 'pr-1', revert: 'yes' })),
+      /change\.revert must be a boolean/,
+    );
+    mentions(
+      with_((m) => void ((m as Record<string, unknown>).change = 'pr-1')),
+      /change\.id must match/,
+    );
+  });
+
+  it('refuses a cost that is negative, not finite, too large, empty or names only an agent', () => {
+    for (const [cost, pattern] of [
+      [{ usd: -1 }, /cost\.usd must be a number from 0 to 100000/],
+      [{ usd: Number.NaN }, /cost\.usd must be a number/],
+      [{ usd: Infinity }, /cost\.usd must be a number/],
+      [{ usd: 100_001 }, /cost\.usd must be a number/],
+      [{ usd: '1' }, /cost\.usd must be a number/],
+      [{ inputTokens: -5 }, /cost\.inputTokens must be a number/],
+      [{ outputTokens: 2e12 }, /cost\.outputTokens must be a number/],
+      [{}, /cost must name usd or tokens/],
+      [{ agent: 'claude' }, /cost must name usd or tokens/],
+      [{ usd: 1, agent: '' }, /cost\.agent must be a short string/],
+      [{ usd: 1, agent: 'x'.repeat(101) }, /cost\.agent must be a short string/],
+      [null, /cost must be an object/],
+    ] as const)
+      mentions(
+        with_((m) => void ((m as Record<string, unknown>).cost = cost)),
+        pattern,
+      );
+  });
+});
+
+describe('changeIdOf', () => {
+  const sha256Hex = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+  it('a pull request wins over a merge request, which wins over a branch', () => {
+    assert.equal(changeIdOf({ pullRequest: 42, mergeRequest: 7, branch: 'x' }, sha256Hex), 'pr-42');
+    assert.equal(changeIdOf({ mergeRequest: 7, branch: 'x' }, sha256Hex), 'mr-7');
+    assert.equal(changeIdOf({}, sha256Hex), undefined);
+    assert.equal(changeIdOf({ pullRequest: 0, mergeRequest: -1 }, sha256Hex), undefined);
+    assert.equal(changeIdOf({ pullRequest: 1.5, branch: 'main' }, sha256Hex)?.startsWith('branch-main-'), true);
+  });
+  it('a branch keeps a readable slug and 8 hex of its exact name, so look-alikes differ', () => {
+    const a = changeIdOf({ branch: 'feature/X' }, sha256Hex)!;
+    const b = changeIdOf({ branch: 'feature-x' }, sha256Hex)!;
+    assert.equal(a, `branch-feature-x-${sha256Hex('feature/X').slice(0, 8)}`);
+    assert.notEqual(a, b);
+    assert.match(a, CHANGE_ID);
+    for (const branch of ['main', '---', '日本語', 'a'.repeat(300), 'fix/ünïcode-ß', '-lead/trail-'])
+      assert.match(changeIdOf({ branch }, sha256Hex)!, CHANGE_ID, branch);
+    assert.equal(changeIdOf({ branch: '日本語' }, sha256Hex)!.startsWith('branch-branch-'), true);
+  });
+  it('CHANGE_ID accepts exactly the shapes changeIdOf makes', () => {
+    for (const id of ['pr-1', 'pr-9999999999', 'mr-3', 'branch-a-0123abcd']) assert.match(id, CHANGE_ID);
+    for (const id of ['pr-10000000000', 'branch--0123abcd', 'branch-a-0123abc', 'pr-1\n'])
+      assert.doesNotMatch(id, CHANGE_ID);
+  });
+});
+
+describe('isRevertMessage', () => {
+  it("recognises git revert's own wording, as GitHub and GitLab keep it", () => {
+    assert.equal(isRevertMessage('Revert "add the cart"\n\nThis reverts commit 3e895a6f00c1.'), true);
+    assert.equal(isRevertMessage('Revert "Revert "add the cart""'), true);
+    assert.equal(
+      isRevertMessage('fix the cart\n\nThis reverts commit 3e895a6f00c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5.'),
+      true,
+    );
+    assert.equal(isRevertMessage('Revert "add the cart"'), true);
+  });
+  it('does not take an ordinary message for one', () => {
+    for (const message of [
+      'revert "lower case is not git\'s wording"',
+      'Reverting the cart',
+      'Revert the cart change',
+      'mention: This reverts commit nothing',
+      'see "This reverts commit 3e895a6" in the docs',
+      '',
+    ])
+      assert.equal(isRevertMessage(message), false, message);
+  });
+});
+
+describe('validateManifest: pullRequest.headSha and artifacts[].test', () => {
+  it('accepts a full head commit (40 or 64 hex) and a printable test title', () => {
+    for (const headSha of ['a'.repeat(40), 'b'.repeat(64)])
+      assert.deepEqual(problems(with_((m) => void (m.pullRequest = { number: 1, headSha }))), [], headSha);
+    assert.deepEqual(
+      problems(with_((m) => void (m.artifacts[0].test = 'notes › [UI-LIST-200] shows notes (rule 3)'))),
+      [],
+    );
+    assert.deepEqual(problems(with_((m) => void (m.artifacts[0].test = 'x'.repeat(500)))), []);
+  });
+  it('refuses a short, upper-case or odd-length head commit', () => {
+    for (const headSha of ['a'.repeat(39), 'a'.repeat(41), 'A'.repeat(40), 'a'.repeat(12), '', 42])
+      mentions(
+        with_((m) => void ((m.pullRequest as unknown as Record<string, unknown>) = { number: 1, headSha })),
+        /pullRequest\.headSha must be a full commit id/,
+      );
+  });
+  it('refuses a test title that is empty, over 500, not a string, or carries control or direction characters', () => {
+    for (const test of ['', 'x'.repeat(501), 7, 'a\nb', 'a\u001bb', 'a‮b', 'a⁦b', 'a\u0085b', 'a b'])
+      mentions(
+        with_((m) => void ((m.artifacts[0] as unknown as Record<string, unknown>).test = test)),
+        /artifacts\[0\]\.test must be a printable string of at most 500 characters/,
+      );
   });
 });

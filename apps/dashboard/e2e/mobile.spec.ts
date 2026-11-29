@@ -21,6 +21,10 @@ test('a stakeholder approves from a phone', async ({ page, api }) => {
 });
 
 for (const path of [
+  '/p/toko-kopi/changes',
+  '/p/toko-kopi/changes/pr-318',
+  '/p/toko-kopi/incidents',
+  '/p/toko-kopi/settings/integrations',
   '/p/toko-kopi',
   '/p/toko-kopi/runs',
   `/p/toko-kopi/runs/${RUN_IDS.storefront}`,

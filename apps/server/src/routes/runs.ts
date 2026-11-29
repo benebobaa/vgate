@@ -5,7 +5,7 @@ import { BUNDLE_KINDS, OUTCOMES, servedAs } from '../../../../packages/schema/bu
 import { appendAudit } from '../audit.ts';
 import { projectAccess, projectFor, requireUser, type Permission, type ProjectAccess } from '../auth.ts';
 import { transaction, type Queryable } from '../db.ts';
-import { badRequest, forbidden, HttpError, notFound } from '../errors.ts';
+import { badRequest, conflict, forbidden, HttpError, notFound } from '../errors.ts';
 import {
   body,
   decodeCursor,
@@ -20,17 +20,28 @@ import {
   type Deps,
 } from '../http.ts';
 import { runPayload } from '../bundles.ts';
+import { enqueueGithubStatus } from '../github.ts';
 import { blobKey, MissingObjectError } from '../storage.ts';
 import { log } from '../log.ts';
 
 /** The sandbox CSP every file response carries: even a mislabelled file can run nothing and reach nothing. */
 export const FILE_CSP = "sandbox; default-src 'none'";
 
-const RUN_SELECT = `SELECT r.*, p.slug AS project_slug, rn.name AS runner_name, rn.revoked_at AS runner_revoked_at,
+export const RUN_SELECT = `SELECT r.*, p.slug AS project_slug, rn.name AS runner_name, rn.revoked_at AS runner_revoked_at,
        u.name AS uploader_name
   FROM runs r JOIN projects p ON p.id = r.project_id
   LEFT JOIN runners rn ON rn.id = r.runner_id
   LEFT JOIN users u ON u.id = r.uploader_id`;
+
+export function costJson(r: any) {
+  if (r.cost_usd === null && r.cost_input_tokens === null && r.cost_output_tokens === null) return null;
+  return {
+    ...(r.cost_usd !== null ? { usd: Number(r.cost_usd) } : {}),
+    ...(r.cost_input_tokens !== null ? { inputTokens: Number(r.cost_input_tokens) } : {}),
+    ...(r.cost_output_tokens !== null ? { outputTokens: Number(r.cost_output_tokens) } : {}),
+    ...(r.cost_agent ? { agent: r.cost_agent } : {}),
+  };
+}
 
 export function runSummaryJson(r: any) {
   return {
@@ -44,7 +55,14 @@ export function runSummaryJson(r: any) {
     verdict: r.verdict,
     summary: r.summary,
     commit: { sha: r.commit_sha ?? null, ...(r.branch ? { branch: r.branch } : {}), dirty: r.commit_dirty },
-    pullRequest: r.pr_number !== null ? { number: r.pr_number, ...(r.pr_url ? { url: r.pr_url } : {}) } : null,
+    pullRequest:
+      r.pr_number !== null
+        ? {
+            number: r.pr_number,
+            ...(r.pr_url ? { url: r.pr_url } : {}),
+            ...(r.pr_head_sha ? { headSha: r.pr_head_sha } : {}),
+          }
+        : null,
     ci: r.ci ?? null,
     startedAt: iso(r.started_at),
     receivedAt: iso(r.received_at),
@@ -53,6 +71,8 @@ export function runSummaryJson(r: any) {
       : { type: 'manual', user: r.uploader_name, userId: r.uploader_id },
     approval: r.approval,
     screenshots: r.screenshots,
+    change: r.change_id ? { id: r.change_id, ...(r.change_revert ? { revert: true } : {}) } : null,
+    cost: costJson(r),
   };
 }
 
@@ -64,6 +84,7 @@ export function approvalJson(a: any) {
     user: { id: a.user_id, name: a.user_name, email: a.user_email },
     role: a.role,
     at: iso(a.at),
+    acknowledgesMissing: a.acknowledges_missing === true,
   };
 }
 
@@ -285,27 +306,65 @@ export function runRoutes(api: Hono<AppEnv>, deps: Deps): void {
       throw forbidden('You uploaded this manual result; someone else has to sign it off.');
     const input = await body(
       c,
-      z.object({ decision: z.enum(['approve', 'reject']), comment: z.string().max(4000).optional() }),
+      z.object({
+        decision: z.enum(['approve', 'reject']),
+        comment: z.string().max(4000).optional(),
+        acknowledgeMissing: z.boolean().optional(),
+      }),
     );
     const comment = input.comment?.trim() ? input.comment.trim() : null;
+    const acknowledge = input.acknowledgeMissing === true;
+    if (acknowledge) {
+      // The escape hatch for a service or stage removed for good (src/decisions.ts): a lead's approval, with a reason.
+      if (project.role !== 'admin' && project.role !== 'qa_lead')
+        throw forbidden('Only a project admin or QA lead can acknowledge missing decisions.');
+      if (input.decision !== 'approve' || run.kind !== 'decision')
+        throw badRequest('Missing decisions are acknowledged with an approval of a decision run.');
+      if (!comment) throw badRequest('Say why the missing decisions will not come (the comment is required).');
+    }
     const approval = await transaction(db, async (tx) => {
+      // Sign-offs of one run are serialized: each is stamped after the one before it committed, and the run's approval
+      // is always its latest sign-off, never the last writer of two racing requests.
+      await tx.query('SELECT 1 FROM runs WHERE id = $1 FOR UPDATE', [run.id]);
+      if (acknowledge) {
+        const newer = await tx.query(
+          `SELECT 1 FROM runs WHERE project_id = $1 AND kind = 'decision' AND seq > $2
+              AND coalesce(pr_head_sha, commit_sha, '') = coalesce($3, $4, '')
+              AND change_id IS NOT DISTINCT FROM $5 LIMIT 1`,
+          [project.id, run.seq, run.pr_head_sha, run.commit_sha, run.change_id],
+        );
+        if (newer.rows.length > 0)
+          throw conflict('A newer decision exists for this commit; acknowledge the missing decisions on that one.');
+      }
       const { rows } = await tx.query(
-        `INSERT INTO approvals (run_id, decision, comment, user_id, role) VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-        [run.id, input.decision, comment, user.id, project.role],
+        `INSERT INTO approvals (run_id, decision, comment, user_id, role, at, acknowledges_missing)
+         VALUES ($1, $2, $3, $4, $5, clock_timestamp(), $6) RETURNING *`,
+        [run.id, input.decision, comment, user.id, project.role, acknowledge],
       );
       const a = rows[0];
-      await tx.query(`UPDATE runs SET approval = $2, first_signoff_at = coalesce(first_signoff_at, $3) WHERE id = $1`, [
-        run.id,
-        input.decision === 'approve' ? 'approved' : 'rejected',
-        a.at,
-      ]);
+      await tx.query(
+        `UPDATE runs SET
+           approval = (SELECT CASE decision WHEN 'approve' THEN 'approved' ELSE 'rejected' END FROM approvals
+                        WHERE run_id = $1 ORDER BY at DESC, id DESC LIMIT 1),
+           first_signoff_at = coalesce(first_signoff_at, $2)
+         WHERE id = $1`,
+        [run.id, a.at],
+      );
       await appendAudit(tx, {
         projectId: project.id,
         actor: { type: 'user', id: user.id, name: user.name },
         action: 'approval.recorded',
         target: `run:${run.id}`,
-        details: { approvalId: a.id, decision: a.decision, role: a.role, comment, session: user.sessionLabel },
+        details: {
+          approvalId: a.id,
+          decision: a.decision,
+          role: a.role,
+          comment,
+          session: user.sessionLabel,
+          ...(acknowledge ? { acknowledgesMissing: true } : {}),
+        },
       });
+      if (run.kind === 'decision') await enqueueGithubStatus(tx, project.id, run.id);
       await notifier.enqueue(tx, project.id, {
         event: 'approval.recorded',
         project: { slug: project.slug, name: project.name },

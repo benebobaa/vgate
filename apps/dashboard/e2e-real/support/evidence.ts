@@ -116,3 +116,130 @@ export function gateEvidence(dir: string): { sha: string; reports: string } {
   );
   return { sha, reports };
 }
+
+/** The synthetic merge commit GitHub checks out for refs/pull/77/merge: never where a status belongs. */
+export const MERGE_SHA = '5e1f0c0ffee0ddba11decafbadc0de0000077777';
+
+/**
+ * The CI context of pull request #77 on GitHub Actions, as `vgate push` reads it (the change becomes `pr-77`): the
+ * job checked out the synthetic merge commit (GITHUB_SHA), and the event file names the pull request's head commit,
+ * which is where the vgate/sign-off status must go.
+ */
+export function pullRequestEnv(
+  headSha: string,
+  dir: string,
+  pr: { number: number; branch: string } = { number: 77, branch: 'feat/bulk-discount' },
+): Record<string, string> {
+  const event = join(dir, `github-event-${pr.number}-${headSha.slice(0, 8)}.json`);
+  write(
+    event,
+    JSON.stringify({
+      action: 'synchronize',
+      number: pr.number,
+      pull_request: {
+        number: pr.number,
+        title: pr.number === 77 ? 'Bulk discount for 20+ cups' : `Pull request ${pr.number}`,
+        body: '',
+        head: { sha: headSha, ref: pr.branch },
+      },
+      repository: { full_name: 'toko-kopi/shop', default_branch: 'main' },
+    }),
+  );
+  return {
+    GITHUB_ACTIONS: 'true',
+    GITHUB_EVENT_NAME: 'pull_request',
+    GITHUB_EVENT_PATH: event,
+    GITHUB_REF: `refs/pull/${pr.number}/merge`,
+    GITHUB_HEAD_REF: pr.branch,
+    GITHUB_SHA: MERGE_SHA,
+    GITHUB_SERVER_URL: 'https://github.example',
+    GITHUB_REPOSITORY: 'toko-kopi/shop',
+    GITHUB_RUN_ID: '4242',
+    GITHUB_JOB: 'verify',
+  };
+}
+
+/** A merge decision for the same commit that needs a person: what `vgate decide` writes for pull request #77. */
+export function decisionEvidence(
+  dir: string,
+  sha: string,
+  opts: { service?: string; decision?: 'merge' | 'needs-approval' } = {},
+): void {
+  write(join(dir, 'vgate.yaml'), 'reportsDir: reports\n');
+  const decision = {
+    schema: 'vgate.decision/1',
+    // A decision scoped to one service (`vgate push` takes the document's `service`): its own group in the rule.
+    ...(opts.service ? { service: opts.service } : {}),
+    decision: opts.decision ?? 'needs-approval',
+    reasons: ['storefront: the gate failed once on [SF-204]; the fix needs a person to accept the new retry policy.'],
+    base: 'origin/main',
+    mergeBase: sha,
+    head: sha,
+    policy: {},
+    risk: {},
+    services: [
+      {
+        name: 'storefront',
+        change: 'affected',
+        gate: 'pass',
+        guard: 'needs-human',
+        guardDetail: '1 finding',
+        tests: { total: 12, failed: 0, knownFailures: 0 },
+        coverage: { covered: 22, demanded: 23 },
+        failures: [],
+        guardFindings: [
+          {
+            rule: 'tests-weakened',
+            file: 'regression/storefront/tests/checkout.spec.ts',
+            detail: 'a retry was added to [SF-204]',
+          },
+        ],
+        knownFailures: [],
+      },
+    ],
+    deploy: { configured: false, checks: [] },
+    migrations: [],
+    knownFailures: [],
+    changedFiles: 6,
+    evidence: { read: [], ignored: [] },
+  };
+  write(join(dir, 'reports', 'decision.json'), JSON.stringify(decision, null, 2));
+}
+
+/** The fix: a later commit on the same pull request, whose gate passes (the change is then "reworked"). */
+export const FIX_SHA = '7f1c2e3d4b5a69788796a5b4c3d2e1f0a9b8c7d6';
+
+/** The same gate after the fix: same service, environment and stage, passing, on FIX_SHA. */
+export function fixedGateEvidence(dir: string): void {
+  const reports = join(dir, 'reports');
+  write(join(dir, 'vgate.yaml'), 'reportsDir: reports\n');
+  write(
+    join(reports, 'verdict.json'),
+    JSON.stringify(
+      {
+        schema: 'vgate.verdict/1',
+        service: 'storefront',
+        environment: 'uat',
+        verdict: 'pass',
+        complete: true,
+        startedAt: new Date(Date.now() - 4 * 60_000).toISOString(),
+        durationMs: 318_000,
+        expectations: {},
+        commit: { sha: FIX_SHA, dirty: false, fingerprint: null },
+        steps: ['selftest', 'typecheck', 'lint', 'test', 'contract', 'coverage'].map((name) => ({
+          name,
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 1000,
+          log: `reports/gate/${name}.log`,
+        })),
+        tests: { total: 12, failed: 0, skipped: 0, failures: [], knownFailures: [] },
+        coverage: { covered: 22, demanded: 23, excluded: 0, percent: 95.7, gaps: [], undocumented: [], untested: [] },
+        sandbox: { kind: 'declared', sealed: true, outbound: [] },
+        evidence: {},
+      },
+      null,
+      2,
+    ),
+  );
+}

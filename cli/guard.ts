@@ -21,7 +21,7 @@ import {
   ratchetBaselineRule,
 } from '../packages/guardrails/index.ts';
 import { QUARANTINE_FILE, quarantineGuardRule } from '../packages/verification/flake.ts';
-import { formalGuardRule, type FormalSpecConfig } from '../packages/verification/formal.ts';
+import { formalGuardRule, formalModelRule, type FormalSpecConfig } from '../packages/verification/formal.ts';
 import { writeSignedOrPlainJson } from '../packages/verification/signing.ts';
 import { treeState, type TreeState } from './commit.ts';
 import { CLI, EXIT, UsageError, type Result } from './output.ts';
@@ -1074,13 +1074,17 @@ export function guard(root: string, options: { service?: string; base: string | 
     return isObject(raw) && Array.isArray(raw.formal) ? (raw.formal as FormalSpecConfig[]) : [];
   };
   const [baseVgate, headVgate] = both('vgate.yaml');
-  const formalOutcome = formalGuardRule('vgate.yaml', parseFormalSpecs(baseVgate), parseFormalSpecs(headVgate));
+  const [baseFormal, headFormal] = [parseFormalSpecs(baseVgate), parseFormalSpecs(headVgate)];
+  const formalOutcome = formalGuardRule('vgate.yaml', baseFormal, headFormal);
+  // The models themselves are judge files too: an edit to one is read by a person, like vgate.yaml.
+  const formalModels = formalModelRule(repo.changed(), baseFormal, headFormal);
 
   outcomes.push(
     guardrailsConfigRule(GUARDRAILS_FILE, ...both(GUARDRAILS_FILE)),
     ratchetBaselineRule(RATCHET_FILE, ...both(RATCHET_FILE)),
     quarantineGuardRule(QUARANTINE_FILE, ...both(QUARANTINE_FILE)),
     formalOutcome,
+    formalModels,
     machineryRule(repo.changed(), servicesDir),
   );
   const findings = outcomes.flatMap((o) => o.findings);

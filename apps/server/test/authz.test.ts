@@ -32,7 +32,7 @@ describe('authorisation matrix', () => {
   let targetUserId = '';
 
   before(async () => {
-    w = await world();
+    w = await world({ VGATE_SECRET_KEY: Buffer.alloc(32, 7).toString('base64') });
     clients.anonymous = new Client(w.server.url);
     clients.outsider = (await w.person(null)).client;
     clients.instanceAdmin = (await w.person(null, { instanceAdmin: true })).client;
@@ -41,7 +41,9 @@ describe('authorisation matrix', () => {
     targetUserId = (await w.person('engineer')).id;
     const runner = await enrollRunner(w);
     const png = artifact('ui/home.png', PNG, 'image/png');
-    const pushed = await push(w, runner, [doc('verdict.json', { schema: 'vgate.verdict/1', verdict: 'pass' }), png]);
+    const pushed = await push(w, runner, [doc('verdict.json', { schema: 'vgate.verdict/1', verdict: 'pass' }), png], {
+      change: { id: 'pr-1' },
+    });
     runId = pushed.runId;
     fileSha = sha256(PNG);
     const other = await enrollRunner(w, w.slug, 'old-runner');
@@ -152,6 +154,71 @@ describe('authorisation matrix', () => {
       'GET /projects/{slug}/stats',
       (c) => c.get('/projects/shop/stats'),
       { anonymous: 401, outsider: 404, instanceAdmin: 403, stakeholder: 200, engineer: 200, qa_lead: 200, admin: 200 },
+    ],
+    [
+      'GET /projects/{slug}/changes',
+      (c) => c.get('/projects/shop/changes'),
+      { anonymous: 401, outsider: 404, instanceAdmin: 403, stakeholder: 200, engineer: 200, qa_lead: 200, admin: 200 },
+    ],
+    [
+      'GET /projects/{slug}/changes/{changeId}',
+      (c) => c.get('/projects/shop/changes/pr-1'),
+      { anonymous: 401, outsider: 404, instanceAdmin: 403, stakeholder: 200, engineer: 200, qa_lead: 200, admin: 200 },
+    ],
+    [
+      'GET /projects/{slug}/kpis',
+      (c) => c.get('/projects/shop/kpis'),
+      { anonymous: 401, outsider: 404, instanceAdmin: 403, stakeholder: 200, engineer: 200, qa_lead: 200, admin: 200 },
+    ],
+    [
+      'GET /projects/{slug}/incidents',
+      (c) => c.get('/projects/shop/incidents'),
+      { anonymous: 401, outsider: 404, instanceAdmin: 403, stakeholder: 200, engineer: 200, qa_lead: 200, admin: 200 },
+    ],
+    [
+      'POST /projects/{slug}/incidents',
+      (c) =>
+        c.post('/projects/shop/incidents', { title: 'Bug', severity: 'low', detectedAt: '2026-11-20T08:00:00.000Z' }),
+      { anonymous: 401, outsider: 404, instanceAdmin: 403, stakeholder: 403, engineer: 201, qa_lead: 201, admin: 201 },
+    ],
+    [
+      'PATCH /projects/{slug}/incidents/{incidentId}',
+      async (c) => {
+        const incident = await w.admin.post('/projects/shop/incidents', {
+          title: 'Bug',
+          severity: 'low',
+          detectedAt: '2026-11-20T08:00:00.000Z',
+        });
+        return c.patch(`/projects/shop/incidents/${incident.body.id}`, { status: 'resolved' });
+      },
+      { anonymous: 401, outsider: 404, instanceAdmin: 403, stakeholder: 403, engineer: 200, qa_lead: 200, admin: 200 },
+    ],
+    [
+      'GET /projects/{slug}/integrations/github',
+      (c) => c.get('/projects/shop/integrations/github'),
+      { anonymous: 401, outsider: 404, instanceAdmin: 403, stakeholder: 403, engineer: 403, qa_lead: 200, admin: 200 },
+    ],
+    [
+      'PUT /projects/{slug}/integrations/github',
+      (c) =>
+        c.put('/projects/shop/integrations/github', { repo: 'acme/shop', token: 'github_pat_examplefinegrainedtoken' }),
+      { anonymous: 401, outsider: 404, instanceAdmin: 403, stakeholder: 403, engineer: 403, qa_lead: 403, admin: 200 },
+    ],
+    [
+      'DELETE /projects/{slug}/integrations/github',
+      async (c) => {
+        await w.admin.put('/projects/shop/integrations/github', {
+          repo: 'acme/shop',
+          token: 'github_pat_examplefinegrainedtoken',
+        });
+        return c.del('/projects/shop/integrations/github');
+      },
+      { anonymous: 401, outsider: 404, instanceAdmin: 403, stakeholder: 403, engineer: 403, qa_lead: 403, admin: 204 },
+    ],
+    [
+      'POST /users/{userId}/password',
+      (c) => c.post(`/users/${targetUserId}/password`, { password: 'a temporary password' }),
+      { anonymous: 401, outsider: 403, instanceAdmin: 200, stakeholder: 403, engineer: 403, qa_lead: 403, admin: 403 },
     ],
     [
       'GET /audit/verify',

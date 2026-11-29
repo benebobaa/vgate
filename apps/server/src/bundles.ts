@@ -16,6 +16,7 @@ import { createPool, LOCKS, transaction, type Db, type Queryable, type Tx } from
 import { badRequest, conflict, HttpError, tooLarge, unprocessable } from './errors.ts';
 import type { Notifier, NotificationPayload } from './notify.ts';
 import { blobKey, type Storage } from './storage.ts';
+import { enqueueGithubStatus } from './github.ts';
 import { Semaphore } from './http.ts';
 import { log } from './log.ts';
 
@@ -119,11 +120,23 @@ export interface BundleState {
 
 /**
  * Whether a listed hash (`bb`, of bundle `b`) is proven for the bundle's project: its bytes were uploaded to this
- * bundle, or a completed run of the same project already holds it at the size this manifest lists. Global presence
- * in storage never counts.
+ * bundle and are still stored, or a completed run of the same project already holds it at the size this manifest
+ * lists. Global presence in storage never counts. A receipt whose blob row the collector removed since (its marking
+ * snapshot can predate the bundle) counts as missing, so the client uploads the bytes again instead of the bundle
+ * being stuck until it expires (formal/BundleProtocol.tla, NoStuckReceipt).
  */
-export const PROVEN = `(bb.received_at IS NOT NULL OR EXISTS (
+export const PROVEN = `((bb.received_at IS NOT NULL AND EXISTS (SELECT 1 FROM blobs bl WHERE bl.sha256 = bb.sha256)) OR EXISTS (
     SELECT 1 FROM run_files f JOIN runs r ON r.id = f.run_id WHERE f.sha256 = bb.sha256 AND f.size = bb.size AND r.project_id = b.project_id))`;
+
+/** Clears receipts whose blob row is gone (see PROVEN): the bundle's missing list then names them again. */
+export async function dropStaleReceipts(db: Queryable, bundleId: string): Promise<void> {
+  await db.query(
+    `UPDATE bundle_blobs bb SET received_at = NULL
+      WHERE bb.bundle_id = $1 AND bb.received_at IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM blobs bl WHERE bl.sha256 = bb.sha256)`,
+    [bundleId],
+  );
+}
 
 export async function bundleState(db: Queryable, bundleId: string): Promise<BundleState> {
   const { rows } = await db.query(
@@ -223,6 +236,7 @@ export async function createBundle(
         existing.project_id === input.projectId &&
         (existing.uploader_id ?? null) === input.uploaderId;
       if (!same) throw conflict('A different bundle with this id already exists.');
+      await dropStaleReceipts(tx, input.manifest.id);
       return { created: false, state: await bundleState(tx, input.manifest.id) };
     }
     // One origin's pending bundles, counted under a lock per origin so parallel pushes cannot overshoot.
@@ -325,12 +339,15 @@ export const blobDeadlineMs = (size: number): number => 60_000 + Math.ceil(size 
 /**
  * Receives one listed blob for a bundle: always streams and hashes the bytes (proof of possession) to a temp file with
  * no database connection held, then, when the content-addressed store lacks them, pins the hash (so the collector
- * leaves it alone), stores the object, and records it and the receipt in a second short transaction.
+ * leaves it alone), stores the object, and records it and the receipt in a second short transaction, once storage
+ * confirms the object is still there.
  */
 export async function receiveBlob(
   db: Db,
   storage: Storage,
   bundleId: string,
+  /** The project of the bundle row the request started with: the receipt lands only on a row of that project. */
+  projectId: string,
   sha256: string,
   expectedSize: number,
   body: ReadableStream<Uint8Array> | null,
@@ -360,8 +377,14 @@ export async function receiveBlob(
     }
     if (size !== expectedSize) throw badRequest(`The blob is ${size} bytes; the manifest lists ${expectedSize}.`);
     if (hash.digest('hex') !== sha256) throw badRequest('The bytes do not hash to the SHA-256 in the URL.');
+    // Keyed to the project too: should the bundle expire meanwhile and another project create one with the same id,
+    // these bytes prove nothing for that project.
     const receipt = (tx: Tx) =>
-      tx.query('UPDATE bundle_blobs SET received_at = now() WHERE bundle_id = $1 AND sha256 = $2', [bundleId, sha256]);
+      tx.query(
+        `UPDATE bundle_blobs bb SET received_at = now() FROM bundles b
+          WHERE b.id = bb.bundle_id AND bb.bundle_id = $1 AND bb.sha256 = $2 AND b.project_id = $3`,
+        [bundleId, sha256, projectId],
+      );
     const stored = await withBlobLock(db, sha256, async (tx) => {
       const { rows } = await tx.query('SELECT 1 FROM blobs WHERE sha256 = $1', [sha256]);
       if (rows.length > 0) {
@@ -380,6 +403,11 @@ export async function receiveBlob(
     if (stored) return;
     await storage.putFile(blobKey(sha256), temp, size);
     await withBlobLock(db, sha256, async (tx) => {
+      // The pin is one row per hash: another upload's second transaction, or its hour running out, can end it, and
+      // the collector may then have deleted the object since putFile. It deletes only under this lock, so an object
+      // still here now outlives the row written below (formal/BundleProtocol.tla, NoRowWithoutObject).
+      if (!(await storage.exists(blobKey(sha256))))
+        throw new HttpError('unavailable', 'The upload was cleaned up while it was being stored; retry.');
       await tx.query(
         `INSERT INTO blobs (sha256, size, storage_key) VALUES ($1, $2, $3) ON CONFLICT (sha256) DO NOTHING`,
         [sha256, size, blobKey(sha256)],
@@ -419,6 +447,7 @@ export async function completeBundle(
   actor: Actor,
 ): Promise<BundleState> {
   if (bundle.state === 'complete') return bundleState(db, bundle.id);
+  await dropStaleReceipts(db, bundle.id);
   const state = await bundleState(db, bundle.id);
   if (state.missing.length > 0)
     throw conflict(`${state.missing.length} blob(s) are still missing; upload them first.`, state.missing.slice(0, 50));
@@ -482,6 +511,8 @@ export async function completeBundle(
         consistency: problems.length,
       },
     });
+    // A decision on a pull request's commit becomes the `vgate/sign-off` commit status (when the project has GitHub).
+    if (manifest.kind === 'decision') await enqueueGithubStatus(tx, bundle.project_id, runId);
     if (outcome !== 'neutral') {
       const project = (await tx.query('SELECT slug, name FROM projects WHERE id = $1', [bundle.project_id])).rows[0];
       await notifier.enqueue(tx, bundle.project_id, {
@@ -554,13 +585,15 @@ async function insertRun(
   documents: { path: string; parsed: unknown; truncated: boolean }[],
 ): Promise<string> {
   const m = bundle.manifest;
+  const manual = bundle.uploader_id !== null;
   const screenshots = m.artifacts.filter((a) => a.kind === 'screenshot').length;
   const { rows } = await tx.query(
     `INSERT INTO runs (bundle_id, project_id, service, stage, kind, title, outcome, claimed_outcome, verdict, summary,
                        commit_sha, branch, commit_dirty, pr_number, pr_url, ci, build_digest, started_at, finished_at,
-                       vgate_version, runner_id, uploader_id, consistency, screenshots)
+                       vgate_version, runner_id, uploader_id, consistency, screenshots, change_id, change_revert,
+                       cost_usd, cost_input_tokens, cost_output_tokens, cost_agent, pr_head_sha)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::text::jsonb, $17, $18, $19, $20, $21,
-             $22, $23::text::jsonb, $24)
+             $22, $23::text::jsonb, $24, $25, $26, $27, $28, $29, $30, $31)
      RETURNING id`,
     [
       bundle.id,
@@ -577,7 +610,8 @@ async function insertRun(
       m.commit.branch ?? null,
       m.commit.dirty,
       m.pullRequest?.number ?? null,
-      m.pullRequest?.url ?? null,
+      // A person's upload never sets where a pull request points or where its status goes.
+      manual ? null : (m.pullRequest?.url ?? null),
       m.ci ? JSON.stringify(m.ci) : null,
       m.build?.digest ?? null,
       m.startedAt,
@@ -587,6 +621,13 @@ async function insertRun(
       bundle.uploader_id,
       JSON.stringify(problems),
       screenshots,
+      m.change?.id ?? null,
+      !manual && m.change?.revert === true,
+      m.cost?.usd ?? null,
+      m.cost?.inputTokens ?? null,
+      m.cost?.outputTokens ?? null,
+      m.cost?.agent ?? null,
+      manual ? null : (m.pullRequest?.headSha ?? null),
     ],
   );
   const runId = rows[0].id as string;

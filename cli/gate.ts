@@ -259,6 +259,14 @@ function expectations(root: string, svc: ServiceConfig): Record<string, string> 
   );
 }
 
+/**
+ * Screenshots, videos and traces are the evidence of one run: an earlier run's (a test since renamed or removed) must
+ * not be pushed beside this verdict. Only a run that runs the tests clears them; a run of other steps leaves them.
+ */
+export function clearTestResults(reportsDir: string, steps: readonly Step[]): void {
+  if (steps.includes('test')) rmSync(join(reportsDir, 'test-results'), { recursive: true, force: true });
+}
+
 function notReady(summary: string, data: unknown, next: string[]): Result {
   return { command: 'gate', ok: false, exitCode: EXIT.notReady, summary, data, next };
 }
@@ -396,6 +404,7 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
   const started = startedAt.getTime();
   const logDir = join(reports, 'gate');
   mkdirSync(logDir, { recursive: true });
+  clearTestResults(reports, steps);
 
   // A run must compare the committed baselines, never write them: Playwright writes them when VGATE_UPDATE_SNAPSHOTS=1
   // reaches it, and in CI anything that ran earlier in the job (the app, its stack.sh) can set that for later steps.

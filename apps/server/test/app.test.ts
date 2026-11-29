@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll as after, beforeAll as before, describe, test } from 'bun:test';
 import { crossCheck, documentVerdict, unwrapDocument } from '../src/bundles.ts';
-import { ConfigError, loadConfig } from '../src/config.ts';
+import { ConfigError, loadConfig, MAX_DELIVERY_TIMEOUT_MS } from '../src/config.ts';
+import { CLAIM_BATCH, DELIVERY_CONCURRENCY, outboxLeaseSeconds } from '../src/notify.ts';
 import { migrate } from '../src/db.ts';
 import { parseRange } from '../src/routes/runs.ts';
 import { DASHBOARD_CSP } from '../src/static.ts';
@@ -95,7 +96,7 @@ describe('dashboard and headers', () => {
     const { rows } = await server.sql.query('SELECT name FROM schema_migrations');
     assert.deepEqual(
       rows.map((r) => r.name),
-      ['0001_init.sql'],
+      ['0001_init.sql', '0002_changes_incidents_github.sql'],
     );
   });
 });
@@ -118,6 +119,25 @@ describe('configuration', () => {
     assert.throws(() => loadConfig({ VGATE_DATABASE_URL: 'x', VGATE_OIDC_ISSUER: 'https://idp' }), /CLIENT_ID/);
     assert.throws(() => loadConfig({ VGATE_DATABASE_URL: 'x', VGATE_SESSION_TTL_HOURS: '0' }), ConfigError);
     assert.throws(() => loadConfig({ VGATE_DATABASE_URL: 'x', VGATE_PUBLIC_URL: 'ftp://x' }), ConfigError);
+    // A delivery's deadline is capped so every wave of a claimed batch ends inside the outbox lease.
+    assert.equal(loadConfig({ VGATE_DATABASE_URL: 'x' }).deliveryTimeoutMs, 10_000);
+    assert.equal(loadConfig({ VGATE_DATABASE_URL: 'x', VGATE_DELIVERY_TIMEOUT_MS: '60000' }).deliveryTimeoutMs, 60_000);
+    assert.throws(
+      () => loadConfig({ VGATE_DATABASE_URL: 'x', VGATE_DELIVERY_TIMEOUT_MS: '60001' }),
+      /VGATE_DELIVERY_TIMEOUT_MS must be at most 60000/,
+    );
+    // The worker's own connections for GitHub statuses: 3 by default, 1 to 8.
+    assert.equal(loadConfig({ VGATE_DATABASE_URL: 'x' }).deliveryDbConnections, 3);
+    assert.throws(() => loadConfig({ VGATE_DATABASE_URL: 'x', VGATE_DELIVERY_DB_CONNECTIONS: '0' }), ConfigError);
+    assert.throws(() => loadConfig({ VGATE_DATABASE_URL: 'x', VGATE_DELIVERY_DB_CONNECTIONS: '9' }), /at most 8/);
+    // The lease outlasts every wave of a claimed batch running to its deadline, whatever the settings.
+    for (let connections = 1; connections <= 8; connections++)
+      for (const timeout of [1, 10_000, 45_500, MAX_DELIVERY_TIMEOUT_MS]) {
+        const waves = Math.ceil(CLAIM_BATCH / Math.min(DELIVERY_CONCURRENCY, connections));
+        const lease = outboxLeaseSeconds({ deliveryTimeoutMs: timeout, deliveryDbConnections: connections });
+        assert.ok(lease * 1000 >= waves * timeout + 30_000, `${connections} connections, ${timeout} ms: ${lease} s`);
+        assert.ok(lease >= 300);
+      }
     const s3 = loadConfig({
       VGATE_DATABASE_URL: 'x',
       VGATE_STORAGE: 's3',

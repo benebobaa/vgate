@@ -154,3 +154,10 @@ test('documents the server did not inline are fetched when small enough, else of
   await expect(huge.getByRole('link', { name: /Download/ })).toHaveAttribute('href', /\?download=true$/);
   await expect(page.getByRole('tab', { name: 'Documents (2)' })).toBeVisible();
 });
+
+test('links the server and the CLI build (/projects/<slug>/runs/<id>) open the run', async ({ page, api }) => {
+  api.signInAs('budi@tokokopi.example');
+  await page.goto(`/projects/toko-kopi/runs/${RUN_IDS.storefront}?tab=evidence`);
+  await expect(page).toHaveURL(new RegExp(`/p/toko-kopi/runs/${RUN_IDS.storefront}\\?tab=evidence$`));
+  await expect(page.getByRole('heading', { name: 'gate storefront/uat', level: 1 })).toBeVisible();
+});

@@ -1,5 +1,5 @@
 import { MutationCache, QueryCache, QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createBrowserRouter, Outlet, RouterProvider } from 'react-router';
+import { createBrowserRouter, Navigate, Outlet, RouterProvider, useLocation, useParams } from 'react-router';
 import { isApiError } from './api/client.ts';
 import { loginPath, RequireAuth } from './auth.tsx';
 import { ToastProvider } from './components/Toast.tsx';
@@ -10,6 +10,16 @@ import { Login } from './pages/Login.tsx';
 import { NotFound } from './pages/NotFound.tsx';
 import { Projects } from './pages/Projects.tsx';
 import { Setup } from './pages/Setup.tsx';
+
+/**
+ * The links the server and the CLI build (notifications, the GitHub status's target_url, `vgate push` output) are
+ * `/projects/<slug>/runs/<id>`: the same pages as `/p/<slug>/...`.
+ */
+function ProjectLinkRedirect() {
+  const { slug = '', '*': rest = '' } = useParams();
+  const { search, hash } = useLocation();
+  return <Navigate to={`/p/${encodeURIComponent(slug)}${rest ? `/${rest}` : ''}${search}${hash}`} replace />;
+}
 
 function Signed() {
   return (
@@ -33,6 +43,22 @@ const router = createBrowserRouter([
       {
         path: 'p/:slug',
         lazy: () => import('./pages/ProjectOverview.tsx').then((m) => ({ Component: m.ProjectOverview })),
+      },
+      {
+        path: 'p/:slug/changes',
+        lazy: () => import('./pages/Changes.tsx').then((m) => ({ Component: m.Changes })),
+      },
+      {
+        path: 'p/:slug/changes/:changeId',
+        lazy: () => import('./pages/ChangeDetailPage.tsx').then((m) => ({ Component: m.ChangeDetailPage })),
+      },
+      {
+        path: 'p/:slug/incidents',
+        lazy: () => import('./pages/Incidents.tsx').then((m) => ({ Component: m.Incidents })),
+      },
+      {
+        path: 'p/:slug/settings/integrations',
+        lazy: () => import('./pages/settings/Integrations.tsx').then((m) => ({ Component: m.Integrations })),
       },
       { path: 'p/:slug/runs', lazy: () => import('./pages/RunsList.tsx').then((m) => ({ Component: m.RunsList })) },
       {
@@ -68,6 +94,7 @@ const router = createBrowserRouter([
         lazy: () => import('./pages/admin/AdminAudit.tsx').then((m) => ({ Component: m.AdminAudit })),
       },
       { path: 'account', lazy: () => import('./pages/Account.tsx').then((m) => ({ Component: m.Account })) },
+      { path: 'projects/:slug/*', element: <ProjectLinkRedirect /> },
       { path: '*', element: <NotFound /> },
     ],
   },

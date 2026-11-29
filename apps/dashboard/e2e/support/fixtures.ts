@@ -6,6 +6,8 @@
 import { createHash } from 'node:crypto';
 import type {
   Approval,
+  Incident,
+  Kpis,
   AuditEntry,
   Member,
   NotificationRule,
@@ -17,6 +19,7 @@ import type {
   Stats,
   User,
 } from '../../src/api/types.ts';
+import { changeIdOf } from '../../../../packages/schema/bundle.ts';
 import { shopScreenshot } from './png.ts';
 
 export const NOW = new Date('2026-11-27T09:30:00Z');
@@ -439,10 +442,16 @@ const mutation = {
 
 // ------------------------------------------------------------------------------------------------- runs
 
+/** The change a run belongs to, as `vgate push` names it (packages/schema/bundle.ts changeIdOf). */
+export function changeRef(pullRequest: number | undefined, branch: string | undefined): RunSummary['change'] {
+  const id = changeIdOf({ pullRequest, branch }, (text) => createHash('sha256').update(text).digest('hex'));
+  return id ? { id } : null;
+}
+
 function summary(
   partial: Partial<RunSummary> & Pick<RunSummary, 'id' | 'title' | 'outcome' | 'verdict' | 'kind'>,
 ): RunSummary {
-  return {
+  const run: RunSummary = {
     project: 'toko-kopi',
     service: 'orders',
     stage: 'pr',
@@ -455,8 +464,11 @@ function summary(
     origin: { type: 'runner', runner: 'ci-linux-1', runnerRevoked: false },
     approval: 'none',
     screenshots: 0,
+    cost: null,
     ...partial,
   };
+  if (partial.change === undefined) run.change = changeRef(run.pullRequest?.number, run.commit.branch);
+  return run;
 }
 
 function detail(s: RunSummary, extra: Partial<RunDetail> & { files: RunFile[] }): RunDetail {
@@ -492,6 +504,8 @@ export const RUN_IDS = {
   manual: '7a1e0c00-0000-4000-8000-000000000006',
   revoked: '7a1e0c00-0000-4000-8000-000000000007',
   inconsistent: '7a1e0c00-0000-4000-8000-000000000008',
+  pr330orders: '7a1e0c00-0000-4000-8000-000000000009',
+  pr330payments: '7a1e0c00-0000-4000-8000-000000000010',
 };
 
 export function buildRuns(): RunDetail[] {
@@ -547,6 +561,7 @@ export function buildRuns(): RunDetail[] {
       summary({
         id: RUN_IDS.decision,
         title: 'decide #318 bulk discount',
+        cost: { usd: 1.84, inputTokens: 412_000, outputTokens: 38_000, agent: 'claude-code' },
         service: null,
         kind: 'decision',
         outcome: 'attention',
@@ -721,6 +736,30 @@ export function buildRuns(): RunDetail[] {
     ),
   );
 
+  // Pull request #330 moved to a new commit: payments decided on it, orders (which decided on the first commit) has
+  // not yet. The change waits for orders · pr, and a QA lead may acknowledge that orders will not decide again.
+  const OLD_330 = '330a'.repeat(10);
+  const HEAD_330 = '330b'.repeat(10);
+  const pr330 = (id: string, service: string, sha: string, receivedAt: string) =>
+    detail(
+      summary({
+        id,
+        title: `decide #330 split refunds (${service})`,
+        service,
+        kind: 'decision',
+        outcome: 'passed',
+        verdict: 'merge',
+        summary: `merge: ${service} passed its gate and guard.`,
+        commit: { sha, branch: 'feat/split-refunds', dirty: false },
+        pullRequest: { number: 330, url: 'https://git.example.com/toko-kopi/shop/pulls/330', headSha: sha },
+        receivedAt,
+        startedAt: receivedAt,
+      }),
+      { files: [] },
+    );
+  runs.push(pr330(RUN_IDS.pr330orders, 'orders', OLD_330, days(3)));
+  runs.push(pr330(RUN_IDS.pr330payments, 'payments', HEAD_330, minutes(600)));
+
   // A month of ordinary history, deterministic.
   const services = ['orders', 'payments', 'storefront'];
   const stages = ['pr', 'pr', 'pr', 'sit', 'uat'];
@@ -736,22 +775,43 @@ export function buildRuns(): RunDetail[] {
     const manualRun = rand() < Math.max(0.05, 0.4 - i * 0.008) && outcome !== 'neutral';
     const service = services[i % 3];
     const sha = createHash('sha1').update(String(i)).digest('hex');
+    // Every third pull request ends in a merge decision (with what the agent's work cost); one is a revert.
+    const decisionRun = !manualRun && i % 4 !== 0 && i % 3 === 0;
     const s = summary({
       id: `7a1e0c00-0000-4000-8000-${String(100 + i).padStart(12, '0')}`,
-      title: manualRun ? `Manual check ${service} #${i}` : `gate ${service}/${stages[i % 5]}`,
-      service,
+      title: manualRun
+        ? `Manual check ${service} #${i}`
+        : decisionRun
+          ? `decide #${280 + i}${i === 9 ? ' revert bulk pricing' : ''}`
+          : `gate ${service}/${stages[i % 5]}`,
+      service: decisionRun ? null : service,
       stage: stages[i % 5],
-      kind: manualRun ? 'manual' : 'gate',
+      kind: manualRun ? 'manual' : decisionRun ? 'decision' : 'gate',
       outcome,
       verdict: manualRun
         ? outcome
         : outcome === 'passed'
-          ? 'pass'
+          ? decisionRun
+            ? 'merge'
+            : 'pass'
           : outcome === 'failed'
-            ? 'fail'
+            ? decisionRun
+              ? 'blocked'
+              : 'fail'
             : outcome === 'neutral'
               ? 'not-applicable'
               : 'needs-approval',
+      ...(decisionRun
+        ? {
+            cost: {
+              usd: Math.round((0.4 + (i % 7) * 0.31) * 100) / 100,
+              inputTokens: 90_000 + i * 5000,
+              outputTokens: 9000 + i * 300,
+              agent: 'claude-code',
+            },
+            change: { id: `pr-${280 + i}`, ...(i === 9 ? { revert: true } : {}) },
+          }
+        : {}),
       summary: '',
       commit: { sha, branch: i % 4 === 0 ? 'main' : `feat/change-${i}`, dirty: false },
       pullRequest:
@@ -869,6 +929,75 @@ export function auditEntries(): AuditEntry[] {
       hash: createHash('sha256').update(`${i}${action}${target}`).digest('hex'),
     }))
     .reverse();
+}
+
+export const INCIDENTS: Incident[] = [
+  {
+    id: 'dd000000-0000-4000-8000-000000000001',
+    title: 'Bulk discount applied twice for 20+ cups',
+    severity: 'high',
+    detectedAt: days(1),
+    description:
+      'Two cafés ordered 24 cups and paid 81% of the price instead of 90%. Found by finance on the daily report.',
+    link: 'https://tickets.tokokopi.example/SHOP-512',
+    changeId: 'pr-318',
+    service: 'orders',
+    status: 'open',
+    regressionTest: null,
+    reportedBy: { id: DEWI.id, name: DEWI.name },
+    createdAt: days(1),
+    resolvedAt: null,
+  },
+  {
+    id: 'dd000000-0000-4000-8000-000000000002',
+    title: 'Receipt showed the wrong VAT line',
+    severity: 'medium',
+    detectedAt: days(16),
+    description: 'VAT was printed on gift-card top-ups.',
+    changeId: 'pr-301',
+    service: 'storefront',
+    status: 'resolved',
+    regressionTest: '[INC-2] gift-card top-up receipt has no VAT line',
+    reportedBy: { id: AGUS.id, name: AGUS.name },
+    createdAt: days(16),
+    resolvedAt: days(12),
+  },
+];
+
+/** Change-level KPIs over the last 30 days, eight weeks of trend (what GET /kpis answers for the fixture project). */
+export function kpisFixture(windowDays: number): Kpis {
+  const weeks = [
+    [9, 6, 3, 0, 0, 7.4],
+    [11, 8, 3, 1, 0, 9.1],
+    [10, 8, 2, 0, 1, 8.2],
+    [13, 10, 3, 0, 0, 11.6],
+    [12, 10, 2, 1, 0, 10.9],
+    [14, 12, 2, 0, 1, 12.3],
+    [15, 13, 2, 0, 0, 12.8],
+    [12, 11, 1, 0, 1, 10.2],
+  ];
+  const monday = new Date('2026-11-23T00:00:00Z').getTime();
+  return {
+    days: windowDays,
+    changes: 52,
+    accepted: 44,
+    acceptanceRate: 44 / 52,
+    humanReview: { medianHours: 2.6, unattendedShare: 0.59 },
+    reworkRate: 0.21,
+    reverts: 1,
+    revertRate: 1 / 44,
+    escapedDefects: 2,
+    cost: { totalUsd: 44.4, perAcceptedChangeUsd: 1.08, measuredChanges: 41 },
+    weekly: weeks.map(([changes, accepted, reworked, reverts, escapedDefects, costUsd], i) => ({
+      weekStart: new Date(monday - (weeks.length - 1 - i) * 7 * 86_400_000).toISOString().slice(0, 10),
+      changes: changes ?? 0,
+      accepted: accepted ?? 0,
+      reworked: reworked ?? 0,
+      reverts: reverts ?? 0,
+      escapedDefects: escapedDefects ?? 0,
+      costUsd: costUsd ?? 0,
+    })),
+  };
 }
 
 export type { Approval };

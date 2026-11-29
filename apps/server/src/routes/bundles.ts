@@ -147,6 +147,8 @@ export function bundleRoutes(api: Hono<AppEnv>, deps: Deps): void {
     if (problems.length > 0) throw unprocessable('The manifest is not valid.', problems);
     const m = manifest as BundleManifest;
     if (m.kind !== 'manual') throw unprocessable('A manual bundle must have kind manual.');
+    // Agent cost is a runner's measurement; a person typing one in would only distort cost per accepted change.
+    if (m.cost !== undefined) throw unprocessable('A manual result cannot report an agent cost.');
     if (!MANUAL_OUTCOMES.includes(m.outcome))
       throw unprocessable('A manual result must be passed, failed or attention.');
     if (m.project !== project.slug) throw unprocessable(`manifest.project must be ${project.slug}.`);
@@ -214,7 +216,7 @@ export function bundleRoutes(api: Hono<AppEnv>, deps: Deps): void {
     }
     try {
       noIdleTimeout(c);
-      await receiveBlob(db, storage, bundle.id, sha256, expected, c.req.raw.body);
+      await receiveBlob(db, storage, bundle.id, bundle.project_id, sha256, expected, c.req.raw.body);
     } finally {
       global();
       perAddress();

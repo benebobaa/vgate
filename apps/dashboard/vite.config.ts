@@ -15,5 +15,5 @@ export default defineConfig({
     proxy: { '/api': { target: process.env.VGATE_API ?? 'http://localhost:8080', changeOrigin: false } },
   },
   build: { outDir: 'dist', sourcemap: true, assetsInlineLimit: 0, target: 'es2022' },
-  test: { include: ['src/**/*.test.ts', 'src/**/*.test.tsx'], environment: 'node' },
+  test: { include: ['src/**/*.test.ts', 'src/**/*.test.tsx', 'e2e/support/**/*.test.ts'], environment: 'node' },
 });

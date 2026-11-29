@@ -14,13 +14,16 @@ import {
   checkSyncDrift,
   computeSemanticPatchId,
   computeStats,
+  coveredContent,
   evaluateBenchmark,
   formalGuardRule,
+  formalModelRule,
   loadFeatureMap,
   maintainFeatureMap,
   parseTlaStates,
   planContiguousLanding,
   renderStatechart,
+  rewriteSyncHashes,
   runAlternatingBenchmark,
   runCliSurface,
   runFormalChecks,
@@ -356,6 +359,189 @@ describe('formal verification & statechart', () => {
     assert.deepEqual(committed.staleFiles, ['src/ledger.ts']);
   });
 
+  it('passes a TLA+ spec’s args to TLC as options, before the config and the spec', () => {
+    const dir = makeTempDir('vgate-formal-args-');
+    const calls: { cmd: string; args: string[] }[] = [];
+    const before = process.env.TLA2TOOLS_JAR;
+    process.env.TLA2TOOLS_JAR = '/opt/tla2tools.jar';
+    try {
+      runFormalChecks(
+        dir,
+        [
+          {
+            id: 'proto',
+            engine: 'tla+',
+            specFile: 'formal/P.tla',
+            configFile: 'formal/P.cfg',
+            coveredFiles: [],
+            args: ['-workers', 'auto'],
+          },
+        ],
+        { executor: (cmd, args) => (calls.push({ cmd, args }), { ok: true, output: 'ok' }) },
+      );
+    } finally {
+      if (before === undefined) delete process.env.TLA2TOOLS_JAR;
+      else process.env.TLA2TOOLS_JAR = before;
+    }
+    assert.deepEqual(calls, [
+      {
+        cmd: 'java',
+        args: ['-cp', '/opt/tla2tools.jar', 'tlc2.TLC', '-workers', 'auto', '-config', 'formal/P.cfg', 'formal/P.tla'],
+      },
+    ]);
+  });
+
+  it('binds a spec to its covered files’ contents with syncHash, across commits and untracked files', () => {
+    const repo = initGitRepo();
+    mkdirSync(path.join(repo, 'src'), { recursive: true });
+    writeFileSync(path.join(repo, 'src', 'ledger.ts'), 'export const balance = 100;\n');
+    writeFileSync(path.join(repo, 'src', 'other.ts'), 'export const x = 1;\n');
+    writeFileSync(path.join(repo, '.gitignore'), 'src/ignored.ts\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'initial']);
+
+    const bound = coveredContent(repo, ['src/ledger.ts', 'src/new-*.ts']);
+    assert.match(bound.hash, /^sha256:[0-9a-f]{64}$/);
+    assert.deepEqual(bound.files, ['src/ledger.ts']);
+    assert.deepEqual(bound.unmatched, ['src/new-*.ts']);
+
+    const spec: FormalSpecConfig = {
+      id: 'ledger-tla',
+      engine: 'tla+',
+      specFile: 'specs/Ledger.tla',
+      coveredFiles: ['src/*.ts'],
+      syncHash: coveredContent(repo, ['src/*.ts']).hash,
+      // Ignored when syncHash is set: a commit this old would make every covered file stale.
+      syncCommit: '0000000000000000000000000000000000000000',
+    };
+    const clean = checkSyncDrift(repo, spec);
+    assert.equal(clean.stale, false);
+    assert.deepEqual(clean.staleFiles, []);
+    assert.equal(clean.currentHash, spec.syncHash);
+    assert.equal(clean.staleReason, undefined);
+
+    // A commit that leaves the contents alone (a squash, a rebase, a docs change) keeps the binding.
+    writeFileSync(path.join(repo, 'README.md'), '# docs\n');
+    git(repo, ['add', 'README.md']);
+    git(repo, ['commit', '-m', 'docs']);
+    assert.equal(checkSyncDrift(repo, spec).stale, false);
+
+    // An ignored file is not covered; an untracked one that git would add is.
+    writeFileSync(path.join(repo, 'src', 'ignored.ts'), 'export const y = 2;\n');
+    assert.equal(checkSyncDrift(repo, spec).stale, false);
+    writeFileSync(path.join(repo, 'src', 'added.ts'), 'export const z = 3;\n');
+    const added = checkSyncDrift(repo, spec);
+    assert.equal(added.stale, true);
+    assert.deepEqual(added.staleFiles, ['src/added.ts', 'src/ledger.ts', 'src/other.ts']);
+    assert.match(added.staleReason ?? '', /changed since syncHash \(now sha256:[0-9a-f]{64}\).*vgate formal --resync/);
+    assert.notEqual(added.currentHash, spec.syncHash);
+    rmSync(path.join(repo, 'src', 'added.ts'));
+
+    // An uncommitted edit and a committed one both make it stale; putting the bytes back un-stales it.
+    writeFileSync(path.join(repo, 'src', 'ledger.ts'), 'export const balance = -5;\n');
+    assert.equal(checkSyncDrift(repo, spec).stale, true);
+    git(repo, ['commit', '-am', 'modify ledger']);
+    assert.equal(checkSyncDrift(repo, spec).stale, true);
+    writeFileSync(path.join(repo, 'src', 'ledger.ts'), 'export const balance = 100;\n');
+    assert.equal(checkSyncDrift(repo, spec).stale, false);
+
+    // A covered pattern that matches nothing is stale even if the hash happens to agree.
+    const gone: FormalSpecConfig = { ...spec, coveredFiles: ['src/*.ts', 'src/missing.ts'] };
+    const missing = checkSyncDrift(repo, { ...gone, syncHash: coveredContent(repo, gone.coveredFiles).hash });
+    assert.equal(missing.stale, true);
+    assert.match(missing.staleReason ?? '', /coveredFiles matching no file: src\/missing\.ts/);
+  });
+
+  it('reports a stale syncHash spec as failing, with the reason, even when the engine passes', () => {
+    const repo = initGitRepo();
+    writeFileSync(path.join(repo, 'a.ts'), 'one\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'initial']);
+    const spec: FormalSpecConfig = {
+      id: 'a',
+      engine: 'tla+',
+      specFile: 'A.tla',
+      coveredFiles: ['a.ts'],
+      syncHash: coveredContent(repo, ['a.ts']).hash,
+    };
+    const ok = () => ({ ok: true, output: 'ok' });
+    const fresh = runFormalChecks(repo, [spec], { executor: ok });
+    assert.equal(fresh.ok, true);
+    assert.equal(fresh.results[0]?.engineOk, true);
+    writeFileSync(path.join(repo, 'a.ts'), 'two\n');
+    const stale = runFormalChecks(repo, [spec], { executor: ok }).results[0];
+    assert.equal(stale?.ok, false);
+    assert.equal(stale?.engineOk, true);
+    assert.equal(stale?.stale, true);
+    assert.equal(stale?.syncHash, spec.syncHash);
+    assert.equal(stale?.currentHash, coveredContent(repo, ['a.ts']).hash);
+    assert.match(stale?.detail ?? '', /^stale spec: the covered files changed since syncHash/);
+  });
+
+  it('runs a model shared by several entries once, but each entry’s scratch mutation separately', () => {
+    const dir = makeTempDir('vgate-formal-shared-');
+    writeFileSync(path.join(dir, 'P.tla'), 'GOOD_A GOOD_B\n');
+    const calls: string[] = [];
+    const entry = (id: string, find: string): FormalSpecConfig => ({
+      id,
+      engine: 'tla+',
+      specFile: 'P.tla',
+      configFile: 'P.cfg',
+      coveredFiles: [],
+      scratchMutation: { file: 'P.tla', find, replace: 'BAD' },
+    });
+    const report = runFormalChecks(
+      dir,
+      [entry('a', 'GOOD_A'), entry('b', 'GOOD_B'), { ...entry('c', 'GOOD_A'), configFile: 'Q.cfg' }],
+      {
+        verifyMutation: true,
+        executor: (_cmd, args) => {
+          const text = readFileSync(path.join(dir, 'P.tla'), 'utf8');
+          calls.push(`${args.at(-2) ?? ''} ${text.trim()}`);
+          return { ok: !text.includes('BAD'), output: text.includes('BAD') ? 'Invariant violated' : 'ok' };
+        },
+      },
+    );
+    assert.equal(report.ok, true, JSON.stringify(report.results));
+    assert.deepEqual(calls, [
+      'P.cfg GOOD_A GOOD_B', // a's base run, shared with b
+      'P.cfg BAD GOOD_B', // a's mutation
+      'P.cfg GOOD_A BAD', // b's mutation
+      'Q.cfg GOOD_A GOOD_B', // c runs another config: its own base run
+      'Q.cfg BAD GOOD_B',
+    ]);
+    assert.ok(report.results.every((r) => r.mutationProven === true));
+    assert.equal(readFileSync(path.join(dir, 'P.tla'), 'utf8'), 'GOOD_A GOOD_B\n');
+  });
+
+  it('rewrites only the syncHash values in vgate.yaml, in place or after the id', () => {
+    const text = [
+      '# the project',
+      'version: 0.1.1',
+      'formal:',
+      '  # first',
+      '  - id: one',
+      '    syncHash: sha256:old # re-read 2026-11',
+      '    engine: tla+',
+      "    args: &tlc ['-workers', 'auto']",
+      '  - id: two',
+      '    engine: tla+',
+      '    args: *tlc',
+      '  - id: three',
+      '    syncHash: "sha256:keep"',
+      '',
+    ].join('\n');
+    const out = rewriteSyncHashes(text, { one: 'sha256:new1', two: 'sha256:new2' });
+    assert.equal(
+      out,
+      text
+        .replace('syncHash: sha256:old #', 'syncHash: sha256:new1 #')
+        .replace('  - id: two\n', '  - id: two\n    syncHash: sha256:new2\n'),
+    );
+    assert.equal(rewriteSyncHashes(text, {}), text);
+    assert.throws(() => rewriteSyncHashes('version: 1\n', { one: 'x' }), /no formal: list/);
+  });
+
   it('proves scratch mutations, flags vacuous specs, and always restores file bytes even on error', () => {
     const dir = makeTempDir('vgate-formal-mut-');
     const specPath = path.join(dir, 'Ledger.tla');
@@ -447,6 +633,84 @@ describe('formal verification & statechart', () => {
     assert.ok(guard.findings.some((f) => f.detail.includes('billing-lean')));
     assert.ok(guard.findings.some((f) => f.detail.includes('src/session.ts')));
     assert.ok(guard.findings.some((f) => f.detail.includes('NoExpiredSession')));
+  });
+
+  it('formalGuardRule treats a changed invariant or scratch mutation as weakening and a re-sync as info', () => {
+    const spec: FormalSpecConfig = {
+      id: 'proto',
+      engine: 'tla+',
+      specFile: 'formal/P.tla',
+      coveredFiles: ['src/p.ts'],
+      invariant: 'Safe',
+      syncHash: 'sha256:aaa',
+      scratchMutation: { file: 'formal/P.tla', find: 'x', replace: 'y' },
+    };
+    const resynced = formalGuardRule('vgate.yaml', [spec], [{ ...spec, syncHash: 'sha256:bbb' }]);
+    assert.deepEqual(resynced.findings, []);
+    assert.equal(resynced.info.length, 1);
+    assert.match(resynced.info[0]?.detail ?? '', /"proto" re-synced/);
+
+    const weakened = formalGuardRule(
+      'vgate.yaml',
+      [spec, { ...spec, id: 'other' }],
+      [
+        { ...spec, invariant: 'TypeOK' },
+        { ...spec, id: 'other', scratchMutation: undefined },
+      ],
+    );
+    assert.deepEqual(
+      weakened.findings.map((f) => f.detail),
+      [
+        'Formal spec "proto" modified invariant from "Safe" to "TypeOK"',
+        'Formal spec "other" removed its scratchMutation',
+      ],
+    );
+    const changedMutation = formalGuardRule(
+      'vgate.yaml',
+      [spec],
+      [{ ...spec, scratchMutation: { file: 'formal/P.tla', find: 'x', replace: 'x' } }],
+    );
+    assert.deepEqual(
+      changedMutation.findings.map((f) => f.detail),
+      ['Formal spec "proto" changed its scratchMutation'],
+    );
+  });
+
+  it('formalModelRule makes the model, its config and its mutation target judge files', () => {
+    const base: FormalSpecConfig[] = [
+      {
+        id: 'old',
+        engine: 'tla+',
+        specFile: 'formal/Old.tla',
+        coveredFiles: ['src/old.ts'],
+      },
+    ];
+    const head: FormalSpecConfig[] = [
+      {
+        id: 'p',
+        engine: 'tla+',
+        specFile: 'formal/P.tla',
+        configFile: './formal/P.cfg',
+        coveredFiles: ['src/p.ts'],
+        scratchMutation: { file: 'formal/Helpers.tla', find: 'a', replace: 'b' },
+      },
+    ];
+    const rule = formalModelRule(
+      ['src/p.ts', 'formal/P.cfg', 'formal/Old.tla', 'formal/Helpers.tla', 'formal/P.tla', 'formal/Unused.tla'],
+      base,
+      head,
+    );
+    assert.deepEqual(rule.info, []);
+    assert.deepEqual(
+      rule.findings.map((f) => [f.rule, f.file]),
+      [
+        ['machinery-changed', 'formal/Helpers.tla'],
+        ['machinery-changed', 'formal/Old.tla'],
+        ['machinery-changed', 'formal/P.cfg'],
+        ['machinery-changed', 'formal/P.tla'],
+      ],
+    );
+    assert.deepEqual(formalModelRule(['src/p.ts'], base, head).findings, []);
   });
 
   it('parses TLA+ states/invariants and renders Mermaid statechart with truncation and classDef', () => {

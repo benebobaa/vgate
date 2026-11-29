@@ -28,6 +28,8 @@ export function addressBucket(ip: string): string {
 
 export interface Reservation {
   keys: string[];
+  /** The window the attempt was counted in: a refund gives it back there, even after the clock moved on. */
+  windowStart: Date;
   pair: number;
   address: number;
   account: number;
@@ -47,11 +49,11 @@ export async function reserve(db: Queryable, email: string, ip: string): Promise
     `INSERT INTO rate_counters (key, window_start, n)
      SELECT unnest($1::text[]), date_bin(make_interval(mins => $2), now(), timestamptz '2000-01-01'), 1
      ON CONFLICT (key, window_start) DO UPDATE SET n = rate_counters.n + 1
-     RETURNING key, n`,
+     RETURNING key, n, window_start`,
     [keys, RATE.windowMinutes],
   );
   const n = (key: string) => Number(rows.find((r) => r.key === key)?.n ?? 0);
-  return { keys, pair: n(k.pair), address: n(k.address), account: n(k.account) };
+  return { keys, windowStart: rows[0].window_start, pair: n(k.pair), address: n(k.address), account: n(k.account) };
 }
 
 /** Whether a hard cap is exceeded. */
@@ -61,12 +63,15 @@ export const blocked = (r: Reservation): boolean => r.pair > RATE.pair || r.addr
 export const delayMs = (r: Reservation): number =>
   r.account > RATE.accountSoft ? Math.min((r.account - RATE.accountSoft) * 500, RATE.maxDelayMs) : 0;
 
-/** A successful sign-in does not count against any limit. */
+/**
+ * A successful sign-in does not count against any limit. The refund goes to the window the attempt was reserved in:
+ * refunding the window current at the end would hand a sign-in that straddled a window boundary's slot to someone
+ * guessing in the next window (formal/LoginRateLimit.tla found it).
+ */
 export async function refund(db: Queryable, reservation: Reservation): Promise<void> {
   await db.query(
     `UPDATE rate_counters SET n = n - 1
-      WHERE key = ANY($1::text[]) AND n > 0
-        AND window_start = date_bin(make_interval(mins => $2), now(), timestamptz '2000-01-01')`,
-    [reservation.keys, RATE.windowMinutes],
+      WHERE key = ANY($1::text[]) AND n > 0 AND window_start = $2::timestamptz`,
+    [reservation.keys, reservation.windowStart],
   );
 }

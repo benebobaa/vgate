@@ -113,6 +113,15 @@ describe('buildManualManifest', () => {
     expect(m.commit).toEqual({ sha: 'abcdef1', branch: 'release/1', dirty: false });
   });
 
+  it('names the change it belongs to, never a cost', () => {
+    const m = buildManualManifest({ ...form, changeId: 'pr-318' }, [file('a.png', 'image/png')]);
+    expect(m.change).toEqual({ id: 'pr-318' });
+    expect('cost' in m).toBe(false);
+    expect(() => buildManualManifest({ ...form, changeId: 'not a change' }, [file('a.png', 'image/png')])).toThrow(
+      /change\.id/,
+    );
+  });
+
   it('leaves out an empty service and an empty test name', () => {
     const m = buildManualManifest({ ...form, service: '  ' }, [file('a.png', 'image/png', 'c'.repeat(64), 1, '  ')]);
     expect('service' in m).toBe(false);
