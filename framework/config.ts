@@ -6,6 +6,8 @@ import { parseEnvironment, type EnvironmentDecl } from './env/declare.ts';
 import { readState } from './env/lifecycle.ts';
 import { hasPlaceholders, resolveDeep } from './env/placeholders.ts';
 import { project, readProject } from './project.ts';
+import { parseMobile } from './mobile/config.ts';
+import type { MobileConfig } from './mobile/types.ts';
 import { parseUi, type UiConfig } from './ui/config.ts';
 
 /** Absolute path of the project under test (framework/project.ts): its vgate.yaml's directory. */
@@ -249,8 +251,9 @@ export interface ServiceConfig {
   /** Absolute path of services/<name>. */
   dir: string;
   /**
-   * Absolute path of the vendored OpenAPI contract. A UI service (`ui:`) may have none: then this names where one
-   * would be, the file does not exist, and the contract steps (Schemathesis, response coverage) do not apply.
+   * Absolute path of the vendored OpenAPI contract. A UI service (`ui:`) or a mobile service (`mobile:`) may have
+   * none: then this names where one would be, the file does not exist, and the contract steps (Schemathesis, response
+   * coverage) do not apply.
    */
   specPath: string;
   backend?: { repo: string; syncedCommit?: string };
@@ -269,6 +272,8 @@ export interface ServiceConfig {
   environment?: EnvironmentDecl;
   /** A web frontend verified in a real browser (`ui:`, framework/ui); absent for an API service. */
   ui?: UiConfig;
+  /** A mobile app driven on emulators and simulators (`mobile:`, framework/mobile, docs/mobile.md); absent otherwise. */
+  mobile?: MobileConfig;
 }
 
 /** `paths:` of a service.yaml: a list of non-empty globs, or absent. Shared with `vgate affected`. */
@@ -438,6 +443,8 @@ export function loadService(
     const state = readState(project.reportsDir, name);
     declared = { up: state !== undefined, project: state?.project, runId: state?.runId };
   }
+  if (top.mobile !== undefined && top.ui !== undefined)
+    throw new Error(`${name} service.yaml: a service cannot have both ui: and mobile:`);
   const backend = top.backend === undefined ? undefined : record(top.backend);
   const compose = env.compose === undefined ? undefined : record(env.compose);
   const keycloak = env.keycloak === undefined ? undefined : record(env.keycloak);
@@ -452,12 +459,15 @@ export function loadService(
   return {
     name,
     dir,
-    // A UI service may have no contract of its own; an API service always has one.
+    // A UI or mobile service may have no contract of its own; an API service always has one.
     specPath: resolve(
       dir,
-      top.ui === undefined ? required(text(top.spec), 'spec') : (text(top.spec) ?? 'openapi.yaml'),
+      top.ui === undefined && top.mobile === undefined
+        ? required(text(top.spec), 'spec')
+        : (text(top.spec) ?? 'openapi.yaml'),
     ),
     ui: parseUi(top.ui, `${name} service.yaml ui`),
+    mobile: parseMobile(top.mobile, dir, `${name} service.yaml mobile`),
     backend: backend
       ? { repo: resolve(dir, required(text(backend.repo), 'backend.repo')), syncedCommit: text(backend.syncedCommit) }
       : undefined,

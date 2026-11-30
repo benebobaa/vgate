@@ -97,4 +97,6 @@ export interface MobileFacts {
   a11y: number;
   /** The first findings (at most 20), for the dashboard and the PR summary. */
   findings: MobileFinding[];
+  /** What the driver could not check or had to skip (an unreadable hierarchy, a capped finding list), one line each. */
+  notes?: string[];
 }

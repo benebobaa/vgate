@@ -1,0 +1,4 @@
+// The Android Gradle Plugin is the only build dependency; the app itself uses nothing but the platform.
+plugins {
+    id("com.android.application") version "8.7.3" apply false
+}

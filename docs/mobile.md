@@ -52,7 +52,8 @@ mobile:
 - At least one platform. A platform may be declared but skipped on a machine that cannot run it (iOS on Linux):
   the gate then records it as `not run`, and a gate that skipped a declared platform is never `complete`.
 - `app` must be a file (`.apk`) or a directory (`.app`) inside the service directory. Links are refused.
-- Environments (`environments.<name>`) work as for any service. `baseUrl` is the API the app talks to. When the app
+- Environments (`environments.<name>`) work as for any service, and every service needs one: an app with no backend
+  names any `baseUrl` (the example names `http://localhost:8099`), which it simply ignores. `baseUrl` is the API the app talks to. When the app
   needs a backend, the service's `environment:` (sealed dependencies) or `stack.sh` starts it, and vgate passes its URL
   to the app as the launch argument `VGATE_BASE_URL`. An Android emulator reaches the host at `10.0.2.2`; vgate
   rewrites `localhost` for it.

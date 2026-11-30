@@ -1,0 +1,40 @@
+# example-mobile: the framework's reference for a mobile app (README.md). Kopi, a small original coffee-ordering app,
+# built twice (Android, iOS) and driven by the same Maestro flows on a clean emulator and a clean simulator.
+name: example-mobile
+
+# No contract of its own: a mobile service is verified through the device (docs/mobile.md). The contract steps do not
+# apply; coverage checks that every flow ran on every device and takes a screenshot.
+
+mobile:
+  flows: flows
+  locale: id_ID
+  timezone: Asia/Jakarta
+  android:
+    appId: com.vgate.example.kopi
+    app: app/android/app/build/outputs/apk/debug/app-debug.apk
+    # No Gradle wrapper is committed (its jar cannot be produced offline): the build uses the `gradle` on PATH. CI
+    # installs a pinned Gradle first (.github/workflows/ci.yml).
+    build: gradle -p app/android assembleDebug
+    devices:
+      - name: pixel-34
+        api: 34
+        profile: pixel_7
+  ios:
+    appId: com.vgate.example.kopi
+    app: app/ios/build/Build/Products/Debug-iphonesimulator/Kopi.app
+    # The Xcode project is generated: run `xcodegen` in app/ios first (CI does).
+    build: xcodebuild -project app/ios/Kopi.xcodeproj -scheme Kopi -sdk iphonesimulator -derivedDataPath app/ios/build CODE_SIGNING_ALLOWED=NO
+    devices:
+      - name: iphone-15
+        type: iPhone 15
+  a11y:
+    labels: true
+    touchTargets: true
+  failOn: [crash, anr]
+
+environments:
+  local:
+    disposable: true
+    # Kopi has no backend, so nothing answers here. Every service declares an environment, and a mobile one passes
+    # baseUrl to the app as VGATE_BASE_URL (docs/mobile.md); Kopi ignores it.
+    baseUrl: http://localhost:8099

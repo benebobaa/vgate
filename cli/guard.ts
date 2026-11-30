@@ -866,6 +866,89 @@ export function uiConfigRule(file: string, base: string | undefined, head: strin
   return result;
 }
 
+/** The `mobile:` block read raw (docs/mobile.md): enough to compare, even when the rest of the file does not validate. */
+function rawMobile(text: string | undefined): Record<string, unknown> | undefined {
+  const mobile = at(yaml(text), 'mobile');
+  return isObject(mobile) ? mobile : undefined;
+}
+
+const MOBILE_FAIL_ON_DEFAULT = ['crash', 'anr'];
+
+/**
+ * The device rules of `mobile:` loosened: a crash kind no longer failing, an accessibility rule off or skipped, a platform
+ * or a device no longer run, the flows moved. Each one may only get stricter without a human.
+ */
+export function mobileConfigRule(file: string, base: string | undefined, head: string | undefined): RuleOutcome {
+  const result = outcome();
+  const before = rawMobile(base);
+  if (!before) return result;
+  const find = (detail: string) => result.findings.push({ rule: 'config-loosened', file, detail });
+  const after = rawMobile(head);
+  if (!after) {
+    find('mobile: removed: the device rules (flows on devices, crashes, accessibility) no longer apply');
+    return result;
+  }
+  const strings = (value: unknown, fallback: string[]): string[] =>
+    Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : fallback;
+  const failBefore = strings(before.failOn, MOBILE_FAIL_ON_DEFAULT);
+  const failAfter = strings(after.failOn, MOBILE_FAIL_ON_DEFAULT);
+  for (const kind of failBefore.filter((k) => !failAfter.includes(k)))
+    find(`mobile.failOn no longer fails the gate on ${kind}`);
+  const a11yBefore = isObject(before.a11y) ? before.a11y : {};
+  const a11yAfter = isObject(after.a11y) ? after.a11y : {};
+  for (const rule of ['labels', 'touchTargets'] as const)
+    if (a11yBefore[rule] !== false && a11yAfter[rule] === false) find(`mobile.a11y.${rule} switched off`);
+  const disabledBefore = strings(a11yBefore.disable, []);
+  for (const rule of strings(a11yAfter.disable, []).filter((r) => !disabledBefore.includes(r)))
+    find(`mobile.a11y.disable now skips the rule ${rule}`);
+  const flowsOf = (m: Record<string, unknown>) => (typeof m.flows === 'string' ? m.flows : 'flows');
+  if (flowsOf(before) !== flowsOf(after)) find(`mobile.flows moved: ${flowsOf(before)} -> ${flowsOf(after)}`);
+  for (const platform of ['android', 'ios'] as const) {
+    const p0 = before[platform];
+    if (!isObject(p0)) continue;
+    const p1 = after[platform];
+    if (!isObject(p1)) {
+      find(`mobile.${platform} removed: its devices no longer run the flows`);
+      continue;
+    }
+    const names = (p: Record<string, unknown>) =>
+      Array.isArray(p.devices)
+        ? p.devices.flatMap((d) => (isObject(d) && typeof d.name === 'string' ? [d.name] : []))
+        : [];
+    const now = names(p1);
+    for (const device of names(p0).filter((d) => !now.includes(d)))
+      find(`mobile.${platform}.devices: ${device} no longer runs the flows`);
+  }
+  return result;
+}
+
+/** Steps of a Maestro flow that check something: `assertVisible`, `assertNotVisible`, `assertTrue`, `assertWithAI`... */
+const countFlowAsserts = (flow: string) => (flow.match(/^\s*-\s*assert[A-Za-z]*\b/gm) ?? []).length;
+const countOptional = (flow: string) => (flow.match(/^\s*optional:\s*true\b/gm) ?? []).length;
+
+/**
+ * Maestro flows are a mobile service's tests: a deleted flow, fewer checks in one, or a step newly marked
+ * `optional: true` (Maestro then goes on when it fails) goes to a human, as for test sources.
+ */
+export function mobileFlowsRule(base: Map<string, string>, head: Map<string, string>): RuleOutcome {
+  const result = outcome();
+  const find = (file: string, detail: string) => result.findings.push({ rule: 'tests-weakened', file, detail });
+  for (const [file, before] of base) {
+    const after = head.get(file);
+    if (after === undefined) {
+      find(file, `Maestro flow deleted (${countFlowAsserts(before)} assertions)`);
+      continue;
+    }
+    const was = countFlowAsserts(before);
+    const now = countFlowAsserts(after);
+    if (now < was) find(file, `assertions ${was} -> ${now}`);
+    const optionalWas = countOptional(before);
+    const optionalNow = countOptional(after);
+    if (optionalNow > optionalWas) find(file, `steps marked optional: true ${optionalWas} -> ${optionalNow}`);
+  }
+  return result;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Gathering the files
 
@@ -1068,6 +1151,25 @@ export function guard(root: string, options: { service?: string; base: string | 
       TEST_DIRS(svc).flatMap((dir) => repo.headFiles(dir)),
       (path) => repo.headFile(path),
     );
+    // The service's Maestro flows (top-level *.yaml/*.yml of mobile.flows, default flows/), as the service.yaml names them.
+    const flowSources = (
+      serviceText: string | undefined,
+      list: (dir: string) => string[],
+      read: (path: string) => string | undefined,
+    ): Map<string, string> => {
+      const mobile = rawMobile(serviceText);
+      if (!mobile) return new Map();
+      const dir = `${svc}/${(typeof mobile.flows === 'string' ? mobile.flows : 'flows').replace(/\/+$/, '')}`;
+      const files = list(dir).filter(
+        (path) => /\.ya?ml$/.test(path) && !path.slice(dir.length + 1).includes('/') && !path.endsWith('/config.yaml'),
+      );
+      return new Map(
+        files.flatMap((path) => {
+          const text = read(path);
+          return text === undefined ? [] : [[path, text] as const];
+        }),
+      );
+    };
 
     outcomes.push(
       contractRule(
@@ -1086,6 +1188,19 @@ export function guard(root: string, options: { service?: string; base: string | 
       ),
       testsRule(baseTests, headTests),
       uiConfigRule(`${svc}/service.yaml`, baseService, headService),
+      mobileConfigRule(`${svc}/service.yaml`, baseService, headService),
+      mobileFlowsRule(
+        flowSources(
+          baseService,
+          (dir) => repo.baseFiles(dir),
+          (path) => repo.baseFile(path),
+        ),
+        flowSources(
+          headService,
+          (dir) => repo.headFiles(dir),
+          (path) => repo.headFile(path),
+        ),
+      ),
       visualRule(repo.baseBlobs(`${svc}/tests`, isBaseline), repo.headBlobs(`${svc}/tests`, isBaseline)),
     );
   }

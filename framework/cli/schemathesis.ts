@@ -30,6 +30,11 @@ if (svc.ui && !existsSync(svc.specPath)) {
   process.stdout.write(`${svc.name} is a UI service without a contract: Schemathesis does not apply.\n`);
   process.exit(0);
 }
+// A mobile service is driven through its flows on devices (docs/mobile.md); a contract of its own is not required.
+if (svc.mobile && !existsSync(svc.specPath)) {
+  process.stdout.write(`${svc.name} is a mobile service without a contract: Schemathesis does not apply.\n`);
+  process.exit(0);
+}
 const cfg = svc.schemathesis;
 const mode = str(args.mode, 'read-only');
 if (mode !== 'read-only' && mode !== 'full') fail(`--mode must be read-only or full, not ${mode}`);

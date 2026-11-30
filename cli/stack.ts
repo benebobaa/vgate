@@ -5,7 +5,9 @@ import { join, relative } from 'node:path';
 import { loadService, type ServiceConfig } from '../framework/config.ts';
 import { envDown, envStatus, envUp, readState } from '../framework/env/lifecycle.ts';
 import type { ProjectConfig } from '../framework/project.ts';
+import { mobileDown, mobileUp, readMobileState } from '../framework/mobile/lifecycle.ts';
 import { stackUp } from './doctor.ts';
+import { mobileKit, type MobileHooks } from './mobile.ts';
 import { CLI, EXIT, UsageError, tail, type Result } from './output.ts';
 import { prepare, stepEnv, withoutJudgeSecrets, type Runtime } from './runtime.ts';
 import { sweepMutate } from './mutate.ts';
@@ -62,6 +64,8 @@ export interface StackOptions {
   /** Consent to `reset`, which wipes the service's local test data. */
   yes: boolean;
   live: boolean;
+  /** Tests only: fake adb/simctl/Maestro for a mobile service (cli/mobile.ts). */
+  mobile?: MobileHooks;
 }
 
 /**
@@ -69,7 +73,7 @@ export interface StackOptions {
  * service left behind.
  */
 export async function stack(project: ProjectConfig, runtime: Runtime, options: StackOptions): Promise<Result> {
-  let result = await stackAction(project, runtime, options);
+  let result = await mobileAwareStackAction(project, runtime, options);
   if (options.action !== 'down') return result;
   for (const [what, key, sweep] of [
     ['vgate mutate', 'mutateLeftovers', sweepMutate],
@@ -89,6 +93,103 @@ export async function stack(project: ProjectConfig, runtime: Runtime, options: S
       };
   }
   return result;
+}
+
+/**
+ * A mobile service (docs/mobile.md) has devices besides the backend its app talks to. `up` starts the backend (its
+ * declared environment or stack.sh, when it has one), then the devices; `down` removes the devices, then the backend.
+ */
+async function mobileAwareStackAction(
+  project: ProjectConfig,
+  runtime: Runtime,
+  options: StackOptions,
+): Promise<Result> {
+  let svc: ServiceConfig | undefined;
+  try {
+    svc = loadService(options.service, options.env, project.root);
+  } catch {
+    // The generic path reports an unreadable service.yaml.
+  }
+  if (!svc?.mobile) return stackAction(project, runtime, options);
+  const { action, service } = options;
+  if (action === 'reset')
+    throw new UsageError(
+      `${service} is a mobile service: its devices are wiped by every \`${CLI} up\`, and reset has no other data to wipe`,
+    );
+  const kit = mobileKit(options.mobile);
+  const hasBackend = svc.environment !== undefined || existsSync(join(project.servicesDir, service, 'stack.sh'));
+  const log = (line: string) => {
+    if (options.live) process.stderr.write(`${line}\n`);
+  };
+  const devices = { svc, reportsDir: project.reportsDir, driver: kit.driver, log };
+
+  if (action === 'status') {
+    const state = readMobileState(project.reportsDir, service);
+    const backend = hasBackend ? await stackAction(project, runtime, options) : undefined;
+    const lines = (state?.devices ?? []).map(
+      (d) => `${d.platform.padEnd(7)} ${d.name}  ${d.id}  ${d.created ? 'created by vgate' : 'attached'}`,
+    );
+    return {
+      command: action,
+      ok: backend?.ok ?? true,
+      exitCode: backend?.exitCode ?? EXIT.ok,
+      summary: `${service}: ${state ? `${state.devices.length} devices up` : 'devices DOWN'}${backend ? `; backend: ${backend.summary.replace(`${service}: `, '')}` : ''}`,
+      data: { service, action, devices: state?.devices ?? [], backend: backend?.data },
+      next: state ? [] : [`${CLI} up --service ${service}`],
+      text: lines,
+    };
+  }
+
+  if (action === 'down') {
+    const down = await mobileDown(devices);
+    const backend = hasBackend ? await stackAction(project, runtime, options) : undefined;
+    const ok = down.errors.length === 0 && (backend?.ok ?? true);
+    return {
+      command: action,
+      ok,
+      exitCode: ok ? EXIT.ok : EXIT.notReady,
+      summary:
+        `${service}: devices ${down.removed.length > 0 ? `removed (${down.removed.join(', ')})` : 'nothing of vgate to remove'}` +
+        (down.kept.length > 0 ? `; left alone: ${down.kept.join(', ')}` : '') +
+        (down.errors.length > 0 ? `; ${down.errors.length} problems: ${down.errors.join('; ')}` : '') +
+        (backend ? `; backend: ${backend.summary.replace(`${service}: `, '')}` : ''),
+      data: { service, action, ...down, backend: backend?.data },
+      next: [],
+    };
+  }
+
+  // up
+  const started = Date.now();
+  if (hasBackend) {
+    const backend = await stackAction(project, runtime, options);
+    if (!backend.ok) return backend;
+  }
+  const up = await mobileUp({ ...devices, exec: kit.exec, env: kit.env });
+  const seconds = ((Date.now() - started) / 1000).toFixed(1);
+  const failedKeys = new Set(up.state.failed.map((f) => `${f.platform}/${f.name}`));
+  const ran = up.state.devices.filter((d) => !failedKeys.has(`${d.platform}/${d.name}`)).length;
+  return {
+    command: action,
+    ok: up.ok,
+    exitCode: up.ok ? EXIT.ok : EXIT.notReady,
+    summary: up.ok
+      ? `${service}: ${ran} device${ran === 1 ? '' : 's'} up${up.state.skipped.length > 0 ? `, ${up.state.skipped.length} skipped (${[...new Set(up.state.skipped.map((s) => s.reason))].join('; ')})` : ''} in ${seconds}s`
+      : `${service}: up failed: ${up.errors[0]}${up.errors.length > 1 ? ` (+${up.errors.length - 1} more)` : ''}`,
+    data: {
+      service,
+      action,
+      devices: up.state.devices,
+      skipped: up.state.skipped,
+      failed: up.state.failed,
+      errors: up.errors,
+      notes: up.notes,
+      replaced: up.replaced,
+    },
+    next: up.ok
+      ? [`${CLI} gate --service ${service}`, `${CLI} down --service ${service}`]
+      : [`${CLI} doctor --service ${service}`],
+    text: [...up.errors.map((e) => `ERROR  ${e}`), ...up.notes.map((n) => `NOTE   ${n}`)],
+  };
 }
 
 async function stackAction(project: ProjectConfig, runtime: Runtime, options: StackOptions): Promise<Result> {

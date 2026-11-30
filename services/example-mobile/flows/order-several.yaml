@@ -1,0 +1,14 @@
+# Several drinks: quantities add up, and minus takes one away again.
+appId: com.vgate.example.kopi
+---
+- launchApp:
+    clearState: true
+- tapOn: Add Kopi Tubruk
+- tapOn: Add Kopi Tubruk
+- tapOn: Add Kopi Susu
+- tapOn: Add Es Kopi Gula Aren
+- assertVisible: 'Total: Rp 89.000'
+- takeScreenshot: order-several-full
+- tapOn: Remove Kopi Tubruk
+- assertVisible: 'Total: Rp 71.000'
+- takeScreenshot: order-several-removed

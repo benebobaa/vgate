@@ -23,6 +23,44 @@ export interface KnownFailureHit {
   service?: string;
 }
 
+/**
+ * The verdict's `mobile` facts (cli/gate.ts Verdict.mobile, framework/mobile/types.ts MobileFacts), mirrored loosely.
+ * The dashboard image is built from apps/dashboard and packages/schema only, so it cannot import the framework's
+ * types; evidence.test.ts keeps the words below in step with them when the framework is present.
+ */
+export interface MobileDeviceFact {
+  platform?: Loose<'android' | 'ios'>;
+  name?: string;
+  model?: string;
+  os?: string;
+  ran?: boolean;
+  reason?: string;
+}
+export interface MobileFlowFact {
+  platform?: Loose<'android' | 'ios'>;
+  device?: string;
+  flow?: string;
+  result?: Loose<'pass' | 'fail' | 'error'>;
+  screenshots?: number;
+}
+export interface MobileFindingFact {
+  platform?: Loose<'android' | 'ios'>;
+  device?: string;
+  flow?: string;
+  kind?: Loose<'crash' | 'anr' | 'a11y'>;
+  rule?: Loose<'labels' | 'touchTargets'>;
+  message?: string;
+  element?: { id?: string; text?: string; className?: string; bounds?: number[] };
+}
+export interface MobileFactsDoc {
+  devices?: MobileDeviceFact[];
+  flows?: MobileFlowFact[];
+  crashes?: number;
+  anrs?: number;
+  a11y?: number;
+  findings?: MobileFindingFact[];
+}
+
 export interface GateVerdict {
   schema: 'vgate.verdict/1';
   service?: string;
@@ -74,6 +112,7 @@ export interface GateVerdict {
     budgetBreaches?: string[];
     baselinesWritten?: string[];
   };
+  mobile?: MobileFactsDoc;
 }
 
 export interface GuardFinding {
@@ -357,4 +396,83 @@ export function testFinding(test: VerificationTest): TestFinding {
   if (test.head === 'fail' && test.base === 'fail') return 'pre-existing';
   // A test that ran on neither (head error, base not run) proves nothing: a note.
   return 'unclear';
+}
+
+// ------------------------------------------------------------------------------------------------- mobile
+
+/** How many findings a page shows at most: the verdict carries the first 20 (docs/mobile.md). */
+export const MAX_MOBILE_FINDINGS = 20;
+
+export interface MobileDeviceGroup {
+  /** `<platform> <device>`: the same words the screenshot labels end with. */
+  key: string;
+  platform: string;
+  name: string;
+  /** The device's own facts; absent for a flow that names a device the verdict does not list. */
+  device?: MobileDeviceFact;
+  flows: MobileFlowFact[];
+}
+
+export function deviceKey(platform: string | undefined, name: string | undefined): string {
+  return `${platform ?? '?'} ${name ?? '?'}`;
+}
+
+/** The verdict's `mobile` facts when they are an object; anything else is ignored, never a crash. */
+export function mobileOf(doc: GateVerdict): MobileFactsDoc | undefined {
+  return isObject(doc.mobile) ? doc.mobile : undefined;
+}
+
+/**
+ * The verdict's devices, each with its flows: in the order the verdict lists the devices, then any device only a
+ * flow names. Entries that are not objects are dropped.
+ */
+export function mobileDeviceGroups(mobile: MobileFactsDoc): MobileDeviceGroup[] {
+  const groups = new Map<string, MobileDeviceGroup>();
+  for (const device of list(mobile.devices)) {
+    const key = deviceKey(str(device.platform), str(device.name));
+    if (!groups.has(key))
+      groups.set(key, { key, platform: str(device.platform) ?? '?', name: str(device.name) ?? '?', device, flows: [] });
+  }
+  for (const flow of list(mobile.flows)) {
+    const key = deviceKey(str(flow.platform), str(flow.device));
+    let group = groups.get(key);
+    if (!group) {
+      group = { key, platform: str(flow.platform) ?? '?', name: str(flow.device) ?? '?', flows: [] };
+      groups.set(key, group);
+    }
+    group.flows.push(flow);
+  }
+  return [...groups.values()];
+}
+
+/**
+ * How the mobile block is marked, consistent with the verdict (docs/mobile.md):
+ * - failed: a flow did not pass, or an accessibility finding of an enabled rule (they always fail the verdict), or a
+ *   crash or an ANR when the verdict failed (a crash kind left out of `failOn` is recorded without failing it);
+ * - attention: a crash or an ANR the verdict tolerated, or a device that did not run (the gate is not complete);
+ * - nothing when all is well.
+ */
+export function mobileTone(mobile: MobileFactsDoc, verdict?: string): 'failed' | 'attention' | undefined {
+  const flowsFailed = list(mobile.flows).some((f) => f.result !== 'pass');
+  const crashed = (num(mobile.crashes) ?? 0) > 0 || (num(mobile.anrs) ?? 0) > 0;
+  if (flowsFailed || (num(mobile.a11y) ?? 0) > 0 || (crashed && verdict !== 'pass')) return 'failed';
+  if (crashed || list(mobile.devices).some((d) => d.ran !== true)) return 'attention';
+  return undefined;
+}
+
+/** The first findings a page shows: objects only, at most MAX_MOBILE_FINDINGS. */
+export function mobileFindings(mobile: MobileFactsDoc): MobileFindingFact[] {
+  return list(mobile.findings).slice(0, MAX_MOBILE_FINDINGS);
+}
+
+/** An a11y finding's element as one line of plain text: its id, text, class and bounds, whichever the finding has. */
+export function elementText(element: MobileFindingFact['element']): string {
+  if (!isObject(element)) return '';
+  const parts: string[] = [];
+  if (str(element.id)) parts.push(`id ${str(element.id)}`);
+  if (str(element.text)) parts.push(`"${str(element.text)}"`);
+  if (str(element.className)) parts.push(str(element.className) as string);
+  const bounds = Array.isArray(element.bounds) ? element.bounds.filter((n) => num(n) !== undefined) : [];
+  if (bounds.length === 4) parts.push(`[${bounds.join(', ')}]`);
+  return parts.join(' ');
 }

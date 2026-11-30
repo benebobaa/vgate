@@ -69,11 +69,102 @@ jobs:
           path: reports/
           retention-days: 14
 
+  # Mobile services gate on real devices: an Android emulator needs KVM (Linux), an iOS simulator needs macOS, so
+  # example-mobile is gated in one job per platform (docs/mobile.md "CI"). Each uploads its own reports artifact.
+  gate-mobile-android:
+    name: gate example-mobile (android)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable pnpm && pnpm install --frozen-lockfile
+      # Maestro and the Android build both need Java 17.
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      # No Gradle wrapper is committed (services/example-mobile/README.md): a pinned Gradle goes on PATH.
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.11.1'
+      # The hosted runner's emulator needs /dev/kvm to be usable by this user.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Build the APK
+        working-directory: services/example-mobile
+        run: gradle -p app/android assembleDebug --no-daemon
+      - run: pnpm vgate doctor --service example-mobile --fix
+      - run: pnpm vgate up --service example-mobile
+      - run: pnpm vgate gate --service example-mobile
+      - name: Verdict
+        if: always()
+        run: |
+          if [ -f reports/verdict.json ]; then
+            jq -r '"**\(.service) (android)**: \(.verdict) - \(.tests.total) tests, \(.tests.failed) failed"' reports/verdict.json >>"$GITHUB_STEP_SUMMARY"
+          fi
+      - if: always()
+        run: pnpm vgate down --service example-mobile
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reports-example-mobile-android
+          path: reports/
+          retention-days: 14
+
+  gate-mobile-ios:
+    name: gate example-mobile (ios)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable pnpm && pnpm install --frozen-lockfile
+      # Maestro needs Java 17.
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Generate the Xcode project (XcodeGen)
+        working-directory: services/example-mobile/app/ios
+        run: |
+          brew install xcodegen
+          xcodegen
+      - name: Build the app for the simulator
+        working-directory: services/example-mobile
+        run: |
+          xcodebuild -project app/ios/Kopi.xcodeproj -scheme Kopi -sdk iphonesimulator \
+            -derivedDataPath app/ios/build CODE_SIGNING_ALLOWED=NO build
+      - run: pnpm vgate doctor --service example-mobile --fix
+      - run: pnpm vgate up --service example-mobile
+      - run: pnpm vgate gate --service example-mobile
+      - name: Verdict
+        if: always()
+        run: |
+          if [ -f reports/verdict.json ]; then
+            jq -r '"**\(.service) (ios)**: \(.verdict) - \(.tests.total) tests, \(.tests.failed) failed"' reports/verdict.json >>"$GITHUB_STEP_SUMMARY"
+          fi
+      - if: always()
+        run: pnpm vgate down --service example-mobile
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reports-example-mobile-ios
+          path: reports/
+          retention-days: 14
+
   dogfood:
     # vgate's own evidence, pushed the way a user's CI pushes it, to a throwaway server started here: no public server,
     # no repository secret. The push step holds only the runner's credentials (docs/ci.md, docs/push.md).
     name: dogfood (push the gate's evidence to a throwaway server)
-    needs: [gate]
+    needs: [gate, gate-mobile-android, gate-mobile-ios]
     # Red gates too: their evidence must arrive as faithfully as green ones. This job fails only for its own problems;
     # a red gate already fails the pull request.
     if: ${{ !cancelled() }}
@@ -93,7 +184,8 @@ jobs:
           --health-cmd "pg_isready -U vgate" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       VGATE_SERVER: http://127.0.0.1:8787
-      SERVICES: example example-orders example-migrations example-web
+      # example-mobile is gated once per platform, in two jobs: `<service>:<variant>` (scripts/dogfood.ts).
+      SERVICES: example example-orders example-migrations example-web example-mobile:android example-mobile:ios
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
@@ -126,6 +218,16 @@ jobs:
         with:
           name: reports-example-web
           path: ${{ runner.temp }}/reports/reports-example-web
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: reports-example-mobile-android
+          path: ${{ runner.temp }}/reports/reports-example-mobile-android
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: reports-example-mobile-ios
+          path: ${{ runner.temp }}/reports/reports-example-mobile-ios
       - name: Start the server (Postgres from the service container; files under the runner's temp)
         working-directory: apps/server
         env:
@@ -156,7 +258,7 @@ jobs:
           set +a
           status=0
           for service in $SERVICES; do
-            dir="$RUNNER_TEMP/reports/reports-$service"
+            dir="$RUNNER_TEMP/reports/reports-${service//:/-}"
             if [ ! -d "$dir" ]; then echo "no reports artifact for $service: nothing to push"; continue; fi
             # Exit 0 also for a red gate's evidence: push failing is a dogfood problem.
             node_modules/.bin/tsx cli/main.ts push --reports "$dir" --project vgate --stage pr || status=1
@@ -166,7 +268,7 @@ jobs:
         run: |
           DOGFOOD_ADMIN_PASSWORD_FILE="$RUNNER_TEMP/admin-password" \
             node_modules/.bin/tsx scripts/dogfood.ts verify --server "$VGATE_SERVER" \
-            --reports-root "$RUNNER_TEMP/reports" --services "${SERVICES// /,}" --require-screenshots example-web
+            --reports-root "$RUNNER_TEMP/reports" --services "${SERVICES// /,}" --require-screenshots example-web,example-mobile:android,example-mobile:ios
       - if: failure()
         run: tail -n 200 "$RUNNER_TEMP/server.log" || true
 

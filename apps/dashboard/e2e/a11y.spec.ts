@@ -1,4 +1,4 @@
-import { AGENT_RUN_IDS, CI_RUN_ID, JOB_IDS, RUN_IDS } from './support/fixtures.ts';
+import { AGENT_RUN_IDS, CI_RUN_ID, JOB_IDS, MOBILE_RUN_IDS, RUN_IDS } from './support/fixtures.ts';
 import { expectAccessible, prefer, test } from './support/test.ts';
 
 const screens = [
@@ -29,6 +29,13 @@ const screens = [
   { name: 'agent settings', path: '/p/toko-kopi/settings/agents', ready: '.stop-switch' },
   { name: 'run verification', path: `/p/toko-kopi/runs/${AGENT_RUN_IDS.verification}`, ready: '.verification-table' },
   { name: 'run reproduction', path: `/p/toko-kopi/runs/${AGENT_RUN_IDS.reproduction}`, ready: '.doc' },
+  { name: 'run mobile passing', path: `/p/toko-kopi/runs/${MOBILE_RUN_IDS.passing}`, ready: '.mobile-flows' },
+  { name: 'run mobile failing', path: `/p/toko-kopi/runs/${MOBILE_RUN_IDS.failing}`, ready: '.mobile-finding' },
+  {
+    name: 'run mobile evidence',
+    path: `/p/toko-kopi/runs/${MOBILE_RUN_IDS.failing}?tab=evidence`,
+    ready: '.shot-group',
+  },
   { name: 'run pushed by CI', path: `/p/toko-kopi/runs/${CI_RUN_ID}`, ready: '.ci-origin' },
   { name: 'releases', path: '/p/toko-kopi/releases', ready: '.release-list' },
   { name: 'release waiting', path: '/p/toko-kopi/releases/1.4.0', ready: '.stage-card' },

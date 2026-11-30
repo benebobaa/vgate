@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { isBaseline, testsRule, uiConfigRule, visualRule } from './guard.ts';
+import { isBaseline, mobileConfigRule, mobileFlowsRule, testsRule, uiConfigRule, visualRule } from './guard.ts';
 import { baselineHashes, baselinesChanged, summarise, uiFacts, type Verdict } from './gate.ts';
 
 const shot = 'regression/web/tests/__screenshots__/linux/visual.spec.ts/signin-desktop.png';
@@ -197,5 +197,72 @@ describe('testsRule: a screenshot comparison that accepts more', () => {
     );
     assert.deepEqual(details(`${base}// mask: [page.locator('main')]\n`), []);
     assert.deepEqual(details(base), []);
+  });
+});
+
+describe('mobileConfigRule: the device rules may only get stricter without a human', () => {
+  const service = (mobile: string) => `name: cups\nmobile:\n${mobile}`;
+  const base = service(
+    [
+      '  flows: flows',
+      '  android: { appId: a.b, app: app.apk, devices: [{ name: pixel-34, api: 34 }, { name: tablet, api: 34 }] }',
+      '  ios: { appId: a.b, app: A.app, devices: [{ name: iphone-15, type: iPhone 15 }] }',
+    ].join('\n'),
+  );
+  const details = (head: string | undefined) =>
+    mobileConfigRule('cups/service.yaml', base, head).findings.map((f) => f.detail);
+
+  it('is quiet for the same rules or stricter ones', () => {
+    assert.deepEqual(details(base), []);
+    assert.deepEqual(details(`${base}\n  failOn: [crash, anr]\n  a11y: { labels: true }`), []);
+  });
+
+  it('flags every loosening: failOn, accessibility, platforms, devices, flows', () => {
+    assert.deepEqual(details(`${base}\n  failOn: [anr]`), ['mobile.failOn no longer fails the gate on crash']);
+    assert.deepEqual(details(`${base}\n  failOn: []`), [
+      'mobile.failOn no longer fails the gate on crash',
+      'mobile.failOn no longer fails the gate on anr',
+    ]);
+    assert.deepEqual(details(`${base}\n  a11y: { touchTargets: false, disable: [labels] }`), [
+      'mobile.a11y.touchTargets switched off',
+      'mobile.a11y.disable now skips the rule labels',
+    ]);
+    assert.deepEqual(details(base.replace('flows: flows', 'flows: other')), ['mobile.flows moved: flows -> other']);
+    assert.deepEqual(details(base.replace(', { name: tablet, api: 34 }', '')), [
+      'mobile.android.devices: tablet no longer runs the flows',
+    ]);
+    assert.deepEqual(
+      details(
+        base
+          .split('\n')
+          .filter((l) => !l.includes('ios:'))
+          .join('\n'),
+      ),
+      ['mobile.ios removed: its devices no longer run the flows'],
+    );
+    assert.deepEqual(details('name: cups\n'), [
+      'mobile: removed: the device rules (flows on devices, crashes, accessibility) no longer apply',
+    ]);
+  });
+});
+
+describe('mobileFlowsRule: Maestro flows are tests', () => {
+  const flow = (...steps: string[]) => ['appId: a.b', '---', '- launchApp', ...steps].join('\n');
+  const pay = 'regression/cups/flows/pay.yaml';
+  it('flags a deleted flow, fewer assertions and steps newly marked optional', () => {
+    const before = new Map([
+      [pay, flow('- tapOn: Pay', '- assertVisible: Paid', '- assertNotVisible: Error')],
+      ['regression/cups/flows/order.yaml', flow('- assertVisible: Total')],
+    ]);
+    const after = new Map([[pay, flow('- tapOn:\n    text: Pay\n    optional: true', '- assertVisible: Paid')]]);
+    assert.deepEqual(
+      mobileFlowsRule(before, after).findings.map((f) => [f.file, f.detail]),
+      [
+        [pay, 'assertions 2 -> 1'],
+        [pay, 'steps marked optional: true 0 -> 1'],
+        ['regression/cups/flows/order.yaml', 'Maestro flow deleted (1 assertions)'],
+      ],
+    );
+    assert.deepEqual(mobileFlowsRule(before, before).findings, []);
   });
 });

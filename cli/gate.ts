@@ -3,6 +3,7 @@
  * answer in a form a caller can act on without reading logs: which step failed, which tests, which documented
  * responses are still unreached, and where the evidence is. The same verdict is written to reports/verdict.json.
  */
+import { mobileRanEverything } from '../framework/mobile/facts.ts';
 import type { MobileFacts } from '../framework/mobile/types.ts';
 import { createHash } from 'node:crypto';
 import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
@@ -15,7 +16,8 @@ import { stackUp } from './doctor.ts';
 import { mergeSummaries, parseJunit, testcaseNames, type TestSummary } from './junit.ts';
 import { CLI, EXIT, UsageError, tail, type Result } from './output.ts';
 import { prepare, stepEnv, withoutJudgeSecrets, type Runtime } from './runtime.ts';
-import { runStreamed } from './stack.ts';
+import { mobileCoverageStep, mobileKit, mobilePreflight, mobileTestStep, type MobileHooks } from './mobile.ts';
+import { runStreamed, type Streamed } from './stack.ts';
 import { envOutbound, type Outbound } from '../framework/env/lifecycle.ts';
 import type { UiFindings } from '../framework/ui/fixtures.ts';
 import { writeSignedOrPlainJson } from '../packages/verification/index.ts';
@@ -178,6 +180,16 @@ export interface GateOptions {
   /** A subset of STEPS; all of them when absent. */
   steps?: string[];
   live: boolean;
+  /** Tests only: fake adb/simctl/Maestro for a mobile service (cli/mobile.ts). */
+  mobile?: MobileHooks;
+}
+
+/**
+ * A gate is complete when every step ran and, for a mobile service, every declared device did too: iOS skipped on a
+ * Linux machine is a partial run, whatever else passed.
+ */
+export function gateComplete(steps: readonly Step[], mobile: boolean, facts: MobileFacts | undefined): boolean {
+  return steps.length === STEPS.length && (!mobile || (facts !== undefined && mobileRanEverything(facts)));
 }
 
 export function selectSteps(names: string[] | undefined): Step[] {
@@ -206,9 +218,25 @@ function readRegistry(root: string, svc: ServiceConfig, junit: string[]): Regist
   }
 }
 
-/** The run's JUnit reports, as paths relative to the project root. */
-function readTests(root: string, reports: string, since: number): { tests?: TestSummary; files: string[] } {
-  const files = JUNIT_FILES.map((file) => join(reports, file)).filter((file) => fresh(file, since));
+/**
+ * The run's JUnit reports, as paths relative to the project root: Playwright's, or for a mobile service the one
+ * Maestro wrote per flow and device (`junit/maestro-<platform>-<device>-<flow>.xml`).
+ */
+function readTests(
+  root: string,
+  reports: string,
+  since: number,
+  mobile = false,
+): { tests?: TestSummary; files: string[] } {
+  const names = mobile
+    ? existsSync(join(reports, 'junit'))
+      ? readdirSync(join(reports, 'junit'))
+          .filter((name) => /^maestro-.*\.xml$/.test(name))
+          .sort()
+          .map((name) => `junit/${name}`)
+      : []
+    : JUNIT_FILES;
+  const files = names.map((file) => join(reports, file)).filter((file) => fresh(file, since));
   if (files.length === 0) return { files };
   return {
     tests: mergeSummaries(files.map((file) => parseJunit(readFileSync(file, 'utf8')))),
@@ -314,6 +342,17 @@ export function summarise(verdict: Verdict): string {
         : `browser: ${ui.pages} page${ui.pages === 1 ? '' : 's'}, accessible, no outbound call`,
     );
   }
+  if (verdict.mobile) {
+    const m = verdict.mobile;
+    const ran = m.devices.filter((d) => d.ran).length;
+    const notRun = m.devices.length - ran;
+    const passed = m.flows.filter((f) => f.result === 'pass').length;
+    parts.push(
+      `mobile: ${passed}/${m.flows.length} flow runs on ${ran} device${ran === 1 ? '' : 's'}` +
+        (notRun > 0 ? `, ${notRun} not run` : '') +
+        `, ${m.crashes} crashes, ${m.anrs} ANRs, ${m.a11y} accessibility findings`,
+    );
+  }
   if (!verdict.complete) parts.push('partial run');
   const env = verdict.sandbox;
   if (env?.kind === 'declared') {
@@ -366,6 +405,20 @@ export function render(verdict: Verdict): string[] {
     );
   }
   for (const path of verdict.ui?.baselinesWritten ?? []) lines.push(`BASELINE WRITTEN  ${path}`);
+  const mobile = verdict.mobile;
+  if (mobile) {
+    for (const d of mobile.devices.filter((d) => !d.ran))
+      lines.push(`NOT RUN  ${d.platform} ${d.name}: ${d.reason ?? 'did not run'}`);
+    const bad = mobile.flows.filter((f) => f.result !== 'pass');
+    for (const f of bad.slice(0, SHOWN))
+      lines.push(`FLOW ${f.result.toUpperCase()}  ${f.flow} [${f.platform} ${f.device}]`);
+    lines.push(...more(bad.length - SHOWN));
+    for (const f of mobile.findings.slice(0, SHOWN))
+      lines.push(
+        `${f.kind.toUpperCase()}  ${f.flow} [${f.platform} ${f.device}]  ${f.rule ? `${f.rule}: ` : ''}${f.message}`,
+      );
+    for (const note of mobile.notes ?? []) lines.push(`NOTE  ${note}`);
+  }
   return lines;
 }
 
@@ -401,6 +454,15 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
     );
   }
 
+  // A mobile service needs its devices up and Maestro installed before its `test` step can verify anything.
+  const kit = svc.mobile ? mobileKit(options.mobile) : undefined;
+  let maestro: Awaited<ReturnType<typeof mobilePreflight>>['maestro'];
+  if (kit && steps.includes('test')) {
+    const preflight = await mobilePreflight(svc, reports, kit, options.mobile ?? {});
+    if (preflight.problem) return notReady(preflight.problem, { service, environment: env }, preflight.next);
+    maestro = preflight.maestro;
+  }
+
   // The code under judgement is the tree as it stands now, before any step runs (they only write vgate's output).
   const commit = treeState(project);
   const startedAt = new Date();
@@ -414,6 +476,7 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
   const baselinesBefore = svc.ui ? baselineHashes(svc.dir) : undefined;
 
   const results: StepResult[] = [];
+  let mobileFacts: MobileFacts | undefined;
   // One run id per gate, never inherited: global setup keeps only the observed-call files of the current run id, so a
   // RUN_ID left in the caller's environment would let coverage count calls from an earlier run.
   // Short, like the Taskfile's own: it becomes part of generated usernames, which have length caps.
@@ -427,16 +490,31 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
     const logFile = join(logDir, `${name}.log`);
     const log = createWriteStream(logFile);
     if (options.live) process.stderr.write(`\n=== ${name} ===\n`);
-    const run = await runStreamed(
-      task,
-      ['--taskfile', join(runtime.root, 'Taskfile.yml'), name, `SERVICE=${service}`, `TEST_ENV=${env}`],
-      {
-        cwd: runtime.root,
-        env: { ...childBaseEnv, ...stepEnv(project, runtime), SERVICE: service, TEST_ENV: env, RUN_ID: runId },
-        live: options.live,
-        log,
-      },
-    );
+    let run: Streamed;
+    if (kit && svc.mobile && (name === 'test' || name === 'coverage')) {
+      // Flows on devices instead of Playwright, and flows x devices instead of documented responses.
+      const write = (line: string) => {
+        log.write(`${line}\n`);
+        if (options.live) process.stderr.write(`${line}\n`);
+      };
+      const step =
+        name === 'test'
+          ? await mobileTestStep(svc, reports, kit, maestro!, write)
+          : mobileCoverageStep(svc, reports, mobileFacts, write);
+      if (name === 'test') mobileFacts = step.facts;
+      run = { code: step.code, output: step.output, durationMs: step.durationMs };
+    } else {
+      run = await runStreamed(
+        task,
+        ['--taskfile', join(runtime.root, 'Taskfile.yml'), name, `SERVICE=${service}`, `TEST_ENV=${env}`],
+        {
+          cwd: runtime.root,
+          env: { ...childBaseEnv, ...stepEnv(project, runtime), SERVICE: service, TEST_ENV: env, RUN_ID: runId },
+          live: options.live,
+          log,
+        },
+      );
+    }
     await new Promise<void>((done) => log.end(done));
     results.push({
       name,
@@ -449,9 +527,10 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
   }
 
   const { tests, files: junit } = steps.includes('test')
-    ? readTests(root, reports, started)
+    ? readTests(root, reports, started, svc.mobile !== undefined)
     : { tests: undefined, files: [] };
-  const registry = steps.includes('test') ? readRegistry(root, svc, junit) : undefined;
+  // A mobile flow is judged by Maestro's own result, not by the registry of tolerated Playwright failures.
+  const registry = steps.includes('test') && !svc.mobile ? readRegistry(root, svc, junit) : undefined;
   const coverage = steps.includes('coverage') ? readCoverage(reports, service, started) : undefined;
   // Failed tests are itemised from JUnit, and coverage problems from its report: the log's end adds nothing then.
   for (const result of results) {
@@ -485,7 +564,7 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
     service,
     environment: env,
     verdict: pass ? 'pass' : 'fail',
-    complete: steps.length === STEPS.length,
+    complete: gateComplete(steps, svc.mobile !== undefined, mobileFacts),
     startedAt: startedAt.toISOString(),
     durationMs: Date.now() - started,
     build: existsSync(buildFile) ? readFileSync(buildFile, 'utf8').trim() : undefined,
@@ -497,9 +576,11 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
     coverage,
     sandbox,
     ui,
+    mobile: mobileFacts,
     evidence: {
       junit,
       traces: shown(join(reports, 'test-results')),
+      ...(svc.mobile ? { mobile: shown(join(reports, 'mobile', 'findings.jsonl')) } : {}),
       coverage: shown(join(reports, 'coverage', 'coverage.md')),
       logs: shown(logDir),
       verdict: shown(join(reports, 'verdict.json')),

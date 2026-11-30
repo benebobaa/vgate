@@ -43,6 +43,7 @@ import {
   STAGE_LADDER,
   agentRuns,
   ciRuns,
+  mobileRuns,
   readTokensFixture,
   releasesFixture,
   type ReleaseRecord,
@@ -236,6 +237,8 @@ export class MockApi {
   readTokens: ReadToken[] = readTokensFixture();
   /** Runs pushed with a CI credential: reachable by id, kept out of the runs list's counts. */
   ciRuns: RunDetail[] = ciRuns();
+  /** Runs of a mobile service (docs/mobile.md): reachable by id, kept out of the runs list's counts. */
+  mobileRuns: RunDetail[] = mobileRuns();
   /** The secret the last read token was created with (a test checks the page showed exactly it, once). */
   lastReadToken: string | null = null;
   /** Forces small /releases pages (the list's paging and de-duplication). */
@@ -1042,7 +1045,8 @@ export class MockApi {
       const run =
         this.runs.find((r) => r.id === m?.[1]) ??
         this.agentRuns.find((r) => r.id === m?.[1]) ??
-        this.ciRuns.find((r) => r.id === m?.[1]);
+        this.ciRuns.find((r) => r.id === m?.[1]) ??
+        this.mobileRuns.find((r) => r.id === m?.[1]);
       if (!run) return error(404, 'not_found', 'No such run.');
       const rest = m[2] ?? '';
       if (rest === '' && method === 'GET') return json(200, run);

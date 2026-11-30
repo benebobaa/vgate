@@ -1,0 +1,10 @@
+# One drink: the order starts empty, one tap adds a Kopi Susu, the total follows.
+appId: com.vgate.example.kopi
+---
+- launchApp:
+    clearState: true
+- assertVisible: Kopi
+- assertVisible: 'Total: Rp 0'
+- tapOn: Add Kopi Susu
+- assertVisible: 'Total: Rp 25.000'
+- takeScreenshot: order-one
