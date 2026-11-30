@@ -45,7 +45,6 @@ const ALLOWED: Array<{ file: string; call: RegExp; why: string }> = [
     call: /^\(command, argv/,
     why: "release tooling, run on vgate's own checkout, never in a project",
   },
-  { file: 'cli/guard.ts', call: /^\('git'/, why: 'git reading refs and diffs (no hooks, no external diff driver)' },
   { file: 'cli/scratch.ts', call: /^\('git'/, why: "git diff/apply into vgate's own scratch copy" },
   { file: 'cli/scratch.ts', call: /^\('ps'/, why: 'ps reading a process start time' },
   {

@@ -429,6 +429,33 @@ runners:
     assert.equal(missing.exitCode, null);
     assert.match(missing.stderr, /ENOENT/);
   });
+
+  it('passes --max-budget-usd and --output-format json to Claude Code in runnerMode', () => {
+    const built = buildCommand({
+      harness: 'claude',
+      prompt: 'verify this PR',
+      cwd: scratch,
+      runnerMode: true,
+      maxBudgetUsd: 3.5,
+    });
+    assert.equal(built.command, 'claude');
+    const budgetIdx = built.args.indexOf('--max-budget-usd');
+    assert.ok(budgetIdx >= 0, 'missing --max-budget-usd');
+    assert.equal(built.args[budgetIdx + 1], '3.5');
+    const fmtIdx = built.args.indexOf('--output-format');
+    assert.ok(fmtIdx >= 0, 'missing --output-format');
+    assert.equal(built.args[fmtIdx + 1], 'json');
+
+    // Non-Claude harnesses do not receive Claude's --max-budget-usd flag.
+    const codex = buildCommand({
+      harness: 'codex',
+      prompt: 'verify this PR',
+      cwd: scratch,
+      runnerMode: true,
+      maxBudgetUsd: 3.5,
+    });
+    assert.ok(!codex.args.includes('--max-budget-usd'));
+  });
 });
 
 describe('mcp (VgateMcpServer & createDefaultTools)', () => {

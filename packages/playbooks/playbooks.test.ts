@@ -38,7 +38,7 @@ const EXPECTED_CORE = [
 
 const EXPECTED_RIGOR = ['vgate-formal'];
 
-const EXPECTED_SCALE = ['vgate-ship'];
+const EXPECTED_SCALE = ['vgate-agent-reproduce-bug', 'vgate-agent-verify-pr', 'vgate-ship'];
 
 const scratch = mkdtempSync(join(tmpdir(), 'vgate-playbooks-'));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -47,11 +47,11 @@ describe('canonical skills and pack catalog', () => {
   const bundle = hasSkillsDir ? readCanonicalSkills(SKILLS_DIR) : {};
 
   it(
-    'loads all 8 lean namespaced vgate-* canonical skills with valid frontmatter and pack tags',
+    'loads all 10 lean namespaced vgate-* canonical skills with valid frontmatter and pack tags',
     { skip: skipIfUnpacked },
     () => {
       const names = Object.keys(bundle).sort();
-      assert.equal(names.length, 8);
+      assert.equal(names.length, 10);
       for (const name of names) {
         assert.ok(name.startsWith('vgate-'), `canonical skill must be namespaced vgate-*, got ${name}`);
         const skillMd = bundle[name]['SKILL.md'];
@@ -85,7 +85,7 @@ describe('canonical skills and pack catalog', () => {
     assert.deepEqual(Object.keys(filterBundleByPacks(bundle, ['rigor'])), EXPECTED_RIGOR);
     assert.deepEqual(Object.keys(filterBundleByPacks(bundle, ['scale'])), EXPECTED_SCALE);
     assert.equal(Object.keys(filterBundleByPacks(bundle, ['core', 'rigor'])).length, 7);
-    assert.equal(Object.keys(filterBundleByPacks(bundle, ['full'])).length, 8);
+    assert.equal(Object.keys(filterBundleByPacks(bundle, ['full'])).length, 10);
   });
 
   it('rejects invalid frontmatter or missing pack', () => {

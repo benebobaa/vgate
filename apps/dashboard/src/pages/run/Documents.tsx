@@ -25,12 +25,20 @@ import {
   type GateVerdict,
   type GuardReport,
   type MutationReport,
+  type Reproduction,
   type ResourcesReport,
   type TestFailure,
+  type Verification,
+  type AgentInfo,
+  testFinding,
+  gateVerdicts,
+  isObject,
 } from '../../evidence/documents.ts';
 import { useI18n } from '../../i18n/index.tsx';
 import { shortSha } from '../../lib/format.ts';
-import { severityTone, verdictTone } from '../../lib/outcome.ts';
+import { INTL_TAG } from '../../i18n/locale.ts';
+import { usd } from '../../lib/kpis.ts';
+import { severityTone, verdictTone, type Tone } from '../../lib/outcome.ts';
 
 function DocCard({
   title,
@@ -740,6 +748,294 @@ export function MutationView({ doc, path }: { doc: MutationReport; path: string 
   );
 }
 
+function agentText(agent: AgentInfo | undefined): string | undefined {
+  if (!agent) return undefined;
+  const text = [str(agent.harness), str(agent.model)].filter(Boolean).join(' · ');
+  const family = str(agent.family);
+  if (family && !text.toLowerCase().includes(family.toLowerCase())) return text ? `${text} (${family})` : family;
+  return text || undefined;
+}
+
+const FINDING_TONE: Record<ReturnType<typeof testFinding>, Tone> = {
+  regression: 'failed',
+  'pre-existing': 'attention',
+  passing: 'neutral',
+  unclear: 'attention',
+};
+
+function AgentFacts({ agent, costUsd, children }: { agent?: AgentInfo; costUsd?: number; children?: ReactNode }) {
+  const { t, locale } = useI18n();
+  const who = agentText(agent);
+  const cost = num(costUsd);
+  if (!who && cost === undefined && !children) return null;
+  return (
+    <dl className="facts facts--inline">
+      {children}
+      {who && (
+        <div>
+          <dt>{t.verification.agent}</dt>
+          <dd className="facts__wrap">{who}</dd>
+        </div>
+      )}
+      {cost !== undefined && (
+        <div>
+          <dt>{t.verification.cost}</dt>
+          <dd>{usd(INTL_TAG[locale], cost)}</dd>
+        </div>
+      )}
+    </dl>
+  );
+}
+
+/** A verification's verdict as the page shows it: an unbacked FAIL is never a block (docs/agents.md rule 2). */
+export function verificationWord(doc: Pick<Verification, 'verdict' | 'evidenceBacked'>): string {
+  const raw = (str(doc.verdict) ?? '').toUpperCase();
+  if (raw === 'FAIL') return doc.evidenceBacked === true ? 'fail' : 'attention';
+  if (raw === 'PASS+NOTES') return 'attention';
+  if (raw === 'PASS') return 'pass';
+  return raw.toLowerCase();
+}
+
+/**
+ * An agent's verification of a change. Only a test the runner re-ran that fails on the change and passes on the base
+ * is a regression; a "fail" without such a test is shown as needing a person, never as failed.
+ */
+export function VerificationView({ doc, path }: { doc: Verification; path: string }) {
+  const { t } = useI18n();
+  const raw = (str(doc.verdict) ?? '').toUpperCase();
+  const backed = doc.evidenceBacked === true;
+  const word = verificationWord(doc);
+  const names = t.verification.verdict as Record<string, string>;
+  const results = t.verification.result as Record<string, string>;
+  const tests = list(doc.tests);
+  const notes = strings(doc.notes);
+  const gates = gateVerdicts(doc.gate);
+  const pr = typeof doc.pullRequest === 'number' ? doc.pullRequest : num(doc.pullRequest?.number);
+  const head = str(doc.headSha);
+  const base = str(doc.baseSha);
+  const resultWord = (value: unknown) => {
+    const v = str(value);
+    return v ? (results[v] ?? v) : results.missing;
+  };
+  return (
+    <DocCard
+      title={t.verification.title(pr !== undefined ? t.verification.pr(pr) : t.verification.aChange)}
+      verdict={word ? { word, label: names[word] ?? word } : undefined}
+      path={path}
+      doc={doc}
+    >
+      <div className="doc__badges">
+        {backed ? (
+          <span className="badge badge--sm badge--evidence" title={t.agents.evidenceBackedHint}>
+            <Icon name="seal" size={14} />
+            <span>{t.agents.evidenceBacked}</span>
+          </span>
+        ) : (
+          raw === 'FAIL' && (
+            <span className="badge badge--sm badge--note" title={t.agents.notEvidenceBackedHint}>
+              <Icon name="info" size={14} />
+              <span>{t.agents.notEvidenceBacked}</span>
+            </span>
+          )
+        )}
+      </div>
+      {str(doc.summary) && <p className="block__line wrap">{str(doc.summary)}</p>}
+      {raw === 'FAIL' && !backed && <p className="doc__warn">{t.verification.unbackedFail}</p>}
+      {raw === 'PASS' && <p className="muted">{t.verification.passNote}</p>}
+      <Block
+        title={t.verification.tests}
+        tone={tests.some((x) => testFinding(x) === 'regression') ? 'failed' : undefined}
+      >
+        {tests.length === 0 ? (
+          <p className="muted">{t.verification.noTests}</p>
+        ) : (
+          <div className="table-wrap" tabIndex={0}>
+            <table className="table table--compact verification-table">
+              <caption className="visually-hidden">{t.verification.tests}</caption>
+              <thead>
+                <tr>
+                  <th scope="col">{t.verification.test}</th>
+                  <th scope="col">{t.verification.head}</th>
+                  <th scope="col">{t.verification.base}</th>
+                  <th scope="col">{t.verification.finding}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {tests.map((test, i) => {
+                  const finding = testFinding(test);
+                  const baseWord = str(test.base);
+                  return (
+                    <tr key={`${i}-${str(test.title) ?? ''}`}>
+                      <th scope="row" className="wrap">
+                        <span className="verification-table__title">{str(test.title) ?? str(test.id) ?? '—'}</span>
+                        {test.file && (
+                          <span className="verification-table__file">
+                            <Mono>{str(test.file)}</Mono>
+                          </span>
+                        )}
+                        {test.message && <span className="verification-table__message">{str(test.message)}</span>}
+                      </th>
+                      <td data-label={t.verification.head}>
+                        <ToneBadge tone={verdictTone(str(test.head) ?? 'neutral')} size="sm">
+                          {resultWord(test.head)}
+                        </ToneBadge>
+                      </td>
+                      <td data-label={t.verification.base}>
+                        <ToneBadge tone={baseWord ? verdictTone(baseWord) : 'neutral'} size="sm">
+                          {resultWord(test.base)}
+                        </ToneBadge>
+                      </td>
+                      <td data-label={t.verification.finding}>
+                        <ToneBadge tone={FINDING_TONE[finding]} size="sm">
+                          {t.verification.findings[finding]}
+                        </ToneBadge>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Block>
+      {notes.length > 0 && (
+        <Block title={t.verification.notes} tone="attention">
+          <Lines items={notes} />
+        </Block>
+      )}
+      <AgentFacts agent={doc.agent} costUsd={doc.costUsd}>
+        {(head || base) && (
+          <div>
+            <dt>{t.verification.commits}</dt>
+            <dd>
+              {head && <Mono title={head}>{shortSha(head)}</Mono>}
+              {head && base && ' ← '}
+              {base && <Mono title={base}>{shortSha(base)}</Mono>}
+            </dd>
+          </div>
+        )}
+        {gates.length > 0 && (
+          <div>
+            <dt>{t.verification.gate}</dt>
+            <dd className="facts__wrap doc__gates">
+              {gates.map((g, i) => (
+                <ToneBadge key={`${g.service ?? ''}-${i}`} tone={verdictTone(g.verdict)} size="sm">
+                  {g.service ? `${g.service}: ` : ''}
+                  {g.verdict === 'pass' ? t.gate.pass : g.verdict === 'fail' ? t.gate.fail : g.verdict}
+                </ToneBadge>
+              ))}
+            </dd>
+          </div>
+        )}
+      </AgentFacts>
+    </DocCard>
+  );
+}
+
+/**
+ * An agent's reproduction of a reported bug: reproduced only when the runner ran the agent's test and it failed. A
+ * reproduction is a finding for a person, never a verdict on a change.
+ */
+export function ReproductionView({ doc, path }: { doc: Reproduction; path: string }) {
+  const { t } = useI18n();
+  const verdict = (str(doc.verdict) ?? '').toUpperCase();
+  const reproduced = doc.reproduced === true || (doc.reproduced === undefined && verdict === 'REPRODUCED');
+  const errored = !reproduced && verdict === 'ERROR';
+  const known = typeof doc.reproduced === 'boolean' || verdict !== '';
+  const results = t.verification.result as Record<string, string>;
+  const result = str(doc.result);
+  const notes = strings(doc.notes);
+  const test = isObject(doc.test) ? doc.test : undefined;
+  const testTitle = str(test?.title) ?? str(test?.id);
+  const ran = list(doc.tests);
+  const commit = str(doc.commitSha);
+  return (
+    <DocCard
+      title={t.reproduction.title}
+      verdict={
+        known
+          ? {
+              word: reproduced || errored ? 'attention' : 'neutral',
+              label: reproduced
+                ? t.reproduction.reproduced
+                : errored
+                  ? t.reproduction.error
+                  : t.reproduction.notReproduced,
+            }
+          : undefined
+      }
+      path={path}
+      doc={doc}
+    >
+      {known && (
+        <p className="block__line">
+          {reproduced
+            ? t.reproduction.reproducedLead
+            : errored
+              ? t.reproduction.errorLead
+              : t.reproduction.notReproducedLead}
+        </p>
+      )}
+      {str(doc.summary) && <p className="wrap">{str(doc.summary)}</p>}
+      {(testTitle || test?.file) && (
+        <Block title={t.reproduction.test} tone={reproduced ? 'attention' : undefined}>
+          <ul className="failures">
+            <li className="failure">
+              <p className="failure__title">{testTitle}</p>
+              {doc.message && <p className="failure__message">{str(doc.message)}</p>}
+              {test?.file && (
+                <p className="failure__where">
+                  <Mono>{str(test.file)}</Mono>
+                </p>
+              )}
+            </li>
+          </ul>
+        </Block>
+      )}
+      {ran.length > 1 && (
+        <Block title={t.reproduction.ran}>
+          <ul className="lines">
+            {ran.map((r, i) => {
+              const word = str(r.result) ?? str(r.head);
+              return (
+                <li key={i}>
+                  {str(r.title) ?? str(r.file)}
+                  {word && <span className="muted"> · {results[word] ?? word}</span>}
+                </li>
+              );
+            })}
+          </ul>
+        </Block>
+      )}
+      {notes.length > 0 && (
+        <Block title={t.reproduction.notes} tone="attention">
+          <Lines items={notes} />
+        </Block>
+      )}
+      <AgentFacts agent={doc.agent} costUsd={doc.costUsd}>
+        {result && (
+          <div>
+            <dt>{t.reproduction.result}</dt>
+            <dd>
+              <ToneBadge tone={verdictTone(result)} size="sm">
+                {results[result] ?? result}
+              </ToneBadge>
+            </dd>
+          </div>
+        )}
+        {commit && (
+          <div>
+            <dt>{t.reproduction.commit}</dt>
+            <dd>
+              <Mono title={commit}>{shortSha(commit)}</Mono>
+            </dd>
+          </div>
+        )}
+      </AgentFacts>
+    </DocCard>
+  );
+}
+
 export function GenericView({ doc, path }: { doc: unknown; path: string }) {
   const { t } = useI18n();
   return (
@@ -772,6 +1068,10 @@ export function DocumentView({ doc, path }: { doc: unknown; path: string }) {
       return <GuardView doc={doc as GuardReport} path={path} />;
     case 'mutation':
       return <MutationView doc={doc as MutationReport} path={path} />;
+    case 'verification':
+      return <VerificationView doc={doc as Verification} path={path} />;
+    case 'reproduction':
+      return <ReproductionView doc={doc as Reproduction} path={path} />;
     default:
       return <GenericView doc={doc} path={path} />;
   }

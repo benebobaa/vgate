@@ -346,3 +346,117 @@ export function bundleHeaders(
     ).toString('base64'),
   };
 }
+
+/** A runner's signed request to the agents API: like POST /bundles, `<METHOD> /api/v1<path> <date> <body sha256>`. */
+export async function runnerRequest(
+  w: World,
+  signer: Pick<Runner, 'keyId' | 'privateKey'>,
+  path: string,
+  json: unknown,
+  options: { date?: string; tamperBody?: (body: string) => string; method?: string } = {},
+): Promise<Reply> {
+  const method = options.method ?? 'POST';
+  const body = JSON.stringify(json);
+  const date = options.date ?? new Date().toUTCString();
+  const bodySha = sha256(body);
+  const headers = {
+    'content-type': 'application/json',
+    'x-vgate-runner': signer.keyId,
+    'x-vgate-date': date,
+    'x-vgate-content-sha256': bodySha,
+    'x-vgate-runner-signature': sign(
+      null,
+      Buffer.from(`${method} /api/v1${path} ${date} ${bodySha}`),
+      signer.privateKey,
+    ).toString('base64'),
+  };
+  return new Client(w.server.url).request(method, path, {
+    body: options.tamperBody ? options.tamperBody(body) : body,
+    headers,
+  });
+}
+
+export const AGENT_POLICY = {
+  enabled: true,
+  dailyUsdCap: 100,
+  defaults: { 'verify-pr': { maxUsd: 5, maxMinutes: 30 }, 'reproduce-bug': { maxUsd: 5, maxMinutes: 30 } },
+  autoVerifyPullRequests: false,
+  autoReproduceIncidents: false,
+};
+
+/** Turns agent work on for `shop` (as its admin). */
+export async function enableAgents(w: World, over: Record<string, unknown> = {}): Promise<void> {
+  assertStatus(await w.admin.put(`/projects/${w.slug}/agent-policy`, { ...AGENT_POLICY, ...over }), 200);
+}
+
+/** Queues a verify-pr job for a pull request head and has `runner` claim it; returns the claimed job. */
+export async function claimedVerifyJob(
+  w: World,
+  runner: Runner,
+  pr: { number: number; headSha: string },
+  family = 'openai',
+): Promise<any> {
+  assertStatus(
+    await w.admin.post(`/projects/${w.slug}/jobs`, {
+      kind: 'verify-pr',
+      input: { pullRequest: pr.number, headSha: pr.headSha },
+    }),
+    201,
+  );
+  const agent =
+    family === 'anthropic'
+      ? { harness: 'claude', model: 'claude-example', family, sandbox: 'docker' }
+      : family === 'google'
+        ? { harness: 'agy', model: 'gemini-example', family, sandbox: 'docker' }
+        : { harness: 'codex', model: 'gpt-example', family, sandbox: 'docker' };
+  const claim = await runnerRequest(w, runner, '/runners/jobs/claim', {
+    kinds: ['verify-pr'],
+    agent,
+  });
+  assertStatus(claim, 200);
+  return claim.body;
+}
+
+/** A vgate.verification/1 document (docs/agents.md). A FAIL is evidence-backed by a test failing on head, passing on base. */
+export function verificationDoc(
+  jobId: string,
+  verdict: 'PASS' | 'PASS+NOTES' | 'FAIL',
+  over: Record<string, unknown> = {},
+): FileSpec {
+  const backed = verdict === 'FAIL';
+  return doc(
+    'verification.json',
+    {
+      schema: 'vgate.verification/1',
+      job: { id: jobId },
+      verdict,
+      evidenceBacked: backed,
+      headSha: 'f'.repeat(40),
+      baseSha: 'e'.repeat(40),
+      tests: backed ? [{ file: 'tests/orders.spec.ts', title: 'refund twice', head: 'fail', base: 'pass' }] : [],
+      notes: verdict === 'PASS+NOTES' ? ['the refund path has no test'] : [],
+      agent: { harness: 'codex', model: 'gpt-example', family: 'openai', sandbox: 'docker' },
+      ...over,
+    },
+    'vgate.verification/1',
+  );
+}
+
+/** The manifest fields of a verification bundle answering `jobId` for a pull request head. */
+export function verificationManifest(
+  jobId: string,
+  pr: { number: number; headSha: string },
+  outcome: 'passed' | 'failed' | 'attention',
+): Partial<BundleManifest> {
+  return {
+    kind: 'verification',
+    stage: 'pr',
+    title: 'agent verification by codex',
+    outcome,
+    verdict: { passed: 'PASS', failed: 'FAIL', attention: 'PASS+NOTES' }[outcome],
+    summary: `VERIFICATION ${outcome}`,
+    job: { id: jobId },
+    pullRequest: { number: pr.number, headSha: pr.headSha },
+    change: { id: `pr-${pr.number}` },
+  };
+}

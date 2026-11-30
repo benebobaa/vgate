@@ -43,6 +43,8 @@ describe('dictionaries', () => {
     expect(id.signoff.reject).toBe('Tolak');
     expect(id.evidence.screenshots).toBe('Tangkapan layar');
     expect(id.origin.manualLong).toBe('Hasil manual — belum terverifikasi');
+    expect(id.agentSettings.stop).toBe('Hentikan semua pekerjaan agen');
+    expect(id.agents.evidenceBacked).toBe('Didukung bukti');
   });
 });
 

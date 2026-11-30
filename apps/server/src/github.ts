@@ -12,7 +12,7 @@
  */
 import type { Config } from './config.ts';
 import type { Queryable, Tx } from './db.ts';
-import { decisionStateCtes } from './decisions.ts';
+import { decisionStateCtes, JUDGED_KINDS } from './decisions.ts';
 import { createSecretBox, type SecretBox } from './secrets.ts';
 
 export const GITHUB_CONTEXT = 'vgate/sign-off';
@@ -32,7 +32,7 @@ export async function enqueueGithubStatus(tx: Tx, projectId: string, runId: stri
   const run = (
     await tx.query(
       `SELECT pr_head_sha, change_id, pr_number FROM runs
-        WHERE id = $1 AND project_id = $2 AND kind = 'decision' AND pr_head_sha IS NOT NULL`,
+        WHERE id = $1 AND project_id = $2 AND kind IN ${JUDGED_KINDS} AND pr_head_sha IS NOT NULL`,
       [runId, projectId],
     )
   ).rows[0];
@@ -77,11 +77,15 @@ export async function queueGithubStatus(tx: Queryable, projectId: string, headSh
 export interface DecisionGroup {
   /** The group's latest decision; null when the group is missing (it decided on another commit of the change). */
   lastId: string | null;
+  /** decision, or verification (an agent's evidence-backed verification, docs/agents.md). */
+  kind: 'decision' | 'verification';
   service: string;
   stage: string;
   state: CommitStatus['state'];
   /** An earlier rejection holds the group (its latest decision would otherwise pass). */
   held: boolean;
+  /** An earlier evidence-backed failed verification on this commit holds the group blocked. */
+  verifyHeld?: boolean;
   /** Expected (it decided on another commit of the same change or pull request) but not on this commit yet. */
   missing: boolean;
   outcome: string | null;
@@ -102,8 +106,8 @@ export interface DecisionGroup {
 async function decisionGroups(db: Queryable, projectId: string, headSha: string): Promise<DecisionGroup[]> {
   const { rows } = await db.query(
     `WITH dec AS (
-       SELECT $2::text AS subject, seq, id, service, stage, outcome, approval, change_id, pr_number
-         FROM runs WHERE project_id = $1 AND pr_head_sha = $2 AND kind = 'decision'
+       SELECT $2::text AS subject, seq, id, kind, service, stage, outcome, approval, change_id, pr_number
+         FROM runs WHERE project_id = $1 AND pr_head_sha = $2 AND kind IN ${JUDGED_KINDS}
      ),
      expected AS (
        SELECT DISTINCT $2::text AS subject, coalesce(r.service, '') AS service, r.stage FROM runs r
@@ -115,7 +119,8 @@ async function decisionGroups(db: Queryable, projectId: string, headSha: string)
        SELECT DISTINCT d.subject FROM dec d JOIN approvals a ON a.run_id = d.id WHERE a.acknowledges_missing
      ),
      ${decisionStateCtes()}
-     SELECT g.last_id, g.service, g.stage, g.state, g.held, false AS missing, g.outcome, g.approval, g.last_seq,
+     SELECT g.last_id, g.kind, g.service, g.stage, g.state, g.held, g.verify_held, false AS missing, g.outcome,
+            g.approval, g.last_seq,
             coalesce(l.summary, '') AS summary,
             (SELECT u.name FROM approvals a JOIN users u ON u.id = a.user_id
               WHERE a.run_id = g.last_id ORDER BY a.at DESC, a.id DESC LIMIT 1) AS signer,
@@ -124,17 +129,19 @@ async function decisionGroups(db: Queryable, projectId: string, headSha: string)
             s.state AS commit_state
        FROM grp_state g JOIN runs l ON l.id = g.last_id JOIN subject_state s ON s.subject = g.subject
      UNION ALL
-     SELECT NULL, m.service, m.stage, 'pending', false, true, NULL, NULL, NULL, '', NULL, NULL, s.state
+     SELECT NULL, 'decision', m.service, m.stage, 'pending', false, false, true, NULL, NULL, NULL, '', NULL, NULL, s.state
        FROM missing m JOIN subject_state s ON s.subject = m.subject
       ORDER BY last_seq DESC NULLS LAST, service, stage`,
     [projectId, headSha],
   );
   return rows.map((r) => ({
     lastId: r.last_id ?? null,
+    kind: r.kind,
     service: r.service,
     stage: r.stage,
     state: r.state,
     held: r.held === true,
+    verifyHeld: r.verify_held === true,
     missing: r.missing === true,
     outcome: r.outcome ?? null,
     approval: r.approval ?? null,
@@ -170,8 +177,11 @@ export function describeDecision(
   approval: 'none' | 'approved' | 'rejected',
   signer: string | null,
   summary: string,
+  kind: 'decision' | 'verification' = 'decision',
 ): string {
   const by = signer ? ` by ${signer}` : '';
+  if (kind === 'verification' && outcome === 'failed' && approval === 'approved')
+    return plainDescription(`Overruled in vgate${by}`);
   if (outcome === 'failed') return plainDescription(`Blocked: ${summary}`);
   if (approval === 'rejected') return plainDescription(`Rejected in vgate${by}`);
   if (approval === 'approved') return plainDescription(`Approved in vgate${by}`);
@@ -187,15 +197,23 @@ export function describeDecision(
 export function describeCommit(groups: DecisionGroup[]): (CommitStatus & { runId: string }) | null {
   const decided = groups.filter((g) => g.lastId !== null);
   if (decided.length === 0) return null;
-  const name = (g: DecisionGroup) => (g.service ? `${g.service} · ${g.stage}` : g.stage);
+  const name = (g: DecisionGroup) => {
+    const base = g.service ? `${g.service} · ${g.stage}` : g.stage;
+    return g.kind === 'verification' ? `agent verification · ${base}` : base;
+  };
   const words = (g: DecisionGroup) =>
     g.missing
       ? `Waiting for ${name(g)} on this commit`
-      : g.held
-        ? `Rejected in vgate${g.rejectedBy ? ` by ${g.rejectedBy}` : ''}; sign off the new run`
-        : describeDecision(g.outcome ?? '', g.approval ?? 'none', g.signer, g.summary);
+      : g.verifyHeld
+        ? 'Blocked by an earlier failed verification on this commit'
+        : g.held
+          ? `Rejected in vgate${g.rejectedBy ? ` by ${g.rejectedBy}` : ''}; sign off the new run`
+          : describeDecision(g.outcome ?? '', g.approval ?? 'none', g.signer, g.summary, g.kind);
   const state = groups[0].commitState;
   const latest = decided[0].lastId as string;
+  // An agent's verification never stands in for a decision (docs/agents.md rule 3).
+  if (state === 'pending' && !groups.some((g) => g.kind === 'decision'))
+    return { state, description: 'Waiting for a vgate decision on this commit', runId: latest };
   if (groups.length === 1) return { state, description: plainDescription(words(groups[0])), runId: latest };
   if (state === 'success')
     return {

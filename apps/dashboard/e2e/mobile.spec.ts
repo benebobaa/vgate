@@ -1,4 +1,4 @@
-import { RUN_IDS } from './support/fixtures.ts';
+import { AGENT_RUN_IDS, JOB_IDS, RUN_IDS } from './support/fixtures.ts';
 import { expect, expectAccessible, prefer, test } from './support/test.ts';
 
 test('a stakeholder approves from a phone', async ({ page, api }) => {
@@ -20,7 +20,38 @@ test('a stakeholder approves from a phone', async ({ page, api }) => {
   expect(overflow).toBeLessThanOrEqual(0);
 });
 
+test('a QA lead stops all agent work from a phone and cancels a queued job', async ({ page, api }) => {
+  api.signInAs('dewi@tokokopi.example');
+  await prefer(page, { locale: 'id' });
+  await page.goto('/p/toko-kopi/settings/agents');
+  const stop = page.getByRole('button', { name: 'Hentikan semua pekerjaan agen' });
+  await expect(stop).toBeInViewport();
+  await stop.click();
+  const dialog = page.getByRole('dialog', { name: 'Hentikan semua pekerjaan agen?' });
+  await dialog.getByLabel('Alasannya').fill('Pengeluaran melonjak.');
+  await dialog.getByRole('button', { name: 'Hentikan semua pekerjaan agen' }).click();
+  await expect(page.locator('.stop-switch')).toContainText('Semua pekerjaan agen dihentikan');
+  await page.getByRole('button', { name: 'Menu' }).click();
+  const nav = page.getByRole('navigation', { name: 'Navigasi utama' });
+  await expect(nav.getByRole('link', { name: 'Kebijakan agen' })).toBeVisible();
+  await nav.getByRole('link', { name: 'Agen', exact: true }).click();
+  await expect(page.locator('.stop-banner')).toContainText('Dihentikan oleh Dewi Lestari: “Pengeluaran melonjak.”');
+  await page.getByRole('link', { name: 'Bulk discount applied twice for 20+ cups' }).click();
+  await page.getByRole('button', { name: 'Batalkan pekerjaan' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Batalkan pekerjaan' }).click();
+  await expect(page.locator('.job-head')).toContainText('Dibatalkan');
+  expect(api.jobs.find((j) => j.id === JOB_IDS.queuedBulk)?.state).toBe('cancelled');
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  expect(overflow).toBeLessThanOrEqual(0);
+});
+
 for (const path of [
+  '/p/toko-kopi/agents',
+  `/p/toko-kopi/agents/${JOB_IDS.queuedBulk}`,
+  `/p/toko-kopi/agents/${JOB_IDS.verified318}`,
+  '/p/toko-kopi/settings/agents',
+  `/p/toko-kopi/runs/${AGENT_RUN_IDS.verification}`,
+  `/p/toko-kopi/runs/${AGENT_RUN_IDS.reproduction}`,
   '/p/toko-kopi/changes',
   '/p/toko-kopi/changes/pr-318',
   '/p/toko-kopi/incidents',

@@ -68,6 +68,8 @@ export const LOCKS = {
   setup: 7_461_004,
   /** With hashtext(project || ':' || sha) as the second key: one GitHub status delivery per commit at a time. */
   githubStatus: 7_461_005,
+  /** The hourly agent audit (agents.ts runAgentAudit): one replica at a time. */
+  agentAudit: 7_461_006,
 } as const;
 
 export async function migrationFiles(dir: string): Promise<string[]> {

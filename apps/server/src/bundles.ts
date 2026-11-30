@@ -16,6 +16,7 @@ import { createPool, LOCKS, transaction, type Db, type Queryable, type Tx } from
 import { badRequest, conflict, HttpError, tooLarge, unprocessable } from './errors.ts';
 import type { Notifier, NotificationPayload } from './notify.ts';
 import { blobKey, type Storage } from './storage.ts';
+import { autoVerify, loadPolicy } from './agents.ts';
 import { enqueueGithubStatus } from './github.ts';
 import { Semaphore } from './http.ts';
 import { log } from './log.ts';
@@ -33,6 +34,39 @@ const VERDICT_FIELD: Record<string, 'verdict' | 'decision'> = {
   'vgate.guard/1': 'decision',
   'vgate.decision/1': 'decision',
 };
+
+/** The agent evidence documents (docs/agents.md), whose outcome is not a single verdict word. */
+export const VERIFICATION_SCHEMA = 'vgate.verification/1';
+export const REPRODUCTION_SCHEMA = 'vgate.reproduction/1';
+
+/** A test the runner re-ran that fails on the head and passes on the base: a regression the change introduced. */
+const isRegression = (t: unknown): boolean =>
+  typeof t === 'object' &&
+  t !== null &&
+  (t as { head?: unknown }).head === 'fail' &&
+  (t as { base?: unknown }).base === 'pass';
+
+/**
+ * What a document says, as an outcome; null when its schema carries no verdict.
+ * - vgate.verification/1: PASS is passed; PASS+NOTES is attention (notes for a person); FAIL is failed only when it is
+ *   evidence-backed: `evidenceBacked` and at least one test the runner re-ran fails on the head and passes on the base
+ *   (rule 2). A FAIL without that is attention, never a block. Anything else is attention.
+ * - vgate.reproduction/1: not a verdict on a change. Reproduced is attention (a person looks); not reproduced is
+ *   neutral; anything else is attention.
+ * - every other vgate document: its verdict word (outcomeOf).
+ */
+export function documentOutcome(schema: string, payload: unknown): Outcome | null {
+  const p = (typeof payload === 'object' && payload !== null ? payload : {}) as Record<string, unknown>;
+  if (schema === VERIFICATION_SCHEMA) {
+    const backed = p.evidenceBacked === true && Array.isArray(p.tests) && p.tests.some(isRegression);
+    if (p.verdict === 'PASS') return 'passed';
+    if (p.verdict === 'FAIL' && backed) return 'failed';
+    return 'attention';
+  }
+  if (schema === REPRODUCTION_SCHEMA) return p.reproduced === false ? 'neutral' : 'attention';
+  const word = documentVerdict(schema, payload);
+  return word === null ? null : outcomeOf(word);
+}
 
 /** A document's own verdict word, or null when its schema carries none. */
 export function documentVerdict(schema: string, payload: unknown): string | null {
@@ -62,6 +96,18 @@ export function unwrapDocument(value: unknown): unknown {
   return value;
 }
 
+const AGENT_SCHEMAS = [VERIFICATION_SCHEMA, REPRODUCTION_SCHEMA];
+
+/** The job an agent document answers: `job` is `{id}`, as in the manifest; any other shape answers none. */
+function agentJobOf(payload: unknown): string | null {
+  const job = typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>).job : null;
+  if (typeof job === 'object' && job !== null && !Array.isArray(job)) {
+    const id = (job as { id?: unknown }).id;
+    if (typeof id === 'string') return id.toLowerCase();
+  }
+  return null;
+}
+
 export interface ParsedDocument {
   path: string;
   /** The schema the manifest declared for it. */
@@ -71,14 +117,66 @@ export interface ParsedDocument {
 }
 
 /**
- * Cross-checks a manifest against its documents. The run's outcome is the worst of the manifest's claim, its own
- * verdict word, and every document's verdict: a manifest can never make evidence look better than it is.
+ * Cross-checks a manifest against its documents.
+ * - For `verification` and `reproduction` bundles, the run outcome is derived ONLY from the required document's
+ *   `documentOutcome`, never from `manifest.outcome` (Rule 2: a verification FAIL counts only when backed by evidence in
+ *   the document, and a reproduction is never `failed`). If the document's own `schema` differs from the declared
+ *   schema, it is at least `attention` and the `job.id` check still applies.
+ * - For all other kinds, the run's outcome is the worst of the manifest's claim, its own verdict word (except manual),
+ *   and every document's verdict: a manifest can never make evidence look better than it is.
  */
 export function crossCheck(
-  manifest: Pick<BundleManifest, 'outcome' | 'verdict' | 'kind'>,
+  manifest: Pick<BundleManifest, 'outcome' | 'verdict' | 'kind'> & { job?: { id: string } },
   documents: ParsedDocument[],
 ): { outcome: Outcome; problems: string[] } {
   const problems: string[] = [];
+  const agentKind = manifest.kind === 'verification' || manifest.kind === 'reproduction';
+
+  if (agentKind) {
+    const requiredSchema = manifest.kind === 'verification' ? VERIFICATION_SCHEMA : REPRODUCTION_SCHEMA;
+    const required = documents.filter((d) => d.schema === requiredSchema);
+    if (required.length !== 1) {
+      problems.push(
+        `A ${manifest.kind} bundle must carry exactly one ${requiredSchema} document (found ${required.length}).`,
+      );
+      return { outcome: 'attention', problems };
+    }
+    const doc = required[0];
+    if (doc.payload === undefined) {
+      problems.push(`${doc.path} is not valid JSON.`);
+      return { outcome: 'attention', problems };
+    }
+    const inner = (doc.payload as Record<string, unknown> | null)?.schema;
+    const schemaMismatch = inner !== undefined && inner !== doc.schema;
+    if (schemaMismatch) problems.push(`${doc.path} is declared as ${doc.schema} but says it is ${String(inner)}.`);
+    let jobMismatch = false;
+    if (manifest.job && agentJobOf(doc.payload) !== manifest.job.id.toLowerCase()) {
+      problems.push(`${doc.path} answers another job than the manifest's ${manifest.job.id}.`);
+      jobMismatch = true;
+    }
+    const said = documentOutcome(requiredSchema, doc.payload) ?? 'attention';
+    let outcome: Outcome = said;
+    if (schemaMismatch || jobMismatch) outcome = worse(outcome, 'attention');
+    if (said !== manifest.outcome) {
+      const word = (doc.payload as Record<string, unknown>).verdict;
+      problems.push(
+        `${doc.path} says ${word === undefined ? requiredSchema : JSON.stringify(word)} (${said}), but the manifest says ${manifest.outcome}.`,
+      );
+    }
+    for (const extra of documents) {
+      if (extra === doc) continue;
+      if (extra.payload === undefined) {
+        problems.push(`${extra.path} is not valid JSON.`);
+        continue;
+      }
+      const extraInner = (extra.payload as Record<string, unknown> | null)?.schema;
+      if (extraInner !== undefined && extraInner !== extra.schema) {
+        problems.push(`${extra.path} is declared as ${extra.schema} but says it is ${String(extraInner)}.`);
+      }
+    }
+    return { outcome, problems };
+  }
+
   let outcome: Outcome = manifest.outcome;
   if (manifest.kind !== 'manual') {
     const own = outcomeOf(manifest.verdict);
@@ -93,19 +191,32 @@ export function crossCheck(
     if (doc.payload === undefined) {
       problems.push(`${doc.path} is not valid JSON.`);
       // Evidence that should carry a verdict but cannot be read is never a pass.
-      if (VERDICT_FIELD[doc.schema]) outcome = worse(outcome, 'attention');
+      if (VERDICT_FIELD[doc.schema] || AGENT_SCHEMAS.includes(doc.schema)) outcome = worse(outcome, 'attention');
       continue;
     }
     const declared = (doc.payload as Record<string, unknown> | null)?.schema;
-    if (typeof declared === 'string' && declared !== doc.schema)
-      problems.push(`${doc.path} is declared as ${doc.schema} but says it is ${declared}.`);
-    const schema = typeof declared === 'string' ? declared : doc.schema;
-    const word = documentVerdict(schema, doc.payload);
-    if (word === null) continue;
-    const said = outcomeOf(word);
-    if (OUTCOME_RANK[said] > OUTCOME_RANK[manifest.outcome]) {
-      problems.push(`${doc.path} says ${JSON.stringify(word)} (${said}), but the manifest says ${manifest.outcome}.`);
-      outcome = worse(outcome, said);
+    const schemaMismatch = declared !== undefined && declared !== doc.schema;
+    if (schemaMismatch) {
+      problems.push(`${doc.path} is declared as ${doc.schema} but says it is ${String(declared)}.`);
+      outcome = worse(outcome, 'attention');
+    }
+    const schemas = schemaMismatch && typeof declared === 'string' ? [doc.schema, declared] : [doc.schema];
+    if (schemas.some((s) => AGENT_SCHEMAS.includes(s)) && manifest.job) {
+      if (agentJobOf(doc.payload) !== manifest.job.id.toLowerCase()) {
+        problems.push(`${doc.path} answers another job than the manifest's ${manifest.job.id}.`);
+        outcome = worse(outcome, 'attention');
+      }
+    }
+    for (const schema of schemas) {
+      const said = documentOutcome(schema, doc.payload);
+      if (said === null) continue;
+      if (OUTCOME_RANK[said] > OUTCOME_RANK[manifest.outcome]) {
+        const word = documentVerdict(schema, doc.payload) ?? (doc.payload as Record<string, unknown>).verdict;
+        problems.push(
+          `${doc.path} says ${word === undefined ? schema : JSON.stringify(word)} (${said}), but the manifest says ${manifest.outcome}.`,
+        );
+        outcome = worse(outcome, said);
+      }
     }
   }
   return { outcome, problems };
@@ -474,7 +585,7 @@ export async function completeBundle(
   if (problemsBefore.length > 0) throw unprocessable('The manifest is not valid.', problemsBefore);
   const release = manifest.documents.length > 0 ? DOCUMENT_SLOTS.tryAcquire() : () => undefined;
   if (!release) throw new HttpError('rate_limited', 'The server is checking other bundles; retry in a few seconds.');
-  const documents: (ParsedDocument & { parsed: unknown; truncated: boolean })[] = [];
+  const documents: (ParsedDocument & { parsed: unknown; truncated: boolean; authorFamily: string | null })[] = [];
   try {
     for (const doc of manifest.documents) documents.push(await readDocument(storage, bundle.id, doc));
   } finally {
@@ -491,6 +602,25 @@ export async function completeBundle(
     if (bundle.runner_id) {
       const runner = (await tx.query('SELECT revoked_at FROM runners WHERE id = $1', [bundle.runner_id])).rows[0];
       if (runner?.revoked_at) throw conflict('The runner that signed this bundle has been revoked.');
+    }
+    // H3: re-verify job ownership, state, lease, and project policy under the job row lock before creating a run.
+    if (manifest.job) {
+      if (!bundle.runner_id) throw conflict('A manual bundle cannot answer an agent job.');
+      const job = (
+        await tx.query(
+          `SELECT state, runner_id, (lease_until IS NOT NULL AND lease_until >= now()) AS lease_active
+             FROM jobs WHERE id = $1 AND project_id = $2 FOR UPDATE`,
+          [manifest.job.id, bundle.project_id],
+        )
+      ).rows[0];
+      if (!job) throw conflict(`Job ${manifest.job.id} no longer exists in this project.`);
+      if (job.state !== 'running') throw conflict(`Job ${manifest.job.id} is ${job.state}, not running.`);
+      if (job.runner_id !== bundle.runner_id) throw conflict(`Job ${manifest.job.id} is claimed by another runner.`);
+      if (!job.lease_active) throw conflict(`Job ${manifest.job.id}'s lease has expired.`);
+      const policy = await loadPolicy(tx, bundle.project_id);
+      if (!policy.enabled) throw conflict('Agent work is disabled for this project.');
+      if (policy.stopped)
+        throw conflict(`Agent work in this project is stopped: ${policy.stoppedReason ?? 'no reason given'}`);
     }
     const runId = await insertRun(tx, bundle, outcome, problems, documents);
     await tx.query(`UPDATE bundles SET state = 'complete', completed_at = now() WHERE id = $1`, [bundle.id]);
@@ -511,8 +641,16 @@ export async function completeBundle(
         consistency: problems.length,
       },
     });
-    // A decision on a pull request's commit becomes the `vgate/sign-off` commit status (when the project has GitHub).
-    if (manifest.kind === 'decision') await enqueueGithubStatus(tx, bundle.project_id, runId);
+    // A decision (or an agent's verification) on a pull request's commit becomes the `vgate/sign-off` commit status
+    // (when the project has GitHub).
+    if (manifest.kind === 'decision' || manifest.kind === 'verification')
+      await enqueueGithubStatus(tx, bundle.project_id, runId);
+    // autoVerifyPullRequests: a runner's decision on a pull request's head queues one verify-pr job for it.
+    if (manifest.kind === 'decision' && bundle.runner_id && manifest.pullRequest?.headSha)
+      await autoVerify(tx, bundle.project_id, {
+        number: manifest.pullRequest.number,
+        headSha: manifest.pullRequest.headSha,
+      });
     if (outcome !== 'neutral') {
       const project = (await tx.query('SELECT slug, name FROM projects WHERE id = $1', [bundle.project_id])).rows[0];
       await notifier.enqueue(tx, bundle.project_id, {
@@ -530,12 +668,27 @@ export async function completeBundle(
 /** Completions parsing documents at once (each holds up to 16 MB of JSON while it parses). */
 export const DOCUMENT_SLOTS = new Semaphore(2);
 
-/** Reads one document: its verdict summary always, its whole parsed JSON only when small. */
+/** Extracts the lower-cased author family from a `vgate.decision/1` or `vgate.claim/1` payload (before any truncation). */
+function extractAuthorFamily(schema: string, payload: unknown): string | null {
+  if (schema !== 'vgate.decision/1' && schema !== 'vgate.claim/1') return null;
+  if (typeof payload !== 'object' || payload === null) return null;
+  const p = payload as Record<string, unknown>;
+  const author =
+    typeof p.author === 'object' && p.author !== null ? (p.author as Record<string, unknown>).family : undefined;
+  const detected =
+    typeof p.detected === 'object' && p.detected !== null ? (p.detected as Record<string, unknown>).family : undefined;
+  const raw = typeof author === 'string' ? author : typeof detected === 'string' ? detected : null;
+  if (!raw) return null;
+  const normalized = raw.trim().toLowerCase();
+  return normalized && normalized !== 'unknown' ? normalized : null;
+}
+
+/** Reads one document: its verdict summary and author family always, its whole parsed JSON only when small. */
 async function readDocument(
   storage: Storage,
   bundleId: string,
   doc: BundleManifest['documents'][number],
-): Promise<ParsedDocument & { parsed: unknown; truncated: boolean }> {
+): Promise<ParsedDocument & { parsed: unknown; truncated: boolean; authorFamily: string | null }> {
   let payload: unknown;
   try {
     // The stored size was checked against the manifest (at most 16 MB per document, 32 MB per bundle).
@@ -543,11 +696,19 @@ async function readDocument(
     payload = unwrapDocument(JSON.parse(text));
   } catch (error) {
     log('warn', 'document could not be parsed', { bundle: bundleId, path: doc.path, error: (error as Error).message });
-    return { path: doc.path, schema: doc.schema, payload: undefined, parsed: null, truncated: false };
+    return {
+      path: doc.path,
+      schema: doc.schema,
+      payload: undefined,
+      parsed: null,
+      truncated: false,
+      authorFamily: null,
+    };
   }
+  const authorFamily = extractAuthorFamily(doc.schema, payload);
   if (doc.size <= DOCUMENT_LIMITS.inlineBytes)
-    return { path: doc.path, schema: doc.schema, payload, parsed: payload, truncated: false };
-  // Large: keep only the fields the verdict check reads.
+    return { path: doc.path, schema: doc.schema, payload, parsed: payload, truncated: false, authorFamily };
+  // Large: keep only the fields the verdict check reads (authorFamily was already extracted above).
   const p = (typeof payload === 'object' && payload !== null ? payload : {}) as Record<string, unknown>;
   const summary: Record<string, unknown> = {};
   for (const key of ['schema', 'verdict', 'decision']) {
@@ -558,7 +719,12 @@ async function readDocument(
       if (typeof inner === 'string') summary[key] = { [key]: inner };
     }
   }
-  return { path: doc.path, schema: doc.schema, payload: summary, parsed: null, truncated: true };
+  // What documentOutcome reads of the agent documents: whether a FAIL is backed (one regression is enough), the job.
+  if (typeof p.evidenceBacked === 'boolean') summary.evidenceBacked = p.evidenceBacked;
+  if (typeof p.reproduced === 'boolean') summary.reproduced = p.reproduced;
+  if (Array.isArray(p.tests)) summary.tests = p.tests.filter(isRegression).slice(0, 1);
+  if (p.job !== undefined) summary.job = { id: agentJobOf(p) };
+  return { path: doc.path, schema: doc.schema, payload: summary, parsed: null, truncated: true, authorFamily };
 }
 
 export function runPayload(runId: string, m: BundleManifest, outcome: Outcome): NotificationPayload['run'] {
@@ -582,18 +748,21 @@ async function insertRun(
   bundle: BundleRow,
   outcome: Outcome,
   problems: string[],
-  documents: { path: string; parsed: unknown; truncated: boolean }[],
+  documents: { path: string; parsed: unknown; truncated: boolean; authorFamily: string | null }[],
 ): Promise<string> {
   const m = bundle.manifest;
   const manual = bundle.uploader_id !== null;
   const screenshots = m.artifacts.filter((a) => a.kind === 'screenshot').length;
+  const authorFamily = manual
+    ? null
+    : (documents.map((d) => d.authorFamily).find((f): f is string => f !== null) ?? null);
   const { rows } = await tx.query(
     `INSERT INTO runs (bundle_id, project_id, service, stage, kind, title, outcome, claimed_outcome, verdict, summary,
                        commit_sha, branch, commit_dirty, pr_number, pr_url, ci, build_digest, started_at, finished_at,
                        vgate_version, runner_id, uploader_id, consistency, screenshots, change_id, change_revert,
-                       cost_usd, cost_input_tokens, cost_output_tokens, cost_agent, pr_head_sha)
+                       cost_usd, cost_input_tokens, cost_output_tokens, cost_agent, pr_head_sha, job_id, author_family)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::text::jsonb, $17, $18, $19, $20, $21,
-             $22, $23::text::jsonb, $24, $25, $26, $27, $28, $29, $30, $31)
+             $22, $23::text::jsonb, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33)
      RETURNING id`,
     [
       bundle.id,
@@ -628,6 +797,9 @@ async function insertRun(
       m.cost?.outputTokens ?? null,
       m.cost?.agent ?? null,
       manual ? null : (m.pullRequest?.headSha ?? null),
+      // Checked when the bundle arrived (routes/bundles.ts) and again under the job lock at completion.
+      manual ? null : (m.job?.id ?? null),
+      authorFamily,
     ],
   );
   const runId = rows[0].id as string;

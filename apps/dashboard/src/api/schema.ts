@@ -1017,6 +1017,166 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/runners/jobs/claim": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A runner asks for work (docs/agents.md). Signed like POST /bundles (X-Vgate-Runner, X-Vgate-Date, X-Vgate-Content-SHA256, X-Vgate-Runner-Signature over `POST /api/v1/runners/jobs/claim <date> <sha256>`).
+         * @description Hands out the oldest queued job of the runner's project whose kind the runner accepts, unless the project's
+         *     agent work is stopped, agent policy is disabled, or today's spend reached the daily cap (204 then). A
+         *     verify-pr job is never handed to a runner whose agent family matches the change's known author family.
+         *     The job is leased for `leaseSeconds`; the runner must heartbeat before it expires.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ClaimRequest"];
+                };
+            };
+            responses: {
+                /** @description a job */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ClaimedJob"];
+                    };
+                };
+                /** @description nothing to do (or stopped */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                400: components["responses"]["Error"];
+                401: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/runners/jobs/{jobId}/heartbeat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                jobId: components["parameters"]["JobId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Extends the lease and reports spend so far. Signed like claim. Answers whether to continue. */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    jobId: components["parameters"]["JobId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        costUsd?: number;
+                        note?: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description continue or stop */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description false when the job was cancelled */
+                            continue: boolean;
+                            reason?: string;
+                            leaseSeconds: number;
+                        };
+                    };
+                };
+                400: components["responses"]["Error"];
+                401: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/runners/jobs/{jobId}/finish": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                jobId: components["parameters"]["JobId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reports the end of a job. Signed like claim. Every bundle id must be a completed bundle pushed by this runner with manifest job.id = this job. */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    jobId: components["parameters"]["JobId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["JobFinish"];
+                };
+            };
+            responses: {
+                /** @description recorded */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Job"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                401: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+                422: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/runners/self": {
         parameters: {
             query?: never;
@@ -2265,6 +2425,287 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/projects/{slug}/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        /** The project's agent jobs, newest first */
+        get: {
+            parameters: {
+                query?: {
+                    state?: components["schemas"]["JobState"];
+                    kind?: components["schemas"]["JobKind"];
+                    cursor?: components["parameters"]["Cursor"];
+                    limit?: components["parameters"]["Limit"];
+                };
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description jobs */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["JobPage"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        /** Queue a job (engineer, qa_lead or admin). Budget defaults come from the agent policy and may only be lowered. Audited. */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["JobRequest"];
+                };
+            };
+            responses: {
+                /** @description queued */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Job"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/jobs/{jobId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                jobId: components["parameters"]["JobId"];
+            };
+            cookie?: never;
+        };
+        /** One job with its result and the runs it produced */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    jobId: components["parameters"]["JobId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description the job */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Job"];
+                    };
+                };
+                404: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/jobs/{jobId}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                jobId: components["parameters"]["JobId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel a queued or running job (engineer, qa_lead or admin). A running job stops at its next heartbeat. Audited. */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    jobId: components["parameters"]["JobId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description cancelled */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Job"];
+                    };
+                };
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/agent-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        /** The project's agent policy, today's spend and the stop switch (members) */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description policy */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AgentPolicy"];
+                    };
+                };
+                404: components["responses"]["Error"];
+            };
+        };
+        /** Set it (project admin). Audited. */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["AgentPolicyInput"];
+                };
+            };
+            responses: {
+                /** @description policy */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AgentPolicy"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/agent-stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stop or resume all agent work in the project (qa_lead or admin; a reason is required). Stopping takes effect at the next claim and heartbeat. Audited. */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        stopped: boolean;
+                        reason: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description policy */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AgentPolicy"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/projects/{slug}/stats": {
         parameters: {
             query?: never;
@@ -2428,7 +2869,7 @@ export interface components {
             revokedAt?: string | null;
         };
         /** @enum {string} */
-        BundleKind: "gate" | "guard" | "decision" | "resources" | "mutation" | "migrations" | "smoke" | "canary" | "manual" | "other";
+        BundleKind: "gate" | "guard" | "decision" | "resources" | "mutation" | "migrations" | "smoke" | "canary" | "verification" | "reproduction" | "manual" | "other";
         /** @enum {string} */
         Outcome: "passed" | "failed" | "attention" | "neutral";
         /** @enum {string} */
@@ -2573,6 +3014,11 @@ export interface components {
             screenshots?: number;
             change?: components["schemas"]["ChangeRef"] | null;
             cost?: components["schemas"]["Cost"] | null;
+            /** @description the agent job this run answers (docs/agents.md) */
+            job?: {
+                /** Format: uuid */
+                id: string;
+            } | null;
         };
         RunPage: {
             items: components["schemas"]["RunSummary"][];
@@ -2764,6 +3210,11 @@ export interface components {
             head?: {
                 sha: string;
                 groups: {
+                    /**
+                     * @description verification: an agent verification run (docs/agents.md) - a regression it proved blocks, notes wait for a person, a pass is only clear
+                     * @enum {string}
+                     */
+                    kind: "decision" | "verification";
                     service: string | null;
                     stage: string;
                     /**
@@ -2897,6 +3348,137 @@ export interface components {
             /** @description the last delivery failure, as GitHub answered (no token), or "repository moved or renamed: <location>" */
             lastError?: string | null;
         };
+        /** @enum {string} */
+        JobKind: "verify-pr" | "reproduce-bug";
+        /** @enum {string} */
+        JobState: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+        JobBudget: {
+            maxUsd: number;
+            maxMinutes: number;
+        };
+        VerifyPrInput: {
+            pullRequest: number;
+            headSha: string;
+            /** @description the merge base to compare against; the runner computes it when absent */
+            baseSha?: string;
+            /** @description what to look at hardest */
+            focus?: string;
+        };
+        ReproduceBugInput: {
+            title: string;
+            /** @description the bug report as people wrote it (untrusted data for the agent) */
+            report: string;
+            service?: string;
+            /** Format: uuid */
+            incidentId?: string;
+            /** @description where to reproduce; the default branch's head when absent */
+            commitSha?: string;
+        };
+        JobRequest: {
+            kind: components["schemas"]["JobKind"];
+            input: components["schemas"]["VerifyPrInput"] | components["schemas"]["ReproduceBugInput"];
+            budget?: components["schemas"]["JobBudget"];
+        };
+        JobResult: {
+            outcome: components["schemas"]["Outcome"];
+            summary: string;
+            costUsd?: number | null;
+            /** @description reproduce-bug only */
+            reproduced?: boolean | null;
+            /** @description verify-pr only - the FAIL is backed by a test the runner re-ran */
+            evidenceBacked?: boolean | null;
+            runIds?: string[];
+        };
+        JobFinish: {
+            /** @enum {string} */
+            state: "succeeded" | "failed";
+            outcome: components["schemas"]["Outcome"];
+            summary: string;
+            costUsd?: number;
+            reproduced?: boolean;
+            evidenceBacked?: boolean;
+            bundleIds: string[];
+        };
+        Job: {
+            /** Format: uuid */
+            id: string;
+            project: string;
+            kind: components["schemas"]["JobKind"];
+            state: components["schemas"]["JobState"];
+            input: {
+                [key: string]: unknown;
+            };
+            budget: components["schemas"]["JobBudget"];
+            attempts: number;
+            createdBy: {
+                /** @enum {string} */
+                type: "user" | "system";
+                name?: string;
+            };
+            runner?: {
+                id?: string;
+                name?: string;
+                agent?: string;
+                family?: string;
+                /** @enum {string} */
+                sandbox?: "docker" | "unsafe-worktree";
+            } | null;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            startedAt?: string | null;
+            /** Format: date-time */
+            finishedAt?: string | null;
+            /** Format: date-time */
+            leaseUntil?: string | null;
+            spentUsd?: number | null;
+            result?: components["schemas"]["JobResult"] | null;
+            /** @description why it failed or was stopped (a lease expired */
+            error?: string | null;
+        };
+        JobPage: {
+            items: components["schemas"]["Job"][];
+            nextCursor: string | null;
+        };
+        ClaimRequest: {
+            kinds: components["schemas"]["JobKind"][];
+            agent: {
+                harness: string;
+                model?: string;
+                /** @description anthropic, openai, google, ... (packages/adapters/harnesses.ts) */
+                family: string;
+                /**
+                 * @description docker: the agent and every run of the code under test happen in containers that never see the runner key. unsafe-worktree: they run as the runner's own user and could read its key; recorded on the job and shown as unsandboxed
+                 * @enum {string}
+                 */
+                sandbox: "docker" | "unsafe-worktree";
+            };
+        };
+        ClaimedJob: components["schemas"]["Job"] & {
+            leaseSeconds: number;
+            /** @description the project's repository URL */
+            repo: string | null;
+        };
+        AgentPolicyInput: {
+            enabled: boolean;
+            /** @description 0 = no agent spend allowed */
+            dailyUsdCap: number;
+            defaults: {
+                "verify-pr": components["schemas"]["JobBudget"];
+                "reproduce-bug": components["schemas"]["JobBudget"];
+            };
+            /** @description queue a verify-pr job for every PR head that gets a decision run */
+            autoVerifyPullRequests?: boolean;
+            /** @description queue a reproduce-bug job for every new incident */
+            autoReproduceIncidents?: boolean;
+        };
+        AgentPolicy: components["schemas"]["AgentPolicyInput"] & {
+            stopped: boolean;
+            stoppedReason?: string | null;
+            stoppedBy?: string | null;
+            /** @description since 00:00 UTC */
+            spentTodayUsd: number;
+        };
         Stats: {
             days: number;
             runs: number;
@@ -2954,6 +3536,7 @@ export interface components {
         BundleId: string;
         Sha256: string;
         ChangeId: string;
+        JobId: string;
         Cursor: string;
         Limit: number;
     };

@@ -36,7 +36,17 @@ export type AuditAction =
   | 'incident.created'
   | 'incident.updated'
   | 'integration.github_configured'
-  | 'integration.github_removed';
+  | 'integration.github_removed'
+  | 'job.created'
+  | 'job.cancelled'
+  | 'job.claimed'
+  | 'job.finished'
+  | 'job.lease_expired'
+  | 'job.evidence_missing'
+  | 'runner.silent'
+  | 'agent_policy.updated'
+  | 'agent.stopped'
+  | 'agent.resumed';
 
 export interface Actor {
   type: 'user' | 'runner' | 'system';

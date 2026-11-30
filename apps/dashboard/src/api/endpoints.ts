@@ -1,6 +1,14 @@
 /** Every endpoint the dashboard uses, typed from the contract (src/api/schema.ts). */
 import { request } from './client.ts';
 import type {
+  AgentPolicy,
+  AgentPolicyInput,
+  AgentStopRequest,
+  Job,
+  JobKind,
+  JobPage,
+  JobRequest,
+  JobState,
   ChangeDetail,
   ChangePage,
   ChangeState,
@@ -130,6 +138,18 @@ export const api = {
   configureGithub: (slug: string, body: GithubIntegrationInput) =>
     request<GithubIntegration>(`/projects/${seg(slug)}/integrations/github`, { method: 'PUT', json: body }),
   removeGithub: (slug: string) => request<void>(`/projects/${seg(slug)}/integrations/github`, { method: 'DELETE' }),
+  // agents (docs/agents.md)
+  jobs: (slug: string, query: { state?: JobState; kind?: JobKind; cursor?: string; limit?: number } = {}) =>
+    request<JobPage>(`/projects/${seg(slug)}/jobs`, { query }),
+  job: (jobId: string) => request<Job>(`/jobs/${seg(jobId)}`),
+  createJob: (slug: string, body: JobRequest) =>
+    request<Job>(`/projects/${seg(slug)}/jobs`, { method: 'POST', json: body }),
+  cancelJob: (jobId: string) => request<Job>(`/jobs/${seg(jobId)}/cancel`, { method: 'POST' }),
+  agentPolicy: (slug: string) => request<AgentPolicy>(`/projects/${seg(slug)}/agent-policy`),
+  setAgentPolicy: (slug: string, body: AgentPolicyInput) =>
+    request<AgentPolicy>(`/projects/${seg(slug)}/agent-policy`, { method: 'PUT', json: body }),
+  agentStop: (slug: string, body: AgentStopRequest) =>
+    request<AgentPolicy>(`/projects/${seg(slug)}/agent-stop`, { method: 'POST', json: body }),
   stats: (slug: string, days = 30) => request<Stats>(`/projects/${seg(slug)}/stats`, { query: { days } }),
 };
 
@@ -156,4 +176,8 @@ export const keys = {
   change: (slug: string, changeId: string) => ['project', slug, 'change', changeId] as const,
   incidents: (slug: string) => ['project', slug, 'incidents'] as const,
   github: (slug: string) => ['project', slug, 'github'] as const,
+  jobs: (slug: string, filters?: { state?: string; kind?: string }) =>
+    ['project', slug, 'jobs', filters ?? {}] as const,
+  job: (jobId: string) => ['job', jobId] as const,
+  agentPolicy: (slug: string) => ['project', slug, 'agent-policy'] as const,
 };

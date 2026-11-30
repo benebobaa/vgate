@@ -1,0 +1,914 @@
+/* ---------------------------------------------------------------- agents (docs/agents.md) */
+
+/* A running job: the accent, with a slow pulse (stilled for reduced motion by base.css). */
+.badge--running {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+.pulse {
+  position: relative;
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+.pulse::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  opacity: 0;
+  animation: pulse 1.8s ease-out infinite;
+}
+
+@keyframes pulse {
+  0% {
+    transform: scale(0.6);
+    opacity: 0.7;
+  }
+  100% {
+    transform: scale(1.6);
+    opacity: 0;
+  }
+}
+
+/* Evidence-backed: a test the runner re-ran stands behind it, so it wears the runner's seal. */
+.badge--evidence {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+/* A job that ran to the end: done, in neutral colours; what it found is the outcome badge beside it. */
+.badge--done {
+  color: var(--text-2);
+  background: var(--neutral-soft);
+  border-color: var(--neutral-line);
+}
+
+/* A note for a person: said, never a block. */
+.badge--note {
+  color: var(--text-2);
+  background: transparent;
+  border: 1px dashed var(--line-strong);
+}
+
+.live {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-xs);
+  color: var(--accent);
+  font-weight: 550;
+}
+
+/* Spent against a limit: a thin bar and the numbers in words. */
+.spend {
+  display: inline-grid;
+  grid-template-columns: auto minmax(60px, 160px) auto;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--text-sm);
+  min-width: 0;
+}
+
+.spend__label {
+  font-weight: 550;
+  color: var(--text-2);
+}
+
+.spend__track {
+  display: block;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--neutral-soft);
+  box-shadow: inset 0 0 0 1px var(--neutral-line);
+  overflow: hidden;
+}
+
+.spend__fill {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--chart-neutral);
+}
+
+.spend--warn .spend__fill {
+  background: var(--chart-attention);
+}
+
+.spend--over .spend__fill {
+  background: var(--chart-failed);
+}
+
+.spend__text {
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.spend--over .spend__text {
+  color: var(--failed);
+  font-weight: 550;
+}
+
+.spend--compact {
+  grid-template-columns: minmax(48px, 90px) auto;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+}
+
+.spend--compact .spend__label {
+  display: none;
+}
+
+.spend-today {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+}
+
+/* The stop banner: the loudest thing on the page while agent work is stopped. */
+.stop-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-5);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--failed-line);
+  border-left: 6px solid var(--failed);
+  background: var(--failed-soft);
+}
+
+.stop-banner__icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: var(--failed);
+  color: var(--surface);
+  flex: none;
+}
+
+.stop-banner__text {
+  flex: 1;
+  min-width: 0;
+}
+
+.stop-banner__title {
+  font-weight: 650;
+  color: var(--failed);
+}
+
+.stop-banner__body {
+  font-size: var(--text-sm);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+/* Filters */
+.job-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.job-filters .segmented {
+  flex-wrap: wrap;
+}
+
+/* The job list */
+.job-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.job {
+  position: relative;
+  display: grid;
+  grid-template-columns: 130px minmax(0, 1fr) 210px 150px;
+  grid-template-areas: 'state main spend time';
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  padding: 14px var(--space-5);
+  border-bottom: 1px solid var(--line);
+}
+
+.job:last-child {
+  border-bottom: 0;
+}
+
+.job:hover,
+.job:focus-within {
+  background: var(--surface-2);
+}
+
+.job--running {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.job__state {
+  grid-area: state;
+}
+
+.job__main {
+  grid-area: main;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.job__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.job__title {
+  color: var(--text);
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+
+.job .job__title::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
+.job:hover .job__title {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.job__who {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-sm);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.job__who .icon {
+  color: var(--text-3);
+}
+
+.job__spend {
+  grid-area: spend;
+}
+
+.job__time {
+  grid-area: time;
+  font-size: var(--text-sm);
+  color: var(--text-2);
+  text-align: right;
+}
+
+@media (max-width: 960px) {
+  .job {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'state time'
+      'main main'
+      'spend spend';
+    padding: 14px var(--space-4);
+  }
+}
+
+/* One job */
+.job-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-5);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  border-top: 4px solid var(--tone, var(--neutral));
+}
+
+.job-head--running {
+  --tone: var(--accent);
+}
+
+.job-head--passed {
+  --tone: var(--passed);
+}
+
+.job-head--failed {
+  --tone: var(--failed);
+}
+
+.job-head--attention {
+  --tone: var(--attention);
+}
+
+.job-head__top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.job-head h1 {
+  overflow-wrap: anywhere;
+}
+
+.job-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: var(--space-5);
+  align-items: start;
+}
+
+.job-layout__main,
+.job-layout__aside {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  min-width: 0;
+}
+
+.job-layout__aside .spend {
+  grid-template-columns: 56px minmax(0, 1fr);
+  grid-template-areas:
+    'label text'
+    'track track';
+}
+
+.job-layout__aside .spend__label {
+  grid-area: label;
+}
+
+.job-layout__aside .spend__text {
+  grid-area: text;
+  justify-self: end;
+}
+
+.job-layout__aside .spend__track {
+  grid-area: track;
+}
+
+@media (max-width: 1100px) {
+  .job-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .job-layout__aside {
+    order: -1;
+  }
+}
+
+.job-summary {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.job-runs {
+  display: flex;
+  flex-direction: column;
+}
+
+.job-run {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px var(--space-3);
+  padding: 10px 0;
+  font-size: var(--text-sm);
+}
+
+.job-run + .job-run {
+  border-top: 1px solid var(--line);
+}
+
+.job-run__title {
+  font-weight: 550;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+/* The job's input: plain text, set apart as something that came from outside. */
+.input-facts {
+  display: grid;
+  grid-template-columns: 160px minmax(0, 1fr);
+  gap: var(--space-3) var(--space-4);
+  font-size: var(--text-sm);
+}
+
+.input-facts > div {
+  display: contents;
+}
+
+.input-facts dt {
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  padding-top: 2px;
+}
+
+.input-facts dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.untrusted {
+  margin: 0;
+  padding: var(--space-3);
+  max-height: 320px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  background: repeating-linear-gradient(-45deg, var(--surface-2) 0 6px, var(--surface) 6px 12px);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-md);
+}
+
+@media (max-width: 640px) {
+  .input-facts {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+
+  .input-facts dd {
+    margin-bottom: var(--space-3);
+  }
+}
+
+/* The new-job form */
+.dialog__lead {
+  color: var(--text-2);
+  font-size: var(--text-sm);
+}
+
+.kind-pick {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.kind-pick__options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.budget-fields {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: var(--space-3) var(--space-4) var(--space-4);
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  background: var(--surface-2);
+}
+
+.budget-fields > legend {
+  padding: 0 4px;
+  margin: 0 -4px;
+}
+
+.form-pair--narrow-first {
+  grid-template-columns: 160px minmax(0, 1fr);
+}
+
+@media (max-width: 640px) {
+  .kind-pick__options,
+  .form-pair--narrow-first {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.change-head__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+/* Settings → Agents: the stop switch */
+.stop-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-5);
+  padding: var(--space-5);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.stop-switch__state {
+  display: flex;
+  gap: var(--space-4);
+  align-items: flex-start;
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.stop-switch__icon {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  flex: none;
+  color: var(--passed);
+  background: var(--passed-soft);
+  box-shadow: inset 0 0 0 1px var(--passed-line);
+}
+
+.stop-switch__eyebrow {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.stop-switch__title {
+  font-size: var(--text-xl);
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.stop-switch__lead {
+  color: var(--text-2);
+  font-size: var(--text-sm);
+  max-width: 60ch;
+}
+
+.stop-switch__who {
+  margin-top: var(--space-2);
+}
+
+.stop-switch__btn.btn--danger {
+  height: 48px;
+  padding: 0 var(--space-5);
+  font-size: var(--text-lg);
+  font-weight: 650;
+}
+
+.stop-switch__note {
+  font-size: var(--text-sm);
+  max-width: 32ch;
+}
+
+.stop-switch--stopped {
+  border-color: var(--failed-line);
+  border-left: 6px solid var(--failed);
+  background: var(--failed-soft);
+}
+
+.stop-switch--stopped .stop-switch__icon {
+  color: var(--surface);
+  background: var(--failed);
+  box-shadow: none;
+}
+
+.stop-switch--stopped .stop-switch__title {
+  color: var(--failed);
+}
+
+@media (max-width: 640px) {
+  .stop-switch {
+    padding: var(--space-4);
+  }
+
+  .stop-switch__btn {
+    width: 100%;
+  }
+}
+
+/* The policy form */
+.policy-form__fields {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  min-width: 0;
+}
+
+.policy-form__cap {
+  max-width: 280px;
+}
+
+.policy-kinds {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+
+.policy-kind {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: var(--space-3) var(--space-4) var(--space-4);
+  margin: 0;
+  min-width: 0;
+}
+
+.policy-kind__name {
+  padding: 0 4px;
+  margin: 0 -4px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+@media (max-width: 760px) {
+  .policy-kinds {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  cursor: pointer;
+}
+
+.toggle input {
+  appearance: none;
+  flex: none;
+  position: relative;
+  width: 36px;
+  height: 20px;
+  margin: 1px 0 0;
+  border-radius: 10px;
+  background: var(--line-strong);
+  transition: background 0.15s ease;
+  cursor: pointer;
+}
+
+.toggle input::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform 0.15s ease;
+}
+
+.toggle input:checked {
+  background: var(--accent);
+}
+
+.toggle input:checked::after {
+  transform: translateX(16px);
+}
+
+.toggle input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.toggle input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+@media (forced-colors: active) {
+  .toggle input {
+    border: 1px solid CanvasText;
+  }
+
+  .toggle input:checked::after {
+    background: Highlight;
+  }
+}
+
+.toggle__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.toggle__label {
+  font-weight: 550;
+  font-size: var(--text-md);
+}
+
+/* The four rules */
+.honesty {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-4) var(--space-5);
+}
+
+.honesty__item {
+  display: flex;
+  gap: var(--space-3);
+  align-items: flex-start;
+}
+
+.honesty__icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-md);
+  color: var(--accent);
+  background: var(--accent-soft);
+  flex: none;
+}
+
+.honesty__title {
+  font-weight: 600;
+}
+
+.honesty__body {
+  font-size: var(--text-sm);
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+@media (max-width: 760px) {
+  .honesty {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Overview: today's agent spend, under the cost KPI */
+.agent-spend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  padding: 10px var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+}
+
+.agent-spend__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 550;
+  color: var(--text-2);
+}
+
+.agent-spend__label .icon {
+  color: var(--accent);
+}
+
+.agent-spend__stopped {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--failed);
+  font-weight: 600;
+}
+
+.agent-spend__link {
+  margin-left: auto;
+}
+
+.agent-spend--stopped {
+  border-color: var(--failed-line);
+}
+
+/* Run detail: an agent's verification */
+.doc__badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.doc__badges:empty {
+  display: none;
+}
+
+.verification-table th[scope='row'] {
+  min-width: 200px;
+}
+
+.verification-table .badge {
+  white-space: normal;
+  height: auto;
+  min-height: 22px;
+  padding-block: 3px;
+  line-height: 1.25;
+}
+
+.verification-table__file {
+  overflow-wrap: anywhere;
+}
+
+.verification-table__title,
+.verification-table__file,
+.verification-table__message {
+  display: block;
+}
+
+.verification-table__file {
+  margin-top: 2px;
+  font-weight: 400;
+}
+
+.verification-table__message {
+  margin-top: 4px;
+  font-weight: 400;
+  font-size: var(--text-xs);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+}
+
+/* On a phone each test is a card: its title, then what it did on each commit and what that proves, labelled. */
+@media (max-width: 640px) {
+  .verification-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+  }
+
+  .verification-table,
+  .verification-table tbody,
+  .verification-table tr,
+  .verification-table th,
+  .verification-table td {
+    display: block;
+  }
+
+  .verification-table tr {
+    padding: var(--space-3) 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .verification-table th[scope='row'],
+  .verification-table td {
+    border: 0;
+    padding: 4px var(--space-3);
+    min-width: 0;
+  }
+
+  .verification-table td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+  }
+
+  .verification-table td::before {
+    content: attr(data-label);
+    font-size: var(--text-xs);
+    color: var(--text-3);
+    font-weight: 500;
+  }
+}
+
+/* Change detail: an agent verification group on the head, set apart from the decisions. */
+.head-group--agent {
+  box-shadow: inset 3px 0 0 var(--accent-line);
+}
+
+.chip--agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+.doc__gates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+/* The runner ran the agent outside a container: a warning that stays with the job and its evidence. */
+.badge--unsandboxed {
+  color: var(--attention);
+  background: transparent;
+  border: 1px dashed var(--attention);
+}

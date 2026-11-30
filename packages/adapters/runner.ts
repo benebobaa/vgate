@@ -29,6 +29,20 @@ export interface RunAgentOptions {
   env?: Record<string, string>;
   customRunners?: Record<string, CustomRunnerConfig>;
   maxOutputBytes?: number;
+  /**
+   * The environment the agent starts from (default: process.env). The judge's secrets and the coordinator's tokens are
+   * stripped from it either way (AGENT_BLOCKED_ENV).
+   */
+  baseEnv?: NodeJS.ProcessEnv;
+  /** Aborting stops the agent at once: its whole process group gets SIGTERM, then SIGKILL. */
+  signal?: AbortSignal;
+  /**
+   * An agent runner's unattended job (cli/runner-serve.ts): for Claude Code, a JSON result (`--output-format json`,
+   * whose `total_cost_usd` is the spend) and permission to edit files and run vgate without a person to ask.
+   */
+  runnerMode?: boolean;
+  /** Maximum dollar budget for the job; passed as `--max-budget-usd <amount>` to Claude Code in runnerMode. */
+  maxBudgetUsd?: number;
 }
 
 export interface RunAgentResult {
@@ -43,6 +57,8 @@ export interface RunAgentResult {
   stderr: string;
   command: string;
   args: string[];
+  /** Stopped through `signal`. */
+  aborted?: boolean;
 }
 
 export interface BuiltCommand {
@@ -143,6 +159,20 @@ export function parseCustomRunners(yamlContent: string): Record<string, CustomRu
   return result;
 }
 
+/** The headless args of a runner-mode job: `--flag value` pairs replaced where the harness has them, else appended. */
+function runnerArgsOf(args: string[], extra: readonly string[]): string[] {
+  const out = [...args];
+  for (let i = 0; i < extra.length; i++) {
+    const flag = extra[i];
+    const value = extra[i + 1] !== undefined && !extra[i + 1].startsWith('-') ? extra[++i] : undefined;
+    const at = out.indexOf(flag);
+    if (at >= 0 && value !== undefined && out[at + 1] !== undefined && !out[at + 1].startsWith('-'))
+      out[at + 1] = value;
+    else if (at < 0) out.push(flag, ...(value === undefined ? [] : [value]));
+  }
+  return out;
+}
+
 export function buildCommand(options: RunAgentOptions): BuiltCommand {
   const custom = options.customRunners?.[options.harness];
   const builtin = isBuiltinHarness(options.harness) ? HARNESSES[options.harness] : undefined;
@@ -154,7 +184,19 @@ export function buildCommand(options: RunAgentOptions): BuiltCommand {
   }
 
   const command = custom ? custom.command : builtin!.headless.command;
-  const rawArgs = custom ? [...custom.args] : [...builtin!.headless.args, ...(builtin!.headless.extraArgs ?? [])];
+  let rawArgs = custom ? [...custom.args] : [...builtin!.headless.args, ...(builtin!.headless.extraArgs ?? [])];
+  if (!custom && options.runnerMode && builtin!.runnerArgs) {
+    const extra = [...builtin!.runnerArgs];
+    if (
+      builtin!.id === 'claude' &&
+      options.maxBudgetUsd !== undefined &&
+      Number.isFinite(options.maxBudgetUsd) &&
+      options.maxBudgetUsd >= 0
+    ) {
+      extra.push('--max-budget-usd', String(options.maxBudgetUsd));
+    }
+    rawArgs = runnerArgsOf(rawArgs, extra);
+  }
   const promptMode: 'arg' | 'stdin' = custom ? (custom.promptMode ?? 'arg') : builtin!.headless.promptMode;
   const modelFlag = custom ? custom.modelFlag : builtin!.headless.modelFlag;
   const effortFlag = custom ? custom.effortFlag : builtin!.headless.effortFlag;
@@ -304,16 +346,31 @@ export function runAgent(options: RunAgentOptions): Promise<RunAgentResult> {
   const startedAt = Date.now();
 
   return new Promise<RunAgentResult>((resolvePromise) => {
+    // Its own process group (detached): stopping the agent stops everything it started, not only the harness.
     const child = spawn(built.command, built.args, {
       cwd: options.cwd,
-      env: stripJudgeSecrets(process.env, built.env),
+      env: stripJudgeSecrets(options.baseEnv ?? process.env, built.env),
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
+      detached: true,
     });
+    const killAll = (signal: NodeJS.Signals): void => {
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, signal);
+        else child.kill(signal);
+      } catch {
+        try {
+          child.kill(signal);
+        } catch {
+          /* already gone */
+        }
+      }
+    };
 
     const stdoutCollector = createOutputCollector(maxOutputBytes);
     const stderrCollector = createOutputCollector(maxOutputBytes);
     let timedOut = false;
+    let aborted = false;
     let settled = false;
     let termTimer: NodeJS.Timeout | undefined;
     let killTimer: NodeJS.Timeout | undefined;
@@ -327,12 +384,16 @@ export function runAgent(options: RunAgentOptions): Promise<RunAgentResult> {
         clearTimeout(killTimer);
         killTimer = undefined;
       }
+      if (abortKill !== undefined) clearTimeout(abortKill);
     };
 
     const finish = (exitCode: number | null, spawnErrorMessage?: string): void => {
       if (settled) return;
       settled = true;
       cleanupTimers();
+      options.signal?.removeEventListener('abort', onAbort);
+      // Whatever the agent left running in its group (a server it started, a sleeping child) goes with it.
+      killAll('SIGKILL');
       const stderrText = stderrCollector.text();
       const stderr = spawnErrorMessage
         ? stderrText.length > 0
@@ -341,7 +402,7 @@ export function runAgent(options: RunAgentOptions): Promise<RunAgentResult> {
         : stderrText;
 
       resolvePromise({
-        ok: exitCode === 0 && !timedOut && spawnErrorMessage === undefined,
+        ok: exitCode === 0 && !timedOut && !aborted && spawnErrorMessage === undefined,
         harness: options.harness,
         ...(options.model !== undefined ? { model: options.model } : {}),
         family: built.family,
@@ -352,8 +413,20 @@ export function runAgent(options: RunAgentOptions): Promise<RunAgentResult> {
         stderr,
         command: built.command,
         args: built.args,
+        ...(aborted ? { aborted } : {}),
       });
     };
+
+    let abortKill: NodeJS.Timeout | undefined;
+    function onAbort(): void {
+      if (settled || aborted) return;
+      aborted = true;
+      killAll('SIGTERM');
+      abortKill = setTimeout(() => killAll('SIGKILL'), 1000);
+      abortKill.unref();
+    }
+    if (options.signal?.aborted) queueMicrotask(onAbort);
+    else options.signal?.addEventListener('abort', onAbort, { once: true });
 
     child.stdout.on('data', (chunk: Buffer) => stdoutCollector.push(chunk));
     child.stderr.on('data', (chunk: Buffer) => stderrCollector.push(chunk));
@@ -370,10 +443,10 @@ export function runAgent(options: RunAgentOptions): Promise<RunAgentResult> {
     if (timeoutMs > 0) {
       termTimer = setTimeout(() => {
         timedOut = true;
-        child.kill('SIGTERM');
+        killAll('SIGTERM');
         const graceMs = Math.min(2000, Math.max(100, Math.floor(timeoutMs / 2)));
         killTimer = setTimeout(() => {
-          child.kill('SIGKILL');
+          killAll('SIGKILL');
         }, graceMs);
         killTimer.unref();
       }, timeoutMs);

@@ -27,6 +27,25 @@ export interface FakeBundle {
   runId: string | null;
 }
 
+/** An agent job (apps/server/openapi.yaml, tag agents) as the fake queue holds it. */
+export interface FakeJob {
+  id: string;
+  project: string;
+  kind: 'verify-pr' | 'reproduce-bug';
+  input: Record<string, unknown>;
+  budget: { maxUsd: number; maxMinutes: number };
+  repo: string | null;
+  state: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+  /** The runner key that claimed it. */
+  claimedBy?: string;
+  /** What the runner said when it claimed it. */
+  agent?: Record<string, unknown>;
+  heartbeats: Array<Record<string, unknown>>;
+  finish?: Record<string, unknown>;
+  /** The answer to the next heartbeats (default: continue). */
+  stop?: string;
+}
+
 /** A canned answer for the next request(s) that match; `drop` closes the socket without an answer. */
 export interface Fault {
   method: string;
@@ -52,6 +71,12 @@ export interface FakeServer {
   faults: Fault[];
   /** Why the last refused request was refused (for assertions). */
   refusals: string[];
+  /** The agent job queue, oldest first. */
+  jobs: FakeJob[];
+  /** Every claim's body, in order. */
+  claims: Array<Record<string, unknown>>;
+  /** Queues a job; returns it. */
+  queueJob: (job: Partial<FakeJob> & Pick<FakeJob, 'kind' | 'input' | 'project'>) => FakeJob;
   close: () => Promise<void>;
 }
 
@@ -74,6 +99,37 @@ export async function startFakeServer(): Promise<FakeServer> {
     puts: new Map<string, number>(),
     faults: [] as Fault[],
     refusals: [] as string[],
+    jobs: [] as FakeJob[],
+    claims: [] as Array<Record<string, unknown>>,
+  };
+
+  /**
+   * A runner's signed request (claim, heartbeat, finish): as POST /bundles, the signature covers
+   * `POST <path> <date> <body sha256>`, and the body must hash to X-Vgate-Content-SHA256. The runner, or undefined.
+   */
+  const signedRunner = (req: IncomingMessage, path: string, raw: Buffer): FakeRunner | string => {
+    const keyId = String(req.headers['x-vgate-runner'] ?? '');
+    const date = String(req.headers['x-vgate-date'] ?? '');
+    const bodySha = String(req.headers['x-vgate-content-sha256'] ?? '').toLowerCase();
+    const signature = String(req.headers['x-vgate-runner-signature'] ?? '');
+    const runner = state.runners.get(keyId);
+    if (!runner || runner.revoked) return 'unknown or revoked runner key';
+    const at = Date.parse(date);
+    if (Number.isNaN(at) || Math.abs(Date.now() - at) > 5 * 60_000) return 'X-Vgate-Date is missing or off';
+    if (createHash('sha256').update(raw).digest('hex') !== bodySha)
+      return 'the body does not hash to X-Vgate-Content-SHA256';
+    let ok: boolean;
+    try {
+      ok = verify(
+        null,
+        Buffer.from(`POST ${path} ${date} ${bodySha}`, 'utf8'),
+        runner.publicKey,
+        Buffer.from(signature, 'base64'),
+      );
+    } catch {
+      ok = false;
+    }
+    return ok ? runner : 'X-Vgate-Runner-Signature does not verify';
   };
 
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
@@ -123,6 +179,69 @@ export async function startFakeServer(): Promise<FakeServer> {
       };
       state.runners.set(runner.keyId, runner);
       return send(201, { runnerId: runner.id, keyId: runner.keyId, project });
+    }
+
+    if (method === 'POST' && path === '/api/v1/runners/jobs/claim') {
+      const raw = await readBody(req);
+      const runner = signedRunner(req, path, raw);
+      if (typeof runner === 'string') return refuse(401, 'unauthorized', runner);
+      const body = JSON.parse(raw.toString('utf8')) as { kinds?: string[]; agent?: Record<string, unknown> };
+      state.claims.push(body);
+      if (!Array.isArray(body.kinds) || body.kinds.length === 0 || typeof body.agent?.harness !== 'string')
+        return refuse(400, 'bad_request', 'kinds and agent are required');
+      if (body.agent.sandbox !== 'docker' && body.agent.sandbox !== 'unsafe-worktree')
+        return refuse(400, 'bad_request', 'agent.sandbox must be docker or unsafe-worktree');
+      const job = state.jobs.find(
+        (j) => j.state === 'queued' && j.project === runner.project && body.kinds!.includes(j.kind),
+      );
+      if (!job) return send(204);
+      job.state = 'running';
+      job.claimedBy = runner.keyId;
+      job.agent = body.agent;
+      return send(200, {
+        id: job.id,
+        project: job.project,
+        kind: job.kind,
+        state: job.state,
+        input: job.input,
+        budget: job.budget,
+        attempts: 1,
+        createdBy: { type: 'user', name: 'Ada' },
+        createdAt: new Date().toISOString(),
+        leaseSeconds: 120,
+        repo: job.repo,
+      });
+    }
+
+    const jobCall = /^\/api\/v1\/runners\/jobs\/([^/]+)\/(heartbeat|finish)$/.exec(path);
+    if (method === 'POST' && jobCall) {
+      const raw = await readBody(req);
+      const runner = signedRunner(req, path, raw);
+      if (typeof runner === 'string') return refuse(401, 'unauthorized', runner);
+      const job = state.jobs.find((j) => j.id === jobCall[1]);
+      if (!job || job.claimedBy !== runner.keyId) return refuse(404, 'not_found', 'no such job for this runner');
+      const body = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+      if (jobCall[2] === 'heartbeat') {
+        if (job.state !== 'running') return refuse(409, 'conflict', `the job is ${job.state}`);
+        job.heartbeats.push(body);
+        return send(
+          200,
+          job.stop ? { continue: false, reason: job.stop, leaseSeconds: 0 } : { continue: true, leaseSeconds: 120 },
+        );
+      }
+      if (job.state !== 'running') return refuse(409, 'conflict', `the job is ${job.state}`);
+      // Rule 7: a finished job points at evidence that exists, is complete, came from this runner and names this job.
+      for (const id of (body.bundleIds as string[] | undefined) ?? []) {
+        const bundle = state.bundles.get(id);
+        if (!bundle || bundle.state !== 'complete')
+          return refuse(422, 'unprocessable', `bundle ${id} is not a complete bundle`);
+        if (bundle.envelope.signature.keyId !== runner.keyId)
+          return refuse(422, 'unprocessable', `bundle ${id} was not pushed by this runner`);
+        if (bundle.manifest.job?.id !== job.id) return refuse(422, 'unprocessable', `bundle ${id} answers another job`);
+      }
+      job.finish = body;
+      job.state = body.state === 'succeeded' ? 'succeeded' : 'failed';
+      return send(200, { id: job.id, state: job.state });
     }
 
     if (method === 'GET' && path === '/api/v1/runners/self') {
@@ -256,6 +375,12 @@ export async function startFakeServer(): Promise<FakeServer> {
         const payload = (raw.signature && raw.payload ? raw.payload : raw) as Record<string, unknown>;
         if (payload.schema !== doc.schema) return refuse(422, 'unprocessable', `${doc.path}: schema differs`);
         const word = String(payload.verdict ?? payload.decision);
+        // An agent runner's documents: the outcome follows the document's fields, not its word (docs/agents.md).
+        if (bundle.manifest.kind === 'verification' || bundle.manifest.kind === 'reproduction') {
+          if (word !== bundle.manifest.verdict)
+            return refuse(422, 'unprocessable', `${doc.path} says ${word}, the manifest ${bundle.manifest.verdict}`);
+          continue;
+        }
         if (word !== bundle.manifest.verdict || outcomeOf(word) !== bundle.manifest.outcome)
           return refuse(422, 'unprocessable', `${doc.path} says ${word}, the manifest ${bundle.manifest.verdict}`);
       }
@@ -275,9 +400,22 @@ export async function startFakeServer(): Promise<FakeServer> {
   });
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
   const { port } = server.address() as AddressInfo;
+  const queueJob: FakeServer['queueJob'] = (job) => {
+    const full: FakeJob = {
+      id: randomUUID(),
+      budget: { maxUsd: 5, maxMinutes: 10 },
+      repo: null,
+      state: 'queued',
+      heartbeats: [],
+      ...job,
+    };
+    state.jobs.push(full);
+    return full;
+  };
   return {
     url: `http://127.0.0.1:${port}`,
     ...state,
+    queueJob,
     close: () =>
       new Promise<void>((done) => {
         server.closeAllConnections();

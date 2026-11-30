@@ -15,7 +15,10 @@
  *   but not counted in the KPIs. Runs of a runner revoked later still count: they were valid when they were made.
  * - humanReviewHours: summed time from each run that needed a person (attention, or a neutral decision) to its first
  *   sign-off; 0 when nobody was needed; null while the change is open.
- * - costUsd: summed `cost.usd` of its runs; null when none reported one (not measured is never zero).
+ * - costUsd: summed `cost.usd` of its runs, where a run that answers an agent job (runs.job_id) counts that job's
+ *   recorded spend instead (once per job, whatever the run's manifest claimed: the server's ledger, the one the daily
+ *   cap reads, docs/agents.md); null when nothing was measured (not measured is never zero). A job whose runs belong
+ *   to no change (or that produced none) counts toward the daily cap only.
  *
  * Reads are bounded: a page first picks its change ids by their latest run (index runs_project_change); only those
  * changes' runs are then aggregated. The KPIs read only what they count, in one pass over the window's changes.
@@ -47,6 +50,17 @@ export interface ChangeFact {
 /** What the KPIs count of a change. */
 export type KpiFact = Pick<ChangeFact, 'state' | 'firstRunAt' | 'reworked' | 'revert' | 'humanReviewHours' | 'costUsd'>;
 
+/** `jc` (change_id, job_usd): the recorded spend of the agent jobs a change's runs answer, each job once. */
+const JOB_COST_CTE = (source: string) => `jc AS (
+  SELECT x.change_id, sum(j.spent_usd)::float8 AS job_usd
+    FROM (SELECT DISTINCT change_id, job_id FROM ${source} WHERE job_id IS NOT NULL) x JOIN jobs j ON j.id = x.job_id
+   GROUP BY x.change_id
+)`;
+/** A change's cost: its own measured runs plus its jobs' spend; null when neither was measured. */
+const COST_SQL = (a: string) =>
+  `CASE WHEN ${a}.own_cost IS NULL AND jc.job_usd IS NULL THEN NULL
+        ELSE coalesce(${a}.own_cost, 0) + coalesce(jc.job_usd, 0) END`;
+
 /**
  * The facts of the given changes of a project ($2: their ids). State and acceptance time by the shared decision rule
  * (decisions.ts); rework, revert, cost and review hours as in KPI_SQL.
@@ -54,7 +68,7 @@ export type KpiFact = Pick<ChangeFact, 'state' | 'firstRunAt' | 'reworked' | 're
 const FACTS_SQL = `
 WITH r AS (
   SELECT id, seq, change_id, kind, service, stage, outcome, approval, received_at, first_signoff_at, change_revert,
-         cost_usd, title, pr_number, pr_url, pr_head_sha, commit_sha, branch, runner_id IS NOT NULL AS by_runner,
+         cost_usd, job_id, title, pr_number, pr_url, pr_head_sha, commit_sha, branch, runner_id IS NOT NULL AS by_runner,
          coalesce(pr_head_sha, commit_sha, '') AS code
     FROM runs JOIN (SELECT DISTINCT unnest($2::text[]) AS change_id) ids USING (change_id)
    WHERE project_id = $1
@@ -81,20 +95,22 @@ agg AS (
          count(*)::int AS runs,
          count(*) FILTER (WHERE by_runner)::int AS runner_runs,
          coalesce(bool_or(change_revert) FILTER (WHERE by_runner), false) AS revert,
-         sum(cost_usd)::float8 AS cost_usd,
+         sum(cost_usd) FILTER (WHERE job_id IS NULL)::float8 AS own_cost,
          coalesce(sum(extract(epoch FROM first_signoff_at - received_at) / 3600)
                     FILTER (WHERE (outcome = 'attention' OR (outcome = 'neutral' AND kind = 'decision'))
                                  AND first_signoff_at IS NOT NULL), 0)::float8 AS review_hours
     FROM r GROUP BY change_id
 ),
+${JOB_COST_CTE('r')},
 lr AS (SELECT DISTINCT ON (change_id) change_id, title, branch FROM r ORDER BY change_id, by_runner DESC, seq DESC),
 lp AS (
   SELECT DISTINCT ON (change_id) change_id, pr_number, pr_url, pr_head_sha
     FROM r WHERE pr_number IS NOT NULL AND by_runner ORDER BY change_id, seq DESC
 )
-SELECT a.*, coalesce(rw.reworked, false) AS reworked, lr.title, lr.branch, lp.pr_number, lp.pr_url, lp.pr_head_sha,
+SELECT a.*, ${COST_SQL('a')} AS cost_usd, coalesce(rw.reworked, false) AS reworked, lr.title, lr.branch, lp.pr_number, lp.pr_url, lp.pr_head_sha,
        ${CHANGE_STATE_SQL} AS state, acc.accepted_at
   FROM agg a JOIN lr USING (change_id) LEFT JOIN rw USING (change_id) LEFT JOIN lp USING (change_id)
+  LEFT JOIN jc USING (change_id)
   LEFT JOIN subject_state s ON s.subject = a.change_id LEFT JOIN accepted acc ON acc.change_id = a.change_id
  ORDER BY a.last_seq DESC`;
 
@@ -179,7 +195,7 @@ export async function changePage(
  */
 const KPI_SQL = `
 WITH w AS (
-  SELECT seq, change_id, kind, outcome, received_at, first_signoff_at, change_revert, cost_usd,
+  SELECT seq, change_id, kind, outcome, received_at, first_signoff_at, change_revert, cost_usd, job_id,
          runner_id IS NOT NULL AS by_runner, coalesce(pr_head_sha, commit_sha, '') AS code,
          min(coalesce(pr_head_sha, commit_sha, '')) OVER g AS min_later,
          max(coalesce(pr_head_sha, commit_sha, '')) OVER g AS max_later
@@ -195,7 +211,7 @@ c AS (
          bool_or(kind IN ('gate', 'decision') AND outcome IN ('failed', 'attention') AND min_later IS NOT NULL
                  AND (min_later <> code OR max_later <> code)) AS reworked,
          coalesce(bool_or(change_revert) FILTER (WHERE by_runner), false) AS revert,
-         sum(cost_usd)::float8 AS cost_usd,
+         sum(cost_usd) FILTER (WHERE job_id IS NULL)::float8 AS own_cost,
          coalesce(sum(extract(epoch FROM first_signoff_at - received_at) / 3600)
                     FILTER (WHERE (outcome = 'attention' OR (outcome = 'neutral' AND kind = 'decision'))
                                  AND first_signoff_at IS NOT NULL), 0)::float8 AS review_hours
@@ -207,8 +223,10 @@ dr AS (
          runner_id IS NOT NULL AS by_runner, pr_head_sha, commit_sha
     FROM runs WHERE project_id = $1 AND change_id IN (SELECT change_id FROM c)
 ),
+${JOB_COST_CTE('w')},
 ${changeDecisionCtes('dr')}
-SELECT c.*, ${CHANGE_STATE_SQL} AS state FROM c LEFT JOIN subject_state s ON s.subject = c.change_id`;
+SELECT c.*, ${COST_SQL('c')} AS cost_usd, ${CHANGE_STATE_SQL} AS state
+  FROM c LEFT JOIN subject_state s ON s.subject = c.change_id LEFT JOIN jc USING (change_id)`;
 
 /** The changes the KPIs count: first run at or after `since`, and at least one runner run. */
 export async function kpiFacts(db: Queryable, projectId: string, since: Date): Promise<KpiFact[]> {
@@ -230,7 +248,14 @@ export type HeadGroupState = 'clear' | 'waiting' | 'blocked' | 'missing';
 
 export interface ChangeHead {
   sha: string;
-  groups: { service: string | null; stage: string; state: HeadGroupState; runId: string | null; reason: string }[];
+  groups: {
+    kind: 'decision' | 'verification';
+    service: string | null;
+    stage: string;
+    state: HeadGroupState;
+    runId: string | null;
+    reason: string;
+  }[];
   acknowledgeable: boolean;
 }
 
@@ -242,7 +267,10 @@ const short = (text: string) => {
 /** The plain sentence for one group as the rule judged it (the state is the rule's; this only words it). */
 function headReason(g: Record<string, any>): string {
   if (g.missing) return 'decided on an earlier commit, not yet on this one';
+  if (g.kind === 'verification' && g.outcome === 'failed' && g.approval === 'approved' && g.state === 'success')
+    return `overruled by ${g.signer ?? 'a reviewer'}`;
   if (g.outcome === 'failed') return short(`failed: ${g.summary || 'the decision blocked it'}`);
+  if (g.verify_held) return 'blocked by an earlier failed verification on this commit';
   if (g.held) return `rejected by ${g.rejected_by ?? 'a reviewer'}; sign off the new run`;
   if (g.approval === 'rejected') return `rejected by ${g.signer ?? 'a reviewer'}`;
   if (g.approval === 'approved') return `approved by ${g.signer ?? 'a reviewer'}`;
@@ -264,7 +292,8 @@ export async function changeHead(db: Queryable, projectId: string, changeId: str
          FROM runs WHERE project_id = $1 AND change_id = $2
      ),
      ${changeDecisionCtes('src')}
-     SELECT h.code AS sha, g.service, g.stage, g.state, g.held, false AS missing, g.last_id, g.outcome, g.approval,
+     SELECT h.code AS sha, g.kind, g.service, g.stage, g.state, g.held, g.verify_held, false AS missing, g.last_id,
+            g.outcome, g.approval,
             g.last_seq, coalesce(r.summary, '') AS summary,
             (SELECT u.name FROM approvals a JOIN users u ON u.id = a.user_id
               WHERE a.run_id = g.last_id ORDER BY a.at DESC, a.id DESC LIMIT 1) AS signer,
@@ -272,7 +301,7 @@ export async function changeHead(db: Queryable, projectId: string, changeId: str
               WHERE rr.seq = g.rejected_seq ORDER BY a.at DESC, a.id DESC LIMIT 1) AS rejected_by
        FROM heads h JOIN grp_state g ON g.subject = h.change_id JOIN runs r ON r.id = g.last_id
      UNION ALL
-     SELECT h.code, m.service, m.stage, 'pending', false, true, NULL, NULL, NULL, NULL, '', NULL, NULL
+     SELECT h.code, 'decision', m.service, m.stage, 'pending', false, false, true, NULL, NULL, NULL, NULL, '', NULL, NULL
        FROM heads h JOIN missing m ON m.subject = h.change_id
       ORDER BY last_seq DESC NULLS LAST, service, stage`,
     [projectId, changeId],
@@ -280,6 +309,7 @@ export async function changeHead(db: Queryable, projectId: string, changeId: str
   if (rows.length === 0) return null;
   const STATES: Record<string, HeadGroupState> = { success: 'clear', pending: 'waiting', failure: 'blocked' };
   const groups = rows.map((g) => ({
+    kind: g.kind as 'decision' | 'verification',
     service: g.service === '' ? null : (g.service as string),
     stage: g.stage as string,
     state: g.missing ? ('missing' as const) : STATES[g.state as string],
@@ -291,7 +321,7 @@ export async function changeHead(db: Queryable, projectId: string, changeId: str
   return {
     sha: rows[0].sha,
     groups,
-    acknowledgeable: missing && othersClear && groups.some((g) => g.runId !== null),
+    acknowledgeable: missing && othersClear && groups.some((g) => g.kind === 'decision' && g.runId !== null),
   };
 }
 

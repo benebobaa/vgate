@@ -19,6 +19,8 @@ export const BUNDLE_KINDS = [
   'migrations',
   'smoke',
   'canary',
+  'verification',
+  'reproduction',
   'manual',
   'other',
 ] as const;
@@ -100,6 +102,8 @@ export interface BundleManifest {
    * `revert` marks a change that undoes an earlier one.
    */
   change?: { id: string; revert?: boolean };
+  /** The agent job this evidence answers (docs/agents.md): the server checks the job is claimed by the pushing runner. */
+  job?: { id: string };
   /**
    * What producing this evidence cost, when an agent did the work (a runner's claim, summed per change into cost per
    * accepted change). Absent: not measured, never zero.
@@ -212,6 +216,12 @@ export function validateManifest(value: unknown): string[] {
       add('change.id must match pr-<n>, mr-<n> or branch-<slug>-<hash> (see changeIdOf)');
     else if (change.revert !== undefined && typeof change.revert !== 'boolean') add('change.revert must be a boolean');
   }
+  const job = m.job as Record<string, unknown> | undefined;
+  if (
+    job !== undefined &&
+    (typeof job !== 'object' || job === null || typeof job.id !== 'string' || !UUID.test(job.id))
+  )
+    add('job.id must be a UUID');
   const cost = m.cost as Record<string, unknown> | undefined;
   if (cost !== undefined) {
     if (typeof cost !== 'object' || cost === null) add('cost must be an object');

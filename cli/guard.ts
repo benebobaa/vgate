@@ -24,6 +24,7 @@ import { QUARANTINE_FILE, quarantineGuardRule } from '../packages/verification/f
 import { formalGuardRule, formalModelRule, type FormalSpecConfig } from '../packages/verification/formal.ts';
 import { writeSignedOrPlainJson } from '../packages/verification/signing.ts';
 import { treeState, type TreeState } from './commit.ts';
+import { withoutJudgeSecrets } from '../packages/verification/secrets.ts';
 import { CLI, EXIT, UsageError, type Result } from './output.ts';
 
 export const GUARD_FILE = 'reports/guard.json';
@@ -868,13 +869,33 @@ export function uiConfigRule(file: string, base: string | undefined, head: strin
 // ---------------------------------------------------------------------------------------------------------------
 // Gathering the files
 
-export function git(cwd: string, args: string[]): { code: number | null; out: string; err: string } {
+export function git(
+  cwd: string,
+  args: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): { code: number | null; out: string; err: string } {
   // Paths as they are: git would otherwise print `apps/ü.go` as `"apps/\303\274.go"`, which no glob or prefix matches.
-  const run = spawnSync('git', ['-c', 'core.quotePath=false', ...args], {
-    cwd,
-    encoding: 'utf8',
-    maxBuffer: 64 * 1024 * 1024,
-  });
+  // Never run repository hooks, fsmonitor, or ext:: helpers, and strip judge secrets from git's environment.
+  const run = spawnSync(
+    'git',
+    [
+      '-c',
+      'core.hooksPath=/dev/null',
+      '-c',
+      'core.fsmonitor=',
+      '-c',
+      'protocol.ext.allow=never',
+      '-c',
+      'core.quotePath=false',
+      ...args,
+    ],
+    {
+      cwd,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+      env: { ...withoutJudgeSecrets(env), GIT_TERMINAL_PROMPT: '0' },
+    },
+  );
   return { code: run.status, out: run.stdout ?? '', err: run.stderr ?? '' };
 }
 

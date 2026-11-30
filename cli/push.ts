@@ -29,6 +29,7 @@ import { summarise, type Verdict } from './gate.ts';
 import { git } from './guard.ts';
 import { CLI, EXIT, UsageError, type Result } from './output.ts';
 import {
+  AbortedError,
   API_PREFIX,
   BodyError,
   DEFAULT_RETRY,
@@ -76,6 +77,9 @@ const DOCUMENTS: Record<string, { kind: BundleKind; schema: string }> = {
   'mutation.json': { kind: 'mutation', schema: 'vgate.mutation/1' },
   'migrations.json': { kind: 'migrations', schema: 'vgate.migrations/1' },
   'canary.json': { kind: 'canary', schema: 'vgate.canary/1' },
+  // An agent runner's own documents (docs/agents.md): written by the runner after its deterministic re-check.
+  'verification.json': { kind: 'verification', schema: 'vgate.verification/1' },
+  'reproduction.json': { kind: 'reproduction', schema: 'vgate.reproduction/1' },
 };
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
@@ -138,7 +142,7 @@ interface FileEntry {
 }
 
 /** The directories (directly under the reports directory) that hold the artifacts vgate's commands write. */
-const ARTIFACT_DIRS = ['junit', 'test-results', 'gate', 'ui', 'coverage', 'smoke'];
+const ARTIFACT_DIRS = ['junit', 'test-results', 'gate', 'ui', 'coverage', 'smoke', 'agent'];
 
 /** Companion files vgate writes beside a document. */
 const COMPANIONS = ['decision.md', 'resources.md'];
@@ -385,6 +389,17 @@ function artifactsOf(
       break;
     case 'resources':
       add(named('resources.md'), 'report');
+      break;
+    case 'verification':
+    case 'reproduction':
+      // What an agent runner wrote (cli/runner-serve.ts): the agent's tests as reports, its transcript and the
+      // runner's own test logs as logs, and the JUnit and Playwright output of the runner's re-check.
+      add(under('agent'), (f) =>
+        /\.(log|txt)$/i.test(f.rel) ? 'log' : /\.xml$/i.test(f.rel) && f.rel.includes('/junit/') ? 'junit' : 'report',
+      );
+      add(directly('junit', /\.xml$/i).filter(fresh), 'junit');
+      add(under('test-results').filter(fresh), (f) => testResultKind(f.rel));
+      add(directly('gate', /\.log$/i).filter(fresh), 'log');
       break;
     default:
       break;
@@ -697,6 +712,11 @@ function commitOf(
     return { sha: fullSha(cwd, str(tree.sha)), dirty: tree.dirty === true, ...branch };
   if (kind === 'decision' && str(payload.head))
     return { sha: fullSha(cwd, str(payload.head)), dirty: false, ...branch };
+  // An agent runner's documents name the commit they judged: the pull request's head, or the reproduction's commit.
+  if (kind === 'verification' && str(payload.headSha))
+    return { sha: fullSha(cwd, str(payload.headSha)), dirty: false, ...branch };
+  if (kind === 'reproduction' && str(payload.commitSha))
+    return { sha: fullSha(cwd, str(payload.commitSha)), dirty: false, ...branch };
   return { sha: fullSha(cwd, ci.sha), dirty: false, ...branch };
 }
 
@@ -705,6 +725,15 @@ function commitOf(
  * only some steps is never `passed` (it says nothing about the others): a person looks. Exported for scripts/dogfood.ts.
  */
 export function outcomeFor(kind: BundleKind, payload: Record<string, unknown>): Outcome {
+  // An agent runner's documents (docs/agents.md "Evidence documents"): a FAIL blocks only when a test the runner re-ran
+  // backs it; a reproduction is for a person to look at, never a verdict on a change.
+  if (kind === 'verification') {
+    const word = (typeof payload.verdict === 'string' ? payload.verdict : '').toUpperCase();
+    if (word === 'PASS') return 'passed';
+    return word === 'FAIL' && payload.evidenceBacked === true ? 'failed' : 'attention';
+  }
+  if (kind === 'reproduction')
+    return payload.reproduced === false && payload.result === 'pass' ? 'neutral' : 'attention';
   const outcome = outcomeOf(verdictOf(kind, payload));
   return kind === 'gate' && payload.complete === false && outcome === 'passed' ? 'attention' : outcome;
 }
@@ -930,6 +959,9 @@ export function summaryOf(kind: BundleKind, payload: Record<string, unknown>): s
       }
       case 'canary':
         return `CANARY ${verdict.toUpperCase()} ${service}/${String(payload.environment)}${str(payload.unknown) ? `: ${String(payload.unknown)}` : ''}`;
+      case 'verification':
+      case 'reproduction':
+        return str(payload.summary) ?? `${kind.toUpperCase()} ${verdict}`;
       default:
         return `${kind} ${verdict}`;
     }
@@ -942,6 +974,11 @@ function titleOf(kind: BundleKind, payload: Record<string, unknown>): string {
   const service = str(payload.service);
   const env = str(payload.environment);
   if (kind === 'decision') return `decision vs ${str(payload.base) ?? 'base'}`;
+  if (kind === 'verification' || kind === 'reproduction') {
+    const agent = payload.agent as Record<string, unknown> | undefined;
+    const by = agent && str(agent.harness) ? ` by ${String(agent.harness)}` : '';
+    return `agent ${kind}${by}`;
+  }
   if (kind === 'guard' && service === '_repo') return `guard repository vs ${str(payload.base) ?? 'base'}`;
   return [kind, service && env ? `${service}/${env}` : service].filter(Boolean).join(' ');
 }
@@ -1096,9 +1133,14 @@ function check(response: HttpResponse, step: string, ok: number[]): HttpResponse
   throw new Refused(why, response.status >= 500 || response.status === 429 ? EXIT.notReady : EXIT.failed);
 }
 
-async function call(fn: () => Promise<HttpResponse>, retry: RetryPolicy, server: string): Promise<HttpResponse> {
+async function call(
+  fn: () => Promise<HttpResponse>,
+  retry: RetryPolicy,
+  server: string,
+  signal?: AbortSignal,
+): Promise<HttpResponse> {
   try {
-    return await withRetry(fn, retry);
+    return await withRetry(fn, retry, undefined, signal);
   } catch (error) {
     if (error instanceof NetworkError)
       throw new Refused(`the server at ${server} cannot be reached: ${error.message}`, EXIT.notReady);
@@ -1124,13 +1166,21 @@ async function pool<T>(items: T[], limit: number, work: (item: T) => Promise<voi
   if (failure !== undefined) throw failure;
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const reason: unknown = signal.reason;
+  throw new AbortedError(reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : 'aborted');
+}
+
 export async function upload(
   reportsDir: string,
   prepared: Prepared,
   credentials: RunnerCredentials,
   retry: RetryPolicy,
   env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
 ): Promise<{ runId: string; uploaded: number }> {
+  throwIfAborted(signal);
   const { manifest } = prepared;
   const api = `${credentials.server}${API_PREFIX}`;
   const oidc = ciOidcClaims(env);
@@ -1154,9 +1204,11 @@ export async function upload(
           ...signedRequestHeaders('POST', `${API_PREFIX}/bundles`, credentials, new Date(), bodySha256),
         },
         body,
+        signal,
       }),
     retry,
     credentials.server,
+    signal,
   );
   if (posted.status === 409)
     throw new Refused(
@@ -1180,6 +1232,7 @@ export async function upload(
   const pathOf = (sha: string) =>
     printable([...manifest.documents, ...manifest.artifacts].find((f) => f.sha256 === sha)?.path ?? sha);
   await pool(missing, 4, async (sha) => {
+    throwIfAborted(signal);
     const abs = prepared.blobs.get(sha)!;
     const size = sizes.get(sha)!;
     // Opened once, inside the reports directory; every attempt streams the same descriptor from its start and checks
@@ -1199,9 +1252,11 @@ export async function upload(
               headers: { 'content-type': 'application/octet-stream', 'content-length': String(size) },
               stream: () => verifiedStream(fd, size, sha),
               timeoutMs: 120_000,
+              signal,
             }),
           retry,
           credentials.server,
+          signal,
         ),
         `the server refused ${pathOf(sha)}`,
         [200, 201, 204],
@@ -1214,11 +1269,13 @@ export async function upload(
     }
   });
 
+  throwIfAborted(signal);
   const done = check(
     await call(
-      () => httpRequest(`${api}/bundles/${manifest.id}/complete`, { method: 'POST' }),
+      () => httpRequest(`${api}/bundles/${manifest.id}/complete`, { method: 'POST', signal }),
       retry,
       credentials.server,
+      signal,
     ),
     'the server refused to complete the bundle',
     [200, 201],
@@ -1248,14 +1305,29 @@ export interface PushOptions {
   cost?: { usd?: string; inputTokens?: string; outputTokens?: string; agent?: string };
   /** --reports: push from this directory (a downloaded CI artifact) instead of the project's reports directory. */
   reports?: string;
+  /** --job: the agent job (a UUID) this evidence answers; the server checks the job is claimed by this runner. */
+  job?: string;
+  /**
+   * Programmatic (an agent runner, cli/runner-serve.ts): the pull request the evidence is about, instead of the CI's
+   * variables, and the checkout to resolve commits in.
+   */
+  pullRequest?: { number: number; headSha?: string; url?: string };
+  cwd?: string;
+  /** Programmatic: where the evidence comes from, instead of the CI's variables (an agent runner is no CI job). */
+  ci?: CiContext;
+  /** Programmatic: credentials already loaded (an agent runner holds them for its whole life). */
+  credentials?: LoadedCredentials;
   dryRun: boolean;
   allowInsecureHttp?: boolean;
   env?: NodeJS.ProcessEnv;
   configDir?: string;
   retry?: RetryPolicy;
+  /** Programmatic: aborts upload before completing the bundle when the caller stops. */
+  signal?: AbortSignal;
 }
 
 const SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const JOB_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STAGE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const SHOWN_FILES = 30;
 
@@ -1325,8 +1397,11 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
     ['--server', options.server],
     ['--change', options.change],
     ['--reports', options.reports],
+    ['--job', options.job],
   ] as const)
     if (value === '') throw new UsageError(`${flag} needs a value`);
+  if (options.job !== undefined && !JOB_ID.test(options.job))
+    throw new UsageError(`--job must be the agent job's id (a UUID), not ${JSON.stringify(options.job)}`);
   if (options.change !== undefined && !CHANGE_ID.test(options.change))
     throw new UsageError(
       `--change must be pr-<n>, mr-<n> or branch-<slug>-<8 hex>, not ${JSON.stringify(options.change)}`,
@@ -1357,9 +1432,9 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
   });
 
   // Credentials: required to push, optional for a dry run (which only borrows the enrolled project's slug).
-  let loaded: LoadedCredentials | undefined;
+  let loaded: LoadedCredentials | undefined = options.credentials;
   try {
-    loaded = loadCredentials({
+    loaded ??= loadCredentials({
       server: options.server,
       env,
       configDir: options.configDir,
@@ -1399,8 +1474,9 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
       text: collected.skipped.map((s) => `skipped: ${s}`),
     };
 
-  const cwd = project?.root ?? process.cwd();
-  const ci = ciContext(env, cwd);
+  const cwd = options.cwd ?? project?.root ?? process.cwd();
+  const ci = options.ci ?? ciContext(env, cwd);
+  if (options.pullRequest) ci.pullRequest = options.pullRequest;
   const change = changeContext(ci, env, cwd, options.change);
   // A dry run without a known project still shows every manifest; the slug is filled in at push time.
   const ctx: BundleContext = {
@@ -1413,10 +1489,16 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
   };
   const prepared: Prepared[] = [];
   for (const candidate of collected.candidates) prepared.push(await prepare(reportsDir, candidate, ctx));
+  if (options.job !== undefined)
+    for (const p of prepared) {
+      p.manifest.job = { id: options.job.toLowerCase() };
+      p.problems = validateManifest(p.manifest);
+    }
   // The cost is the change's, not each document's: it goes on one bundle of the push (the decision's when there is
   // one, else the gate's, else the first), so summing per change counts it once per push.
   if (cost) {
     const carrier =
+      prepared.find((p) => p.manifest.kind === 'verification' || p.manifest.kind === 'reproduction') ??
       prepared.find((p) => p.manifest.kind === 'decision') ??
       prepared.find((p) => p.manifest.kind === 'gate') ??
       prepared[0];
@@ -1445,6 +1527,18 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
 
   const credentials = loaded!.credentials;
   const retry = options.retry ?? DEFAULT_RETRY;
+  if (options.signal?.aborted) {
+    const reason: unknown = options.signal.reason;
+    const msg = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : 'aborted';
+    return fail(EXIT.failed, `Push aborted: ${printable(msg)}`, {
+      server: credentials.server,
+      project: projectSlug ?? null,
+      stage,
+      reportsDir,
+      bundles: [],
+      skipped: collected.skipped,
+    });
+  }
   // Credentials from the environment carry no project: the server knows the runner's.
   if (!projectSlug) {
     let self: HttpResponse;
@@ -1475,17 +1569,26 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
   const results: PushedBundle[] = [];
   let exitCode: number = EXIT.ok;
   for (const p of prepared) {
+    if (options.signal?.aborted) {
+      exitCode = Math.max(exitCode, EXIT.failed);
+      break;
+    }
     if (p.problems.length > 0) {
       results.push(summaryOfBundle(p, { error: `refused before sending: ${p.problems.join('; ')}` }));
       exitCode = Math.max(exitCode, EXIT.failed);
       continue;
     }
     try {
-      const { runId, uploaded } = await upload(reportsDir, p, credentials, retry, env);
+      const { runId, uploaded } = await upload(reportsDir, p, credentials, retry, env, options.signal);
       results.push(
         summaryOfBundle(p, { runId, uploaded, url: `${credentials.server}/projects/${projectSlug}/runs/${runId}` }),
       );
     } catch (error) {
+      if (error instanceof AbortedError || options.signal?.aborted) {
+        results.push(summaryOfBundle(p, { error: `aborted: ${(error as Error).message}` }));
+        exitCode = Math.max(exitCode, EXIT.failed);
+        break;
+      }
       // Anything but the server's own answer (a file that vanished or changed since it was hashed) fails this bundle.
       const code = error instanceof Refused ? error.exitCode : EXIT.failed;
       results.push(summaryOfBundle(p, { error: (error as Error).message }));
@@ -1507,9 +1610,11 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
     ...collected.skipped.map((s) => `skipped: ${s}`),
   ];
   const summary =
-    failed.length === 0
-      ? `Pushed ${pushed.length} bundle${pushed.length === 1 ? '' : 's'} to ${credentials.server} (project ${projectSlug}, stage ${stage})`
-      : `${failed.length} of ${prepared.length} bundle${prepared.length === 1 ? '' : 's'} not pushed${notTried > 0 ? ` (${notTried} not tried)` : ''}: ${printable(failed[0].title)}: ${failed[0].error}`;
+    failed.length > 0
+      ? `${failed.length} of ${prepared.length} bundle${prepared.length === 1 ? '' : 's'} not pushed${notTried > 0 ? ` (${notTried} not tried)` : ''}: ${printable(failed[0].title)}: ${failed[0].error}`
+      : options.signal?.aborted
+        ? `Push aborted (${notTried} bundle${notTried === 1 ? '' : 's'} not tried)`
+        : `Pushed ${pushed.length} bundle${pushed.length === 1 ? '' : 's'} to ${credentials.server} (project ${projectSlug}, stage ${stage})`;
   return {
     command: 'push',
     ok: exitCode === EXIT.ok,

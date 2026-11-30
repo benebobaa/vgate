@@ -12,6 +12,8 @@ import { useI18n } from '../i18n/index.tsx';
 import { INTL_TAG } from '../i18n/locale.ts';
 import { costView, duration, hasActivity, ratio, usd } from '../lib/kpis.ts';
 import { TrendChart } from '../components/TrendChart.tsx';
+import { Icon } from '../components/Icon.tsx';
+import { SpendBar, useAgentPolicy } from './agents/parts.tsx';
 
 const WINDOWS = [7, 30, 90] as const;
 
@@ -166,6 +168,32 @@ function ChangeTrends({ kpis }: { kpis: Kpis }) {
   );
 }
 
+/** Today's agent spend against the daily cap, beside the cost KPI: only when the project lets agents work. */
+function AgentSpend({ slug }: { slug: string }) {
+  const { t } = useI18n();
+  const policy = useAgentPolicy(slug);
+  const p = policy.data;
+  if (!p?.enabled) return null;
+  return (
+    <div className={`agent-spend${p.stopped ? ' agent-spend--stopped' : ''}`}>
+      <span className="agent-spend__label">
+        <Icon name="agent" size={15} />
+        {t.overview.agentSpend}
+      </span>
+      <SpendBar spent={p.spentTodayUsd} limit={p.dailyUsdCap} compact />
+      {p.stopped && (
+        <span className="agent-spend__stopped">
+          <Icon name="stop" size={14} />
+          {t.overview.agentSpendStopped}
+        </span>
+      )}
+      <Link className="link agent-spend__link" to={`/p/${slug}/agents`}>
+        {t.overview.agentSpendOpen}
+      </Link>
+    </div>
+  );
+}
+
 function newestFirst(a: RunSummary, b: RunSummary) {
   return b.receivedAt.localeCompare(a.receivedAt);
 }
@@ -297,6 +325,7 @@ export function ProjectOverview() {
             ) : (
               <ChangeKpis kpis={kpis.data} />
             )}
+            <AgentSpend slug={slug} />
           </section>
           {kpis.isSuccess && hasActivity(kpis.data.weekly) && <ChangeTrends kpis={kpis.data} />}
           <section className="overview-block" aria-labelledby="evidence-title">

@@ -11,7 +11,7 @@ servicesDir: services
 # treats removing a spec, a covered file, an invariant or a mutation as weakening, and the model files as judge files.
 formal:
   - id: bundle-proof-per-project
-    syncHash: sha256:c205823700bdf9bf7e9e70736b2c1b3356b0a7e5721072e32b0522bd9c16c2b0
+    syncHash: sha256:06357e8275ad123916bfe09f6476bc2c3ea0217bb83063a32ddd6a8014cd6534
     engine: tla+
     specFile: formal/BundleProtocol.tla
     configFile: formal/BundleProtocol.cfg
@@ -29,7 +29,7 @@ formal:
       replace: 'Proven(b, x) == Received(b, x) \/ x \in RunFiles(owner[b]) \/ x \in blobRows'
     timeoutMs: 300000
   - id: bundle-receipt-per-project
-    syncHash: sha256:c205823700bdf9bf7e9e70736b2c1b3356b0a7e5721072e32b0522bd9c16c2b0
+    syncHash: sha256:06357e8275ad123916bfe09f6476bc2c3ea0217bb83063a32ddd6a8014cd6534
     engine: tla+
     specFile: formal/BundleProtocol.tla
     configFile: formal/BundleProtocol.cfg
@@ -43,7 +43,7 @@ formal:
       replace: 'Receipt(b, x, p) == IF x \in Listed(b) THEN'
     timeoutMs: 300000
   - id: bundle-gc-commit-order
-    syncHash: sha256:c205823700bdf9bf7e9e70736b2c1b3356b0a7e5721072e32b0522bd9c16c2b0
+    syncHash: sha256:06357e8275ad123916bfe09f6476bc2c3ea0217bb83063a32ddd6a8014cd6534
     engine: tla+
     specFile: formal/BundleProtocol.tla
     configFile: formal/BundleProtocol.cfg
@@ -57,7 +57,7 @@ formal:
       replace: '/\ objects'' = objects \ victims'
     timeoutMs: 300000
   - id: bundle-upload-object-recheck
-    syncHash: sha256:c205823700bdf9bf7e9e70736b2c1b3356b0a7e5721072e32b0522bd9c16c2b0
+    syncHash: sha256:06357e8275ad123916bfe09f6476bc2c3ea0217bb83063a32ddd6a8014cd6534
     engine: tla+
     specFile: formal/BundleProtocol.tla
     configFile: formal/BundleProtocol.cfg
@@ -71,7 +71,7 @@ formal:
       replace: '/\ IF TRUE'
     timeoutMs: 300000
   - id: bundle-stale-receipt
-    syncHash: sha256:c205823700bdf9bf7e9e70736b2c1b3356b0a7e5721072e32b0522bd9c16c2b0
+    syncHash: sha256:06357e8275ad123916bfe09f6476bc2c3ea0217bb83063a32ddd6a8014cd6534
     engine: tla+
     specFile: formal/BundleProtocol.tla
     configFile: formal/BundleProtocol.cfg

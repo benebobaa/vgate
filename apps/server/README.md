@@ -81,6 +81,8 @@ notification worker, and exits.
 | `VGATE_BODY_TIMEOUT_MS`         | `10000`                   | The deadline for a JSON body to arrive (scaled up to 3x for manifests); past it 408                                                                                             |
 | `VGATE_IDLE_TIMEOUT_S`          | `60`                      | Bun's idle timeout per connection; blob uploads and completions opt out and keep their own deadlines                                                                            |
 | `VGATE_GC_INTERVAL_MS`          | `900000`                  | How often abandoned bundles, unreferenced blobs and expired sessions are cleaned up                                                                                             |
+| `VGATE_AGENT_AUDIT_INTERVAL_MS` | `3600000`                 | How often the agent audit runs (also at startup): expired job leases, silent runners, finished jobs whose evidence no longer resolves (docs/agents.md)                          |
+| `VGATE_AGENT_LEASE_SECONDS`     | `120`                     | How long a runner's claim on an agent job lasts without a heartbeat, in seconds (30 to 3600; longer for runners on slow CI)                                                     |
 | `VGATE_MIGRATIONS_DIR`          | next to the bundle        | Where the SQL migrations are                                                                                                                                                    |
 | `VGATE_LOG_LEVEL`               | `info`                    | `debug` also logs health probes                                                                                                                                                 |
 

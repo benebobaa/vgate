@@ -38,6 +38,10 @@ export function SignOff({ run, me, role }: { run: RunDetail; me: Me; role: Proje
   const [comment, setComment] = useState('');
   const [touched, setTouched] = useState(false);
   const blocked = signOffBlock(me, role, run, t);
+  // Approving a failed agent verification overrules the agent's finding: a QA lead or admin only, with a comment (the
+  // server enforces the same, docs/agents.md).
+  const overrule = run.kind === 'verification' && run.outcome === 'failed';
+  const mayOverrule = role === 'qa_lead' || role === 'admin';
   const history = [...run.approvals].sort((a, b) => b.at.localeCompare(a.at));
 
   const record = useMutation({
@@ -53,7 +57,8 @@ export function SignOff({ run, me, role }: { run: RunDetail; me: Me; role: Proje
     },
   });
 
-  const needComment = decision === 'reject' && !comment.trim();
+  const commentRequired = decision === 'reject' || (overrule && decision === 'approve');
+  const needComment = commentRequired && !comment.trim();
   const submit = (event: FormEvent) => {
     event.preventDefault();
     setTouched(true);
@@ -75,8 +80,9 @@ export function SignOff({ run, me, role }: { run: RunDetail; me: Me; role: Proje
       ) : (
         <form onSubmit={submit} className="stack">
           {run.origin.type === 'manual' && <Notice tone="manual">{t.signoff.manualWarning}</Notice>}
+          {overrule && !mayOverrule && <Notice tone="attention">{t.signoff.overruleRole}</Notice>}
           {run.outcome === 'failed' && decision === 'approve' && (
-            <Notice tone="attention">{t.signoff.failedWarning}</Notice>
+            <Notice tone="attention">{overrule ? t.signoff.overruleWarning : t.signoff.failedWarning}</Notice>
           )}
           <div className="decide" role="radiogroup" aria-label={t.signoff.title}>
             <button
@@ -84,6 +90,7 @@ export function SignOff({ run, me, role }: { run: RunDetail; me: Me; role: Proje
               role="radio"
               aria-checked={decision === 'approve'}
               className="decide__opt decide__opt--approve"
+              disabled={overrule && !mayOverrule}
               onClick={() => setDecision('approve')}
             >
               <Icon name="check" size={18} />
@@ -105,8 +112,14 @@ export function SignOff({ run, me, role }: { run: RunDetail; me: Me; role: Proje
               <Field
                 label={t.signoff.comment}
                 hint={t.signoff.commentHint}
-                optional={decision === 'approve'}
-                error={touched && needComment ? t.signoff.commentRequired : null}
+                optional={!commentRequired}
+                error={
+                  touched && needComment
+                    ? decision === 'approve'
+                      ? t.signoff.overruleCommentRequired
+                      : t.signoff.commentRequired
+                    : null
+                }
               >
                 {(props) => (
                   <Textarea

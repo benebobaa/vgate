@@ -44,6 +44,13 @@ export const PERMISSIONS = {
   'incidents.manage': ['admin', 'qa_lead', 'engineer'],
   'integrations.view': ['admin', 'qa_lead'],
   'integrations.manage': ['admin'],
+  'agents.view': ['admin', 'qa_lead', 'engineer', 'stakeholder'],
+  /** Queue and cancel agent jobs. */
+  'agents.run': ['admin', 'qa_lead', 'engineer'],
+  /** Set the agent policy (budgets, daily cap, automatic triggers). */
+  'agents.manage': ['admin'],
+  /** The stop switch (and lifting it), with a reason. */
+  'agents.stop': ['admin', 'qa_lead'],
 } as const satisfies Record<string, readonly ProjectRole[]>;
 
 export type Permission = keyof typeof PERMISSIONS;

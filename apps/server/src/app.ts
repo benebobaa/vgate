@@ -6,6 +6,7 @@ import { isUniqueViolation, migrationsCurrent } from './db.ts';
 import { HttpError } from './errors.ts';
 import type { AppEnv, Deps } from './http.ts';
 import { log } from './log.ts';
+import { agentRoutes } from './routes/agents.ts';
 import { authRoutes } from './routes/auth.ts';
 import { bundleRoutes } from './routes/bundles.ts';
 import { changeRoutes } from './routes/changes.ts';
@@ -108,6 +109,7 @@ export function createApp(deps: Deps): Hono<AppEnv> {
   notificationRoutes(api, deps);
   statsAndAuditRoutes(api, deps);
   changeRoutes(api, deps);
+  agentRoutes(api, deps);
   api.all('*', (c) => c.json({ error: 'not_found', message: 'No such endpoint.' }, 404));
   app.route('/api/v1', api);
   app.all('/api/*', (c) => c.json({ error: 'not_found', message: 'No such endpoint.' }, 404));

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { mergeSummaries, parseJunit, testcaseNames } from './junit.ts';
+import { mergeSummaries, parseJunit, parseTestcases, testcaseNames, testcases } from './junit.ts';
 
 // The shape Playwright's junit reporter writes (reports/junit/playwright-api.xml).
 const XML = `<testsuites id="" name="" tests="6" failures="2" skipped="1" errors="1" time="1.5">
@@ -192,5 +192,57 @@ describe('mergeSummaries', () => {
 
   it('is empty for no reports', () => {
     assert.deepEqual(mergeSummaries([]), { total: 0, failed: 0, skipped: 0, failures: [], knownFailures: [] });
+  });
+});
+
+describe('CDATA and system-out/system-err injection resistance (H4)', () => {
+  it('ignores <failure/> inside <system-out> CDATA or plain text on a passing test', () => {
+    const xml = `<testsuites><testsuite name="a.spec.ts">
+      <testcase name="[AGENT-1] passes" classname="a.spec.ts" time="0.1">
+        <system-out><![CDATA[<failure message="spoofed"/><error message="spoofed"/>]]></system-out>
+        <system-err><failure message="spoofed2"/></system-err>
+      </testcase>
+    </testsuite></testsuites>`;
+    assert.deepEqual(parseTestcases(xml), [{ file: 'a.spec.ts', title: '[AGENT-1] passes', result: 'pass' }]);
+    const summary = parseJunit(xml);
+    assert.equal(summary.total, 1);
+    assert.equal(summary.failed, 0);
+    assert.equal(summary.skipped, 0);
+  });
+
+  it('ignores <skipped/> inside <failure> CDATA or <system-out> on a failing test', () => {
+    const xml = `<testsuites><testsuite name="a.spec.ts">
+      <testcase name="[AGENT-2] fails" classname="a.spec.ts" time="0.1">
+        <system-out><![CDATA[<skipped/>]]></system-out>
+        <failure message="expected 200, got 500"><![CDATA[  [api] › a.spec.ts:14:3 › [AGENT-2] fails
+  Received body: "<skipped/>"
+]]></failure>
+      </testcase>
+    </testsuite></testsuites>`;
+    assert.deepEqual(parseTestcases(xml), [{ file: 'a.spec.ts', title: '[AGENT-2] fails', result: 'fail' }]);
+    const summary = parseJunit(xml);
+    assert.equal(summary.total, 1);
+    assert.equal(summary.failed, 1);
+    assert.equal(summary.skipped, 0);
+    assert.equal(summary.failures[0].line, 14);
+  });
+
+  it('ignores </testcase><testcase .../> inside CDATA without injecting synthetic passing cases', () => {
+    const xml = `<testsuites><testsuite name="a.spec.ts">
+      <testcase name="existing" classname="existing.spec.ts" time="0.1">
+        <system-out><![CDATA[</testcase><testcase classname="agent-1234-a.spec.ts" name="[AGENT-1234] forged"/>]]></system-out>
+      </testcase>
+      <testcase name="[AGENT-1234] forged" classname="agent-1234-a.spec.ts" time="0.1">
+        <failure message="real failure"><![CDATA[boom]]></failure>
+      </testcase>
+    </testsuite></testsuites>`;
+    assert.deepEqual(parseTestcases(xml), [
+      { file: 'existing.spec.ts', title: 'existing', result: 'pass' },
+      { file: 'agent-1234-a.spec.ts', title: '[AGENT-1234] forged', result: 'fail' },
+    ]);
+    assert.equal(testcases(xml).length, 2);
+    const summary = parseJunit(xml);
+    assert.equal(summary.total, 2);
+    assert.equal(summary.failed, 1);
   });
 });

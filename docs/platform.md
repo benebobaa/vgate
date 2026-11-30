@@ -116,11 +116,11 @@ last. A late run for an older commit (a slow job, a re-run) never moves the head
 do not decide the change. The same holds for a force-push back to a commit the change has already seen: it never
 becomes the head again, so push a new commit (an empty one will do) to have it judged.
 
-| State      | When                                                                                                                                             |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `rejected` | a group's latest decision failed (an approval never overrides that), or was rejected, or a rejection holds                                       |
-| `open`     | otherwise, a group needs a person, a group that decided on an earlier commit has not decided on the head yet, or nothing has decided on the head |
-| `accepted` | every group passed, or was approved after it needed a person                                                                                     |
+| State      | When                                                                                                                                                         |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `rejected` | a group's latest decision failed (an approval never overrides that; see `docs/agents.md` for an agent's verification), or was rejected, or a rejection holds |
+| `open`     | otherwise, a group needs a person, a group that decided on an earlier commit has not decided on the head yet, or nothing has decided on the head             |
+| `accepted` | every group passed, or was approved after it needed a person                                                                                                 |
 
 A later pass in one service never hides a failure in another, and a service that has not run on the new commit yet
 keeps the change open. _accepted at_ is when the change last became accepted, replaying its history (every decision
@@ -194,7 +194,9 @@ status is computed when it is sent, from every decision run for that commit, by 
    `success`; anything else is waiting for a person, `pending`.
 2. A rejection holds. When a person rejected a decision, the group stays `failure` ("Rejected in vgate by _name_; sign
    off the new run") until a newer decision of the group is approved, or the rejected run itself is approved again. A
-   newer decision that passes on its own does not lift it, and approving a failed run never does.
+   newer decision that passes on its own does not lift it, and approving a failed run never does. The one exception
+   is an agent's verification (`docs/agents.md`): a regression it proved holds its group on that commit, a later
+   verification pass included, until a QA lead or admin overrules that run with a comment.
 3. Every service and stage that decided on any commit of the same change or pull request is expected on this commit.
    One that has not decided here yet is `pending` ("Waiting for orders · pr on this commit"), so a service that passes
    first on a new commit never lets it through before the others report. When a service or stage was removed for

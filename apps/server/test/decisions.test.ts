@@ -1,7 +1,7 @@
 /**
  * The shared decision rule (src/decisions.ts), the one SQL the GitHub status, a change's state, its acceptance time and
- * the KPIs all read: named cases, the review's probes, then random histories replayed event by event against a plain
- * statement of the rule (docs/platform.md).
+ * the KPIs all read: named cases, the review's probes, agents' verification runs (docs/agents.md), then random histories
+ * replayed event by event against a plain statement of the rule (docs/platform.md).
  */
 import assert from 'node:assert/strict';
 import { afterAll as after, beforeAll as before, describe, test } from 'bun:test';
@@ -19,7 +19,7 @@ interface Sign {
 /** One run of a change, in completion order (seq); times are whole seconds after an epoch. */
 interface Run {
   code: string;
-  kind?: 'decision' | 'gate';
+  kind?: 'decision' | 'gate' | 'verification' | 'reproduction';
   service?: string | null;
   stage?: string;
   outcome?: Outcome;
@@ -37,37 +37,51 @@ const approvalAt = (r: Run, t: number): Approval => {
   return last ? (last.d === 'approve' ? 'approved' : 'rejected') : 'none';
 };
 
-/** The rule, as docs/platform.md states it, for a change's head `head` at the moment just before `t`. */
+const kindOf = (r: Run) => r.kind ?? 'decision';
+
+/**
+ * The rule, as docs/platform.md and docs/agents.md state it, for a change's head `head` at the moment just before `t`.
+ * Decision and verification runs are judged, each kind its own groups; only decisions are expected on a new head, and
+ * a head with no decision group (present or missing) waits.
+ */
 function stateAt(runs: Run[], head: string, t: number): State | 'none' {
   const arrived = runs.map((r, i) => ({ r, seq: i + 1 })).filter((x) => x.r.at < t);
-  const decisions = arrived.filter((x) => (x.r.kind ?? 'decision') === 'decision');
-  const key = (r: Run) => `${r.service ?? ''}|${r.stage ?? 'pr'}`;
-  const onHead = decisions.filter((x) => x.r.code === head);
+  const decisions = arrived.filter((x) => kindOf(x.r) === 'decision');
+  const judged = arrived.filter((x) => ['decision', 'verification'].includes(kindOf(x.r)));
+  const key = (r: Run) => `${kindOf(r)}|${r.service ?? ''}|${r.stage ?? 'pr'}`;
+  const onHead = judged.filter((x) => x.r.code === head);
   const groups = new Map<string, { r: Run; seq: number; approval: Approval }[]>();
   for (const x of onHead)
     groups.set(key(x.r), [...(groups.get(key(x.r)) ?? []), { ...x, approval: approvalAt(x.r, t) }]);
   const acked = onHead.some((x) => (x.r.signs ?? []).some((s) => s.ack && s.at < t));
   const states: State[] = [...groups.values()].map((g) => {
     const latest = g[g.length - 1];
+    const kind = kindOf(latest.r);
     const rejected = Math.max(0, ...g.filter((x) => x.approval === 'rejected').map((x) => x.seq));
     const lift = Math.max(
       0,
-      ...g.filter((x) => x.approval === 'approved' && x.r.outcome !== 'failed').map((x) => x.seq),
+      ...g
+        .filter((x) => x.approval === 'approved' && (x.r.outcome !== 'failed' || kind === 'verification'))
+        .map((x) => x.seq),
     );
-    if (latest.r.outcome === 'failed' || rejected > lift) return 'failure';
+    const unapprovedFailedVerify =
+      kind === 'verification' && g.some((x) => x.r.outcome === 'failed' && x.approval !== 'approved');
+    if ((kind === 'decision' && latest.r.outcome === 'failed') || unapprovedFailedVerify || rejected > lift)
+      return 'failure';
     if (latest.r.outcome === 'passed' || latest.approval === 'approved') return 'success';
     return 'pending';
   });
   const expected = new Set(decisions.map((x) => key(x.r)));
   for (const k of expected) if (!groups.has(k) && !acked) states.push('pending');
+  if (groups.size > 0 && !onHead.some((x) => kindOf(x.r) === 'decision')) states.push('pending');
   if (states.length === 0) return 'none';
   return states.includes('failure') ? 'failure' : states.includes('pending') ? 'pending' : 'success';
 }
 
-/** The head: the newest commit, the one whose first run is latest in completion order. */
+/** The head: the newest commit, the one whose first run (reproductions aside) is latest in completion order. */
 function headOf(runs: Run[]): string {
   const first = new Map<string, number>();
-  runs.forEach((r, i) => first.has(r.code) || first.set(r.code, i));
+  runs.forEach((r, i) => kindOf(r) === 'reproduction' || first.has(r.code) || first.set(r.code, i));
   return [...first.entries()].sort((a, b) => b[1] - a[1])[0][0];
 }
 
@@ -152,15 +166,16 @@ describe('the decision rule', () => {
 
   test('the rule over one commit: groups, sign-offs, holds, missing groups', async () => {
     const judgeGroups = async (
-      runs: { service?: string; outcome: Outcome; approval?: Approval }[],
+      runs: { kind?: 'decision' | 'verification'; service?: string; outcome: Outcome; approval?: Approval }[],
       expect = [] as string[],
     ) => {
       const rows = (await sql.unsafe(
         `WITH dec AS (
-           SELECT 's' AS subject, x.seq, 'run-' || x.seq AS id, x.service, 'pr' AS stage, x.outcome,
-                  coalesce(x.approval, 'none') AS approval
-             FROM ROWS FROM (jsonb_to_recordset($1::text::jsonb) AS (service text, outcome text, approval text))
-                  WITH ORDINALITY AS x(service, outcome, approval, seq)
+           SELECT 's' AS subject, x.seq, 'run-' || x.seq AS id, coalesce(x.kind, 'decision') AS kind, x.service,
+                  'pr' AS stage, x.outcome, coalesce(x.approval, 'none') AS approval
+             FROM ROWS FROM (jsonb_to_recordset($1::text::jsonb) AS (kind text, service text, outcome text,
+                                                                     approval text))
+                  WITH ORDINALITY AS x(kind, service, outcome, approval, seq)
          ),
          expected AS (SELECT 's' AS subject, e AS service, 'pr' AS stage FROM unnest($2::text[]) e),
          acked AS (SELECT 's' AS subject WHERE false),
@@ -183,6 +198,80 @@ describe('the decision rule', () => {
       'failure',
     );
     assert.equal(await judgeGroups([{ service: 'payments', outcome: 'passed' }], ['orders', 'payments']), 'pending');
+    // An agent's verification is a group of its own: a proven regression blocks, notes wait, a pass is only clear.
+    const v = (outcome: Outcome, approval?: Approval) => ({ kind: 'verification' as const, outcome, approval });
+    assert.equal(await judgeGroups([{ outcome: 'passed' }, v('failed')]), 'failure');
+    assert.equal(await judgeGroups([{ outcome: 'passed' }, v('attention')]), 'pending');
+    assert.equal(await judgeGroups([{ outcome: 'passed' }, v('attention', 'approved')]), 'success');
+    assert.equal(await judgeGroups([{ outcome: 'passed' }, v('passed')]), 'success');
+    assert.equal(await judgeGroups([{ outcome: 'failed' }, v('passed')]), 'failure', 'a pass never turns red green');
+    // ... and never stands in for a decision.
+    assert.equal(await judgeGroups([v('passed')]), 'pending');
+    assert.equal(await judgeGroups([v('failed')]), 'failure');
+    // C2: an evidence-backed failed verification holds the group blocked on the same head even if a later verification
+    // passes; only approving the failed verification run (human overrule) clears it. Failed decisions still never clear.
+    assert.equal(await judgeGroups([{ outcome: 'passed' }, v('failed'), v('passed')]), 'failure');
+    assert.equal(await judgeGroups([{ outcome: 'passed' }, v('failed'), v('passed', 'approved')]), 'failure');
+    assert.equal(await judgeGroups([{ outcome: 'passed' }, v('failed', 'approved')]), 'success');
+    assert.equal(await judgeGroups([{ outcome: 'passed' }, v('failed', 'approved'), v('passed')]), 'success');
+    assert.equal(await judgeGroups([{ outcome: 'passed' }, v('failed', 'approved'), v('attention')]), 'pending');
+    assert.equal(await judgeGroups([{ outcome: 'failed', approval: 'approved' }]), 'failure');
+    // A later decision and verification of the same service are different groups.
+    assert.equal(
+      await judgeGroups([
+        { service: 'orders', outcome: 'failed' },
+        { ...v('passed'), service: 'orders' },
+      ]),
+      'failure',
+    );
+  });
+
+  test("agents' verification runs on a change (docs/agents.md)", async () => {
+    const v = (outcome: Outcome, at: number, over: Partial<Run> = {}): Run =>
+      d(outcome, at, { kind: 'verification', ...over });
+    // A regression the agent proved blocks a change its decision passed.
+    assert.equal((await one([d('passed', 10), v('failed', 20)])).state, 'rejected');
+    // Notes wait for a person; a sign-off clears them, and acceptance dates from it.
+    assert.deepEqual(await one([d('passed', 10), v('attention', 20)]), { state: 'open', head: 'H', acceptedAt: null });
+    assert.deepEqual(await one([d('passed', 10), v('attention', 20, { signs: [{ at: 50, d: 'approve' }] })]), {
+      state: 'accepted',
+      head: 'H',
+      acceptedAt: 50,
+    });
+    // A pass adds nothing: accepted when the decision passed, at the decision.
+    assert.deepEqual(await one([d('passed', 10), v('passed', 20)]), { state: 'accepted', head: 'H', acceptedAt: 10 });
+    // Alone it decides nothing.
+    assert.equal((await one([v('passed', 10)])).state, 'open');
+    // C2: PASS after FAIL on the same head stays rejected; overruling the failed verification run clears it, and
+    // acceptedAt dates from that overrule.
+    assert.equal((await one([d('passed', 10), v('failed', 20), v('passed', 30)])).state, 'rejected');
+    assert.deepEqual(
+      await one([d('passed', 10), v('failed', 20, { signs: [{ at: 50, d: 'approve' }] }), v('passed', 30)]),
+      { state: 'accepted', head: 'H', acceptedAt: 50 },
+    );
+    assert.deepEqual(await one([d('passed', 10), v('failed', 20, { signs: [{ at: 50, d: 'approve' }] })]), {
+      state: 'accepted',
+      head: 'H',
+      acceptedAt: 50,
+    });
+    // A failed verification of an older commit holds nothing on the new head: it is never expected.
+    assert.deepEqual(
+      await one([d('passed', 1, { code: 'OLD' }), v('failed', 2, { code: 'OLD' }), d('passed', 10, { code: 'NEW' })]),
+      {
+        state: 'accepted',
+        head: 'NEW',
+        acceptedAt: 10,
+      },
+    );
+    // A reproduction is not a verdict on a change: ignored, and it never moves the head.
+    assert.deepEqual(
+      await one([d('passed', 10), { code: 'OTHER', kind: 'reproduction', outcome: 'attention', at: 20 }]),
+      {
+        state: 'accepted',
+        head: 'H',
+        acceptedAt: 10,
+      },
+    );
   });
 
   test('the review probes', async () => {
@@ -301,17 +390,19 @@ describe('the decision rule', () => {
         // The head moves now and then; a late run for an older commit now and then.
         if (rand(4) === 0) code++;
         const onCode = rand(6) === 0 && code > 0 ? code - 1 : code;
-        const kind = rand(6) === 0 ? 'gate' : 'decision';
+        const roll = rand(10);
+        const kind =
+          i === 0 || roll > 3 ? 'decision' : roll === 0 ? 'gate' : roll === 1 ? 'reproduction' : 'verification';
         // Arrival order may differ from completion order (seq).
         const at = i * 1000 + rand(1500);
         let last = at;
         const signs: Sign[] =
-          kind === 'gate'
+          kind === 'gate' || kind === 'reproduction'
             ? []
             : Array.from({ length: pick([0, 0, 1, 1, 2, 3]) }, () => {
                 const sign = pick(['approve', 'reject'] as const);
                 last += 1 + rand(3000);
-                return { at: last, d: sign, ack: sign === 'approve' && rand(8) === 0 };
+                return { at: last, d: sign, ack: kind === 'decision' && sign === 'approve' && rand(8) === 0 };
               });
         return {
           code: `C${onCode}`,

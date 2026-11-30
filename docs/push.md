@@ -169,6 +169,7 @@ vgate push --reports ./downloaded/reports-orders   # a CI artifact downloaded an
 | `--cost-input-tokens`   | `$VGATE_AGENT_INPUT_TOKENS`                          | The agent's input tokens                                                       |
 | `--cost-output-tokens`  | `$VGATE_AGENT_OUTPUT_TOKENS`                         | The agent's output tokens                                                      |
 | `--cost-agent`          | `$VGATE_AGENT_NAME`                                  | Which agent (`claude-code`, `codex`, ...); needs an amount too                 |
+| `--job`                 | none                                                 | The agent job (a UUID) the evidence answers (`docs/agents.md`); sets `job.id`  |
 | `--dry-run`             |                                                      | Print the manifests; contact no server                                         |
 | `--allow-insecure-http` |                                                      | Allow a plain-http server that is not on this machine                          |
 
@@ -206,16 +207,18 @@ once per push: give it on one push per change.
 Push reads only the files vgate's commands write, at the places they write them, in the project's reports directory
 (`reportsDir` in vgate.yaml, `reports` by default). Each document becomes one bundle with its artifacts:
 
-| Document (top of the reports directory) | Kind         | Artifacts                                                                                                                                                    |
-| --------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `verdict.json` (`vgate gate`)           | `gate`       | `junit/*.xml`; the `test-results/**` written since the gate started (screenshots, videos, `trace.zip`, other); `gate/*.log`; `ui/**`; `coverage/**` (report) |
-| `smoke.json` (`vgate smoke`)            | `smoke`      | `smoke/**`; the `junit/*.xml` and `test-results/**` written since the smoke run started (the gate shares those directories)                                  |
-| `guard.json` (`vgate guard`)            | `guard`      | none (a repository-wide guard, `_repo`, is pushed without a service)                                                                                         |
-| `decision.json` (`vgate decide`)        | `decision`   | `decision.md`                                                                                                                                                |
-| `resources.json` (`vgate resources`)    | `resources`  | `resources.md`                                                                                                                                               |
-| `mutation.json` (`vgate mutate`)        | `mutation`   | none                                                                                                                                                         |
-| `migrations.json` (`vgate migrations`)  | `migrations` | none                                                                                                                                                         |
-| `canary.json` (`vgate canary`)          | `canary`     | none                                                                                                                                                         |
+| Document (top of the reports directory)    | Kind           | Artifacts                                                                                                                                                                                                 |
+| ------------------------------------------ | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `verdict.json` (`vgate gate`)              | `gate`         | `junit/*.xml`; the `test-results/**` written since the gate started (screenshots, videos, `trace.zip`, other); `gate/*.log`; `ui/**`; `coverage/**` (report)                                              |
+| `smoke.json` (`vgate smoke`)               | `smoke`        | `smoke/**`; the `junit/*.xml` and `test-results/**` written since the smoke run started (the gate shares those directories)                                                                               |
+| `guard.json` (`vgate guard`)               | `guard`        | none (a repository-wide guard, `_repo`, is pushed without a service)                                                                                                                                      |
+| `decision.json` (`vgate decide`)           | `decision`     | `decision.md`                                                                                                                                                                                             |
+| `resources.json` (`vgate resources`)       | `resources`    | `resources.md`                                                                                                                                                                                            |
+| `mutation.json` (`vgate mutate`)           | `mutation`     | none                                                                                                                                                                                                      |
+| `migrations.json` (`vgate migrations`)     | `migrations`   | none                                                                                                                                                                                                      |
+| `canary.json` (`vgate canary`)             | `canary`       | none                                                                                                                                                                                                      |
+| `verification.json` (`vgate runner serve`) | `verification` | `agent/**` (the agent's tests as `report`, `agent/transcript.log` and the re-check's logs as `log`, its JUnit as `junit`); the `junit/*.xml`, `test-results/**` and `gate/*.log` written since it started |
+| `reproduction.json` (`vgate runner serve`) | `reproduction` | as `verification.json`                                                                                                                                                                                    |
 
 A file of that name anywhere else (`reports/api/verdict.json`) is not read. A file git tracks is never pushed and is
 listed as skipped: evidence is what this run wrote, not what the pull request committed. A document is also checked
