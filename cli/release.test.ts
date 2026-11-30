@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createPublicKey, generateKeyPairSync, randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
@@ -1021,13 +1021,16 @@ describe('the vgate command', () => {
 });
 
 describe('the contract', () => {
-  it('the patterns this CLI checks are the ones in apps/server/openapi.yaml', () => {
+  // A check of this repository's coherence: the unpacked runtime (`vgate gate` self-tests in a user's project) carries
+  // the CLI but not the server's contract, so there it has nothing to compare and is skipped.
+  const contract = join(ROOT, 'apps/server/openapi.yaml');
+  it('the patterns this CLI checks are the ones in apps/server/openapi.yaml', { skip: !existsSync(contract) }, () => {
     interface Schema {
       pattern?: string;
       properties?: Record<string, Schema>;
       allOf?: Schema[];
     }
-    const spec = parse(readFileSync(join(ROOT, 'apps/server/openapi.yaml'), 'utf8')) as {
+    const spec = parse(readFileSync(contract, 'utf8')) as {
       components: { schemas: Record<string, Schema> };
     };
     const schemas = spec.components.schemas;
