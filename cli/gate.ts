@@ -13,7 +13,7 @@ import { treeState, type TreeState } from './commit.ts';
 import { stackUp } from './doctor.ts';
 import { mergeSummaries, parseJunit, testcaseNames, type TestSummary } from './junit.ts';
 import { CLI, EXIT, UsageError, tail, type Result } from './output.ts';
-import { prepare, stepEnv, type Runtime } from './runtime.ts';
+import { prepare, stepEnv, withoutJudgeSecrets, type Runtime } from './runtime.ts';
 import { runStreamed } from './stack.ts';
 import { envOutbound, type Outbound } from '../framework/env/lifecycle.ts';
 import type { UiFindings } from '../framework/ui/fixtures.ts';
@@ -259,6 +259,14 @@ function expectations(root: string, svc: ServiceConfig): Record<string, string> 
   );
 }
 
+/**
+ * Screenshots, videos and traces are the evidence of one run: an earlier run's (a test since renamed or removed) must
+ * not be pushed beside this verdict. Only a run that runs the tests clears them; a run of other steps leaves them.
+ */
+export function clearTestResults(reportsDir: string, steps: readonly Step[]): void {
+  if (steps.includes('test')) rmSync(join(reportsDir, 'test-results'), { recursive: true, force: true });
+}
+
 function notReady(summary: string, data: unknown, next: string[]): Result {
   return { command: 'gate', ok: false, exitCode: EXIT.notReady, summary, data, next };
 }
@@ -396,6 +404,7 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
   const started = startedAt.getTime();
   const logDir = join(reports, 'gate');
   mkdirSync(logDir, { recursive: true });
+  clearTestResults(reports, steps);
 
   // A run must compare the committed baselines, never write them: Playwright writes them when VGATE_UPDATE_SNAPSHOTS=1
   // reaches it, and in CI anything that ran earlier in the job (the app, its stack.sh) can set that for later steps.
@@ -406,14 +415,9 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
   // RUN_ID left in the caller's environment would let coverage count calls from an earlier run.
   // Short, like the Taskfile's own: it becomes part of generated usernames, which have length caps.
   const runId = Date.now().toString(36).slice(-6);
-  // Strip judge/control-plane signing & autonomy secrets before running untrusted PR tests / stack.sh.
-  const childBaseEnv: Record<string, string | undefined> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (/^(VGATE_SIGNING_|VGATE_ALLOW_AUTONOMY$|VGATE_OIDC_|VGATE_FACTORY_TOKEN$|VGATE_WEBHOOK_SECRET)/i.test(k)) {
-      continue;
-    }
-    childBaseEnv[k] = v;
-  }
+  // The judge's credentials (signing keys, a runner's push key, the autonomy switch) never reach the PR's tests or
+  // stack script: with them, the code under judgement could sign its own evidence.
+  const childBaseEnv = withoutJudgeSecrets(process.env);
 
   // Every step runs, even after a failure: the caller gets the whole picture from one run.
   for (const name of steps) {

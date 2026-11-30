@@ -32,6 +32,7 @@ vgate doctor --fix && vgate gate --service api
 | Harness Skills & MCP  | Multi-harness `vgate-*` skills, 1-source `vgate-verify`, stdio JSON-RPC `vgate mcp` | [docs/cli.md](docs/cli.md)                                                   |
 | Enforcement Plane     | `vgate hook` lifecycle checks + signed `vgate.claim/1` author claims                | [docs/hooks.md](docs/hooks.md)                                               |
 | Metrics & Factory     | 5-KPI ledger, advisory maturity, experimental primitives (`DockerSandbox`)          | [docs/architecture-agentic-factory.md](docs/architecture-agentic-factory.md) |
+| Self-Hosted Platform  | Server + bilingual dashboard: signed evidence, sign-off, audit chain (`vgate push`) | [docs/platform.md](docs/platform.md)                                         |
 
 ## Core Commands
 
@@ -55,6 +56,7 @@ Full command reference: [docs/cli.md](docs/cli.md) or `vgate help --json`.
 ## Documentation
 
 - [Architecture](docs/architecture-agentic-factory.md) — 3-layer factory design & security invariants
+- [Platform](docs/platform.md) — self-host the server and dashboard; [design](docs/architecture-platform.md)
 - [CLI Reference](docs/cli.md) — all commands, flags, exit codes, experimental factory commands
 - [Installation](docs/install.md) — version pinning, minisign verification, Linux/macOS setup
 - [CI Integration](docs/ci.md) — GitHub Actions (`repo-guard` + `decide`) and GitLab components

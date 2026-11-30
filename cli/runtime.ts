@@ -28,6 +28,7 @@ import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ProjectConfig } from '../framework/project.ts';
+import { JUDGE_SECRET, withoutJudgeSecrets } from '../packages/verification/secrets.ts';
 import { capture } from './project.ts';
 
 /** Set by `cli/build.ts`: the runtime's files as JSON (`{ path: content }`). Absent when run from source. */
@@ -290,9 +291,13 @@ export const PACKAGE_MANAGER_ENV: Record<string, string> = {
   npm_config_package_manager_strict: 'false',
 };
 
-/** process.env with PACKAGE_MANAGER_ENV, for every program vgate starts. */
+// The judge's credentials and the environment without them live in a dependency-free module, so the framework and
+// the packages strip them too (packages/verification/secrets.ts says which variables and why).
+export { JUDGE_SECRET, withoutJudgeSecrets };
+
+/** process.env without the judge's secrets, with PACKAGE_MANAGER_ENV, for every program vgate starts. */
 export function toolEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  return { ...base, ...PACKAGE_MANAGER_ENV };
+  return { ...withoutJudgeSecrets(base), ...PACKAGE_MANAGER_ENV };
 }
 
 /** The environment every step and stack script gets: where the project, its services and its reports are. */

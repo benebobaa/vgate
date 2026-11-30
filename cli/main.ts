@@ -18,6 +18,8 @@ import { migrations } from './migrations.ts';
 import { mutate } from './mutate.ts';
 import { resources } from './resources.ts';
 import { drift } from './drift.ts';
+import { push } from './push.ts';
+import { enroll, runnerStatus } from './runner.ts';
 import { incidentAdd, incidentReport } from './incident.ts';
 import { canary, parseDuration } from './canary.ts';
 import { smoke } from './smoke.ts';
@@ -68,8 +70,12 @@ const BOOLEANS = [
   'update-ratchet',
   'skip-native',
   'verify-mutation',
+  'resync',
   'production-tuned',
   'allow-unverified',
+  'print-env',
+  'token-stdin',
+  'allow-insecure-http',
 ] as const;
 
 /** Everything `help` says, as data: `help --json` is how an agent discovers the tool. */
@@ -244,9 +250,9 @@ const CATALOGUE = {
     },
     {
       name: 'formal',
-      usage: `${CLI} formal [--verify-mutation]`,
+      usage: `${CLI} formal [--verify-mutation] [--resync]`,
       about:
-        'Run Tier-2 formal verification specs (TLA+, Lean, Bombadil) with sync-commit drift tracking and mutation proof.',
+        'Run Tier-2 formal verification specs (TLA+, Lean, Bombadil): stale when the covered files changed since syncHash, non-vacuous by scratch mutation. --resync (after re-reading the models against the changed code) checks everything and, only if all pass with every mutation proven, writes the new syncHash values to vgate.yaml.',
     },
     {
       name: 'statechart',
@@ -296,6 +302,18 @@ const CATALOGUE = {
       name: 'mcp',
       usage: `${CLI} mcp`,
       about: 'Start vgate as a stdio JSON-RPC 2.0 MCP server for any MCP-capable coding agent.',
+    },
+    {
+      name: 'runner',
+      usage: `[VGATE_ENROLL_TOKEN=<token>] ${CLI} runner enroll --server <url> [--token-stdin | --token <token>] [--name <name>] [--print-env] [--force] [--allow-insecure-http] | ${CLI} runner status [--server <url>]`,
+      about:
+        'Make this machine (or a CI job) a runner of a vgate server. enroll generates an Ed25519 key pair, sends only the public key with a one-time enrolment token (from VGATE_ENROLL_TOKEN or --token-stdin; --token works but shows in ps and shell history), and keeps the private key in ~/.config/vgate/runners/<host>.json (0600); --print-env stores nothing and prints VGATE_SERVER, VGATE_PROJECT_SLUG, VGATE_RUNNER_KEY_ID and VGATE_RUNNER_KEY for CI secrets. status checks the key with the server (signed request): runner, project, revoked. https only, except to localhost or with --allow-insecure-http. Works outside a project.',
+    },
+    {
+      name: 'push',
+      usage: `${CLI} push [--reports <dir>] [--server <url>] [--project <slug>] [--stage <name>] [--kind <kind>] [--service <name>] [--build-digest <digest>] [--change <id>] [--cost-usd <n>] [--cost-input-tokens <n>] [--cost-output-tokens <n>] [--cost-agent <name>] [--dry-run] [--allow-insecure-http]`,
+      about:
+        "Send the evidence vgate wrote to the reports directory to a vgate server: one bundle per document (verdict, guard, decision, resources, mutation, migrations, smoke, canary) with its screenshots, videos, traces, logs and JUnit, signed with the runner key; only the blobs the server lacks are uploaded, and pushing the same document again keeps one run. Reads only the files vgate writes, never a symlink or a file git tracks. Each bundle names its change (pr-<n>, mr-<n> or the branch; --change overrides) and whether it is a revert; --cost-* (or VGATE_AGENT_COST_USD, _INPUT_TOKENS, _OUTPUT_TOKENS, VGATE_AGENT_NAME) records what the agent's work cost, on one bundle of the push. --reports pushes a downloaded artifact and needs no project. Push from a separate job that never runs the pull request's code (docs/push.md). --dry-run prints the manifests and sends nothing. Exit 1 when a bundle was refused, 3 without credentials or a reachable server.",
     },
     { name: 'help', usage: `${CLI} help`, about: 'This catalogue.' },
     { name: 'version', usage: `${CLI} version`, about: 'The version of this build.' },
@@ -401,6 +419,69 @@ async function run(argv: string[]): Promise<Result> {
       proj = undefined;
     }
     return mcpCommand(proj);
+  }
+
+  // A runner belongs to a machine or a CI job, not to a project.
+  if (command === 'runner') {
+    for (const flag of ['server', 'token', 'name'] as const)
+      if (args[flag] === true) throw new UsageError(`--${flag} needs a value`);
+    const allowInsecureHttp = args['allow-insecure-http'] === true;
+    if (rest[0] === 'enroll')
+      return enroll({
+        server: str(args.server),
+        token: str(args.token),
+        tokenStdin: args['token-stdin'] === true,
+        name: str(args.name),
+        printEnv: args['print-env'] === true,
+        force: args.force === true,
+        allowInsecureHttp,
+      });
+    if (rest[0] === 'status') return runnerStatus({ server: str(args.server), allowInsecureHttp });
+    throw new UsageError(`Usage: ${CLI} runner enroll|status (see ${CLI} help)`);
+  }
+
+  // Pushing judges nothing: it sends evidence already written, whichever vgate wrote it. With --reports (a downloaded
+  // CI artifact) it needs no project.
+  if (command === 'push') {
+    for (const flag of [
+      'server',
+      'project',
+      'stage',
+      'kind',
+      'service',
+      'build-digest',
+      'change',
+      'reports',
+      'cost-usd',
+      'cost-input-tokens',
+      'cost-output-tokens',
+      'cost-agent',
+    ] as const)
+      if (args[flag] === true) throw new UsageError(`--${flag} needs a value`);
+    let pushProject: ProjectConfig | undefined;
+    try {
+      pushProject = requireProject(str(args.root));
+    } catch (error) {
+      if (str(args.reports) === undefined) throw error;
+    }
+    return push(pushProject, {
+      server: str(args.server),
+      project: str(args.project),
+      stage: str(args.stage),
+      kind: str(args.kind),
+      service: str(args.service),
+      buildDigest: str(args['build-digest']),
+      change: str(args.change),
+      reports: str(args.reports),
+      cost: {
+        usd: str(args['cost-usd']),
+        inputTokens: str(args['cost-input-tokens']),
+        outputTokens: str(args['cost-output-tokens']),
+        agent: str(args['cost-agent']),
+      },
+      dryRun: args['dry-run'] === true,
+      allowInsecureHttp: args['allow-insecure-http'] === true,
+    });
   }
 
   const runtime = currentRuntime();
@@ -563,7 +644,7 @@ async function run(argv: string[]): Promise<Result> {
     });
   }
   if (command === 'eval') return evalCommand(project, str(args.spec));
-  if (command === 'formal') return formalCommand(project, args['verify-mutation'] === true);
+  if (command === 'formal') return formalCommand(project, args['verify-mutation'] === true, args.resync === true);
   if (command === 'benchmark') {
     const runs = str(args.runs);
     return benchmarkCommand(project, {

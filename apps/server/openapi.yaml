@@ -1,0 +1,1693 @@
+openapi: 3.1.0
+info:
+  title: vgate server
+  version: 1.0.0
+  description: |
+    The self-hosted vgate server (docs/architecture-platform.md): evidence bundles signed by enrolled runners, runs,
+    files, sign-off, manual runs, audit, notifications and stats. The CLI stays the judge; this API never computes a
+    verdict.
+
+    Authentication:
+    - `session`: the dashboard's cookie, `vgate_session` (`__Host-vgate_session` when VGATE_PUBLIC_URL is https).
+      Every request with a method other than GET/HEAD made with a session must also send the session's CSRF token in
+      `X-Vgate-CSRF` (from `GET /auth/me`), else 403. A user whose password an admin set (`mustChangePassword`) gets
+      403 `forbidden` ("Choose your own password first") from every session endpoint except `GET /auth/me`,
+      `POST /auth/password` and `POST /auth/logout` until they change it.
+    - Runner requests: `POST /bundles` is authenticated from headers before its body is read (`X-Vgate-Runner`,
+      `X-Vgate-Date`, `X-Vgate-Content-SHA256`, `X-Vgate-Runner-Signature`: an Ed25519 signature, base64, over
+      `POST /api/v1/bundles <X-Vgate-Date> <X-Vgate-Content-SHA256>`, the date within 5 minutes of the server clock),
+      then the body's own `vgate.signature/1` envelope is verified. Its blobs and completion need no credential: the
+      signed manifest authorised exactly those bytes. `GET /runners/self` uses the same scheme over
+      `GET /api/v1/runners/self <X-Vgate-Date>`.
+    - Limits: 429 `rate_limited` when too many sign-ins failed (per account and address pair; per address, an IPv6
+      address by its /64), when too many uploads are being read at once, or when a runner or uploader has too many
+      pending bundles; 413 `too_large` past a body limit or the project's storage quota. A JSON body must arrive
+      within 10 seconds (up to 30 for a manifest; a blob within a minute plus 256 KiB/s), else 408
+      `request_timeout`; anonymous JSON bodies (sign-in, setup, enrolment) are at most 64 KB. 503 `unavailable` when
+      a blob stays locked by the garbage collector; retry. A sign-in through single sign-on clears a temporary
+      password.
+
+    Errors are always `application/json` `Error`. Lists are cursor-paginated (`cursor` in, `nextCursor` out; null at
+    the end). All timestamps are ISO-8601 UTC.
+servers:
+  - url: /api/v1
+tags:
+  - name: auth
+  - name: users
+  - name: projects
+  - name: runners
+  - name: bundles
+  - name: runs
+  - name: approvals
+  - name: notifications
+  - name: audit
+  - name: stats
+  - name: changes
+  - name: incidents
+  - name: integrations
+  - name: health
+
+paths:
+  /healthz:
+    get:
+      tags: [health]
+      summary: Liveness
+      security: []
+      responses:
+        '200': { description: up, content: { application/json: { schema: { $ref: '#/components/schemas/Health' } } } }
+  /readyz:
+    get:
+      tags: [health]
+      summary: Readiness (database and storage reachable, migrations applied)
+      security: []
+      responses:
+        '200':
+          { description: ready, content: { application/json: { schema: { $ref: '#/components/schemas/Health' } } } }
+        '503': { $ref: '#/components/responses/Error' }
+
+  /auth/setup:
+    get:
+      tags: [auth]
+      summary: Whether the instance still needs its first admin (no user exists yet)
+      security: []
+      responses:
+        '200':
+          description: setup state
+          content:
+            application/json:
+              schema: { type: object, required: [needed], properties: { needed: { type: boolean } } }
+    post:
+      tags: [auth]
+      summary: Create the first instance admin. Only while no user exists; afterwards 409.
+      security: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/SetupRequest' } } }
+      responses:
+        '201': { $ref: '#/components/responses/Me' }
+        '400': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /auth/login:
+    post:
+      tags: [auth]
+      summary: Sign in with email and password; sets the session cookie
+      security: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/LoginRequest' } } }
+      responses:
+        '200': { $ref: '#/components/responses/Me' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /auth/logout:
+    post:
+      tags: [auth]
+      summary: End the session
+      responses:
+        '204': { description: signed out }
+  /auth/me:
+    get:
+      tags: [auth]
+      summary: The signed-in user, their memberships and the CSRF token
+      responses:
+        '200': { $ref: '#/components/responses/Me' }
+        '401': { $ref: '#/components/responses/Error' }
+  /auth/profile:
+    patch:
+      tags: [auth]
+      summary: Change one's own display name or language
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, minLength: 1, maxLength: 200 }
+                locale: { $ref: '#/components/schemas/Locale' }
+      responses:
+        '200': { $ref: '#/components/responses/Me' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+  /auth/password:
+    post:
+      tags: [auth]
+      summary: Change one's own password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentPassword, newPassword]
+              properties:
+                currentPassword: { type: string }
+                newPassword: { type: string, minLength: 12, maxLength: 256 }
+      responses:
+        '204': { description: changed }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /auth/oidc:
+    get:
+      tags: [auth]
+      summary: Whether single sign-on is configured, and its button label
+      security: []
+      responses:
+        '200':
+          description: OIDC configuration visible to the login page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled]
+                properties:
+                  enabled: { type: boolean }
+                  label: { type: string }
+  /auth/oidc/start:
+    get:
+      tags: [auth]
+      summary: Start the OIDC authorisation-code flow (PKCE); redirects to the provider
+      security: []
+      parameters:
+        - {
+            name: returnTo,
+            in: query,
+            schema: { type: string },
+            description: 'a path on this server, e.g. /projects/shop',
+          }
+      responses:
+        '302': { description: to the identity provider }
+        '404': { $ref: '#/components/responses/Error' }
+  /auth/oidc/callback:
+    get:
+      tags: [auth]
+      summary: The provider's redirect back; sets the session and redirects to returnTo
+      security: []
+      responses:
+        '302': { description: signed in }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /users:
+    get:
+      tags: [users]
+      summary: All users (instance admin); with `email`, an exact lookup any project admin may make (at most one item)
+      parameters:
+        - { name: email, in: query, schema: { type: string, maxLength: 320 } }
+      responses:
+        '200':
+          description: users
+          content:
+            {
+              application/json:
+                {
+                  schema:
+                    {
+                      type: object,
+                      required: [items],
+                      properties: { items: { type: array, items: { $ref: '#/components/schemas/User' } } },
+                    },
+                },
+            }
+        '403': { $ref: '#/components/responses/Error' }
+    post:
+      tags: [users]
+      summary: Create a user (instance admin). Without a password the user can only sign in through OIDC.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/CreateUserRequest' } } }
+      responses:
+        '201':
+          { description: created, content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /users/{userId}:
+    parameters: [{ $ref: '#/components/parameters/UserId' }]
+    patch:
+      tags: [users]
+      summary: Change a user's instance role, name or disabled flag (instance admin). An admin cannot disable or demote themself.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, minLength: 1, maxLength: 200 }
+                role: { $ref: '#/components/schemas/InstanceRole' }
+                disabled: { type: boolean }
+      responses:
+        '200':
+          { description: updated, content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /users/{userId}/password:
+    parameters: [{ $ref: '#/components/parameters/UserId' }]
+    post:
+      tags: [users]
+      summary: >-
+        Reset another user's password (instance admin). The new password is temporary (mustChangePassword) and every
+        session of that user ends; audited as user.updated. Your own: POST /auth/password.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties: { password: { type: string, minLength: 12, maxLength: 256 } }
+      responses:
+        '200':
+          { description: updated, content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /projects:
+    get:
+      tags: [projects]
+      summary: Projects the user is a member of (all, for an instance admin)
+      responses:
+        '200':
+          description: projects
+          content:
+            {
+              application/json:
+                {
+                  schema:
+                    {
+                      type: object,
+                      required: [items],
+                      properties: { items: { type: array, items: { $ref: '#/components/schemas/Project' } } },
+                    },
+                },
+            }
+    post:
+      tags: [projects]
+      summary: Create a project (instance admin); the creator becomes its admin
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/CreateProjectRequest' } } }
+      responses:
+        '201':
+          { description: created, content: { application/json: { schema: { $ref: '#/components/schemas/Project' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /projects/{slug}:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      tags: [projects]
+      summary: One project, with the caller's role in it
+      responses:
+        '200':
+          { description: project, content: { application/json: { schema: { $ref: '#/components/schemas/Project' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+    patch:
+      tags: [projects]
+      summary: Rename or set the repository URL (project admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, minLength: 1, maxLength: 200 }
+                repoUrl: { type: [string, 'null'], format: uri, maxLength: 500 }
+      responses:
+        '200':
+          { description: updated, content: { application/json: { schema: { $ref: '#/components/schemas/Project' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/members:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      tags: [projects]
+      summary: The project's members
+      responses:
+        '200':
+          description: members
+          content:
+            {
+              application/json:
+                {
+                  schema:
+                    {
+                      type: object,
+                      required: [items],
+                      properties: { items: { type: array, items: { $ref: '#/components/schemas/Member' } } },
+                    },
+                },
+            }
+        '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/members/{userId}:
+    parameters: [{ $ref: '#/components/parameters/Slug' }, { $ref: '#/components/parameters/UserId' }]
+    put:
+      tags: [projects]
+      summary: Add a member or change their role (project admin). The last project admin cannot be demoted.
+      requestBody:
+        required: true
+        content:
+          {
+            application/json:
+              {
+                schema:
+                  {
+                    type: object,
+                    required: [role],
+                    properties: { role: { $ref: '#/components/schemas/ProjectRole' } },
+                  },
+              },
+          }
+      responses:
+        '200':
+          { description: member, content: { application/json: { schema: { $ref: '#/components/schemas/Member' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [projects]
+      summary: Remove a member (project admin). The last project admin cannot be removed.
+      responses:
+        '204': { description: removed }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /projects/{slug}/enrollment-tokens:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    post:
+      tags: [runners]
+      summary: Issue a single-use runner enrolment token (project admin or qa_lead). The token is shown once.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                expiresInMinutes: { type: integer, minimum: 5, maximum: 10080, default: 60 }
+      responses:
+        '201':
+          description: the token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, expiresAt]
+                properties:
+                  token: { type: string }
+                  expiresAt: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    get:
+      tags: [runners]
+      summary: The project's enrolment tokens, newest first (project admin or qa_lead); never the token values
+      responses:
+        '200':
+          description: tokens
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties: { items: { type: array, items: { $ref: '#/components/schemas/EnrollmentToken' } } }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/enrollment-tokens/{tokenId}:
+    parameters:
+      [
+        { $ref: '#/components/parameters/Slug' },
+        { name: tokenId, in: path, required: true, schema: { type: string, format: uuid } },
+      ]
+    delete:
+      tags: [runners]
+      summary: >-
+        Revoke an unused enrolment token (project admin or qa_lead). A token also stops working when its issuer is
+        removed from the project, loses the admin/qa_lead role, or is disabled.
+      responses:
+        '204': { description: revoked }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /runners/enroll:
+    post:
+      tags: [runners]
+      summary: Enrol a runner with a one-time token and its Ed25519 public key. The private key never leaves the runner.
+      security: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/EnrollRequest' } } }
+      responses:
+        '201':
+          {
+            description: enrolled,
+            content: { application/json: { schema: { $ref: '#/components/schemas/EnrollResponse' } } },
+          }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /runners/self:
+    get:
+      tags: [runners]
+      summary: Check a runner's key. Authenticated by `X-Vgate-Runner` (key id) and `X-Vgate-Runner-Signature` (Ed25519 signature, base64, over `GET /api/v1/runners/self <X-Vgate-Date>`), with `X-Vgate-Date` within 5 minutes.
+      security: []
+      responses:
+        '200':
+          {
+            description: the runner,
+            content: { application/json: { schema: { $ref: '#/components/schemas/Runner' } } },
+          }
+        '401': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/runners:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      tags: [runners]
+      summary: The project's runners
+      responses:
+        '200':
+          description: runners
+          content:
+            {
+              application/json:
+                {
+                  schema:
+                    {
+                      type: object,
+                      required: [items],
+                      properties: { items: { type: array, items: { $ref: '#/components/schemas/Runner' } } },
+                    },
+                },
+            }
+        '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/runners/{runnerId}:
+    parameters:
+      [
+        { $ref: '#/components/parameters/Slug' },
+        { name: runnerId, in: path, required: true, schema: { type: string, format: uuid } },
+      ]
+    delete:
+      tags: [runners]
+      summary: Revoke a runner (project admin or qa_lead). Bundles signed with its key are refused from now on.
+      responses:
+        '204': { description: revoked }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /bundles:
+    post:
+      tags: [bundles]
+      summary: Step 1 of an upload. A runner sends its signed manifest; the answer lists the blobs the server lacks.
+      description: |
+        The body is a `vgate.signature/1` envelope around a `vgate.bundle/1` manifest (packages/schema/bundle.ts),
+        signed with Ed25519 by an enrolled, unrevoked runner of the manifest's project. Re-sending the same id with
+        the same manifest is idempotent (200 with the current state); the same id with a different manifest is 409.
+
+        The request is authenticated from its headers before the body is read: an unknown or revoked key, a date more
+        than 5 minutes off, or a signature that does not verify is 401 without reading a byte. The body (at most
+        4 MB) must hash to `X-Vgate-Content-SHA256` (else 400) and its envelope must name the same `keyId`.
+        A manifest holds at most 64 documents, totalling at most 32 MB, each file listed once among them (422).
+        A new bundle must fit the project's storage quota (413) and its runner's limit of pending bundles (429).
+      security: []
+      parameters:
+        - { name: X-Vgate-Runner, in: header, required: true, schema: { type: string, maxLength: 200 }, description: the runner's key id (from enrolment) }
+        - {
+            name: X-Vgate-Date,
+            in: header,
+            required: true,
+            schema: { type: string },
+            description: 'the time of the request (HTTP date or ISO-8601); refused when more than 5 minutes from the server clock',
+          }
+        - {
+            name: X-Vgate-Content-SHA256,
+            in: header,
+            required: true,
+            schema: { type: string, pattern: '^[0-9a-f]{64}$' },
+            description: lower-case hex SHA-256 of the exact request body bytes,
+          }
+        - {
+            name: X-Vgate-Runner-Signature,
+            in: header,
+            required: true,
+            schema: { type: string },
+            description: 'base64 Ed25519 signature, by the runner key, over the UTF-8 string `POST /api/v1/bundles <X-Vgate-Date> <X-Vgate-Content-SHA256>` (single spaces)',
+          }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/SignedBundle' } } }
+      responses:
+        '201':
+          {
+            description: pending,
+            content: { application/json: { schema: { $ref: '#/components/schemas/BundleState' } } },
+          }
+        '200':
+          {
+            description: already known,
+            content: { application/json: { schema: { $ref: '#/components/schemas/BundleState' } } },
+          }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /bundles/{bundleId}/blobs/{sha256}:
+    parameters: [{ $ref: '#/components/parameters/BundleId' }, { $ref: '#/components/parameters/Sha256' }]
+    put:
+      tags: [bundles]
+      summary: Step 2. Upload one blob the pending manifest lists; refused unless the bytes hash to {sha256}
+      security: []
+      requestBody:
+        required: true
+        content: { application/octet-stream: { schema: { type: string, format: binary } } }
+      responses:
+        '204': { description: stored (or already present) }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '408': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /bundles/{bundleId}/complete:
+    parameters: [{ $ref: '#/components/parameters/BundleId' }]
+    post:
+      tags: [bundles]
+      summary: Step 3. Turn a pending bundle whose blobs are all present into a run
+      security: []
+      responses:
+        '200':
+          {
+            description: complete,
+            content: { application/json: { schema: { $ref: '#/components/schemas/BundleState' } } },
+          }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/manual-bundles:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    post:
+      tags: [bundles]
+      summary: Step 1 for a manual run (member with any role but stakeholder); then the same blob and complete steps
+      description: |
+        The body is an unsigned `vgate.bundle/1` manifest with `kind: manual`; the server records the uploader as its
+        origin. Blob uploads and completion for a manual bundle require the uploader's session.
+        It may name its `change`, never a `cost` (422): agent cost is a runner's measurement.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/BundleManifest' } } }
+      responses:
+        '201':
+          {
+            description: pending,
+            content: { application/json: { schema: { $ref: '#/components/schemas/BundleState' } } },
+          }
+        '200':
+          {
+            description: the same manifest again (idempotent),
+            content: { application/json: { schema: { $ref: '#/components/schemas/BundleState' } } },
+          }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /projects/{slug}/facets:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      tags: [runs]
+      summary: The values the run filters can take in this project (services, stages, recent branches)
+      responses:
+        '200':
+          description: facets
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [services, stages, branches]
+                properties:
+                  services: { type: array, items: { type: string } }
+                  stages: { type: array, items: { type: string } }
+                  branches: { type: array, items: { type: string }, description: the 50 most recently seen }
+        '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/runs:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      tags: [runs]
+      summary: The project's runs, newest first
+      parameters:
+        - { name: service, in: query, schema: { type: string } }
+        - { name: stage, in: query, schema: { type: string } }
+        - { name: kind, in: query, schema: { $ref: '#/components/schemas/BundleKind' } }
+        - { name: outcome, in: query, schema: { $ref: '#/components/schemas/Outcome' } }
+        - { name: branch, in: query, schema: { type: string } }
+        - { name: commit, in: query, schema: { type: string }, description: a commit sha prefix (7+ characters) }
+        - { name: origin, in: query, schema: { type: string, enum: [runner, manual] } }
+        - { name: approval, in: query, schema: { type: string, enum: [none, approved, rejected] } }
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          { description: runs, content: { application/json: { schema: { $ref: '#/components/schemas/RunPage' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /runs/{runId}:
+    parameters: [{ $ref: '#/components/parameters/RunId' }]
+    get:
+      tags: [runs]
+      summary: One run with its parsed documents, artifacts and approvals
+      responses:
+        '200':
+          {
+            description: the run,
+            content: { application/json: { schema: { $ref: '#/components/schemas/RunDetail' } } },
+          }
+        '404': { $ref: '#/components/responses/Error' }
+  /runs/{runId}/files/{sha256}:
+    parameters: [{ $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/Sha256' }]
+    get:
+      tags: [runs]
+      summary: A file of the run. Inline only for the allowlisted types (servedAs in packages/schema/bundle.ts); everything else, HTML and SVG included, as an application/octet-stream attachment. Always nosniff and a sandbox CSP.
+      parameters:
+        - { name: download, in: query, schema: { type: boolean }, description: force Content-Disposition attachment }
+      responses:
+        '200': { description: the bytes, content: { '*/*': { schema: { type: string, format: binary } } } }
+        '206':
+          {
+            description: 'a single byte range (Range: bytes=a-b), for video seeking',
+            content: { '*/*': { schema: { type: string, format: binary } } },
+          }
+        '404': { $ref: '#/components/responses/Error' }
+        '416': { $ref: '#/components/responses/Error' }
+
+  /runs/{runId}/approvals:
+    parameters: [{ $ref: '#/components/parameters/RunId' }]
+    post:
+      tags: [approvals]
+      summary: Sign off a run (stakeholder, qa_lead or admin of its project). The uploader of a manual run cannot sign it off.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/ApprovalRequest' } } }
+      responses:
+        '201':
+          {
+            description: recorded,
+            content: { application/json: { schema: { $ref: '#/components/schemas/Approval' } } },
+          }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /projects/{slug}/notifications:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      tags: [notifications]
+      summary: The project's notification rules (secrets never returned)
+      responses:
+        '200':
+          description: rules
+          content:
+            {
+              application/json:
+                {
+                  schema:
+                    {
+                      type: object,
+                      required: [items],
+                      properties: { items: { type: array, items: { $ref: '#/components/schemas/NotificationRule' } } },
+                    },
+                },
+            }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    post:
+      tags: [notifications]
+      summary: Add a rule (project admin)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/NotificationRuleInput' } } }
+      responses:
+        '201':
+          {
+            description: created,
+            content: { application/json: { schema: { $ref: '#/components/schemas/NotificationRule' } } },
+          }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/notifications/{ruleId}:
+    parameters:
+      [
+        { $ref: '#/components/parameters/Slug' },
+        { name: ruleId, in: path, required: true, schema: { type: string, format: uuid } },
+      ]
+    delete:
+      tags: [notifications]
+      summary: Delete a rule (project admin)
+      responses:
+        '204': { description: deleted }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /projects/{slug}/audit:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      tags: [audit]
+      summary: The project's audit entries, newest first (project admin or qa_lead)
+      parameters: [{ $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }]
+      responses:
+        '200':
+          {
+            description: entries,
+            content: { application/json: { schema: { $ref: '#/components/schemas/AuditPage' } } },
+          }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /audit/head:
+    get:
+      tags: [audit]
+      summary: >-
+        The chain's newest entry (instance admin). Keep it outside the database (a ticket, a signed mail, another
+        system) and pass it back to /audit/verify: deleting the newest entries or rewriting the whole chain is caught.
+      responses:
+        '200':
+          description: the head (seq 0 and 64 zeros for an empty log)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [seq, hash]
+                properties:
+                  seq: { type: integer }
+                  hash: { type: string, pattern: '^[0-9a-f]{64}$' }
+        '403': { $ref: '#/components/responses/Error' }
+  /audit/verify:
+    get:
+      tags: [audit]
+      summary: Recompute the whole hash chain (instance admin), optionally against an exported head
+      parameters:
+        - { name: seq, in: query, schema: { type: integer, minimum: 0 }, description: an exported head's seq (with hash) }
+        - { name: hash, in: query, schema: { type: string, pattern: '^[0-9a-f]{64}$' }, description: that head's hash }
+      responses:
+        '200':
+          description: result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, entries]
+                properties:
+                  ok: { type: boolean, description: the chain verifies and (with an anchor) still reaches it unchanged }
+                  entries: { type: integer }
+                  brokenAt:
+                    { type: [integer, 'null'], description: the first sequence number whose hash does not match }
+                  anchorOk:
+                    {
+                      type: [boolean, 'null'],
+                      description: 'with seq and hash: whether the entry at seq still has that hash; null without them',
+                    }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /projects/{slug}/changes:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      tags: [changes]
+      summary: The project's changes (pull requests, merge requests, branches), most recently active first
+      description: |
+        An activity feed: a change groups every run whose manifest names the same `change.id`, and changes are ordered
+        by their latest run, newest first, with a keyset cursor on that run. A change that becomes active again moves to
+        the top, so a client paging through may meet it twice and should de-duplicate by `id`.
+
+        A change's state is derived, never stored, by the same rule as the GitHub status (see GithubIntegration), over
+        the change's decisions on its head: the newest commit its runner runs reported (pull-request head commits
+        when it has any, else checked-out commits), the one that first appeared last; a late run for an older commit
+        never moves the head back. Any group failed, rejected or held by a rejection: `rejected`; else any group
+        waiting for a person, or a group that decided on an earlier commit but not yet on the head (unless
+        acknowledged): `open`; else `accepted`. Nothing decided on the head: `open`. Known limit: filtering by state
+        reads every change run of the project (about 0.3 s at 200,000 runs). Its title, branch, pull request and revert mark come from runner runs
+        only (a manual upload never renames a change, points it elsewhere or marks it a revert); a change with only
+        manual runs is listed here but not counted in the KPIs. Runs of a runner revoked later still count: they were
+        valid when they were made.
+      parameters:
+        - { name: state, in: query, schema: { type: string, enum: [open, accepted, rejected] } }
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200': { description: changes, content: { application/json: { schema: { $ref: '#/components/schemas/ChangePage' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/changes/{changeId}:
+    parameters: [{ $ref: '#/components/parameters/Slug' }, { $ref: '#/components/parameters/ChangeId' }]
+    get:
+      tags: [changes]
+      summary: One change with all its runs, oldest first (each run's latest sign-off is its `approval`), and the incidents linked to it
+      responses:
+        '200': { description: the change, content: { application/json: { schema: { $ref: '#/components/schemas/ChangeDetail' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/kpis:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      tags: [stats]
+      summary: Change-level quality numbers over a window (the five KPIs of docs/architecture-platform.md)
+      description: |
+        Counted over changes whose first run falls in the window. A change is accepted by the rule on GET
+        /projects/{slug}/changes (the one the GitHub status follows). Accepted, rework, revert and cost are per change;
+        human review time is the time from a run that needed a person to its first sign-off, summed per accepted
+        change (zero for a change that needed nobody). Escaped defects are incidents detected in the window. Every
+        ratio is null when its denominator is zero.
+      parameters: [{ name: days, in: query, schema: { type: integer, minimum: 1, maximum: 365, default: 30 } }]
+      responses:
+        '200': { description: KPIs, content: { application/json: { schema: { $ref: '#/components/schemas/Kpis' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/incidents:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      tags: [incidents]
+      summary: Escaped defects (bugs found after a change shipped), newest first
+      parameters: [{ $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }]
+      responses:
+        '200': { description: incidents, content: { application/json: { schema: { $ref: '#/components/schemas/IncidentPage' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    post:
+      tags: [incidents]
+      summary: Record an escaped defect (engineer, qa_lead or admin). Audited.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/IncidentInput' } } }
+      responses:
+        '201': { description: recorded, content: { application/json: { schema: { $ref: '#/components/schemas/Incident' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/incidents/{incidentId}:
+    parameters: [{ $ref: '#/components/parameters/Slug' }, { name: incidentId, in: path, required: true, schema: { type: string, format: uuid } }]
+    patch:
+      tags: [incidents]
+      summary: Update an incident (engineer, qa_lead or admin) - resolve it, or name the regression test that now guards it. Audited.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status: { type: string, enum: [open, resolved] }
+                regressionTest: { type: [string, 'null'], maxLength: 200, description: 'the test that guards it now, e.g. [INC-3] ...' }
+                changeId:
+                  {
+                    type: [string, 'null'],
+                    pattern: '^(pr-[1-9][0-9]{0,9}|mr-[1-9][0-9]{0,9}|branch-[a-z0-9][a-z0-9-]{0,80}-[0-9a-f]{8})$',
+                    description: the change that introduced it, when known,
+                  }
+      responses:
+        '200': { description: updated, content: { application/json: { schema: { $ref: '#/components/schemas/Incident' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/integrations/github:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      tags: [integrations]
+      summary: The project's GitHub sign-off status integration (project admin or qa_lead; the token is never returned)
+      responses:
+        '200': { description: integration, content: { application/json: { schema: { $ref: '#/components/schemas/GithubIntegration' } } } }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    put:
+      tags: [integrations]
+      summary: Configure it (project admin). Needs VGATE_SECRET_KEY on the server; the token is stored encrypted. Audited.
+      description: |
+        With it, every completed decision run whose pull request names its head commit (`pullRequest.headSha`, full
+        length; never `commit.sha`, which may be a merge ref) sets the commit status `vgate/sign-off` on that commit;
+        how the state is computed is on the GithubIntegration schema. One repository belongs to one project: saving
+        a repository another project uses answers 409. Saving drops statuses queued for an old repository and
+        re-sends the current status of every commit with a decision in the last 30 days and of every commit whose
+        status had been given up on. Make `vgate/sign-off` a required check and the approval in vgate is what lets the
+        pull request merge.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/GithubIntegrationInput' } } }
+      responses:
+        '200': { description: configured, content: { application/json: { schema: { $ref: '#/components/schemas/GithubIntegration' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [integrations]
+      summary: Remove it and its token (project admin). Audited.
+      responses:
+        '204': { description: removed }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/stats:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      tags: [stats]
+      summary: Quality numbers over a window
+      parameters: [{ name: days, in: query, schema: { type: integer, minimum: 1, maximum: 365, default: 30 } }]
+      responses:
+        '200': { description: stats, content: { application/json: { schema: { $ref: '#/components/schemas/Stats' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+components:
+  parameters:
+    Slug: { name: slug, in: path, required: true, schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,62}$' } }
+    UserId: { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+    RunId: { name: runId, in: path, required: true, schema: { type: string, format: uuid } }
+    BundleId: { name: bundleId, in: path, required: true, schema: { type: string, format: uuid } }
+    Sha256: { name: sha256, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{64}$' } }
+    ChangeId: { name: changeId, in: path, required: true, schema: { type: string, pattern: '^(pr-[1-9][0-9]{0,9}|mr-[1-9][0-9]{0,9}|branch-[a-z0-9][a-z0-9-]{0,80}-[0-9a-f]{8})$' } }
+    Cursor: { name: cursor, in: query, schema: { type: string } }
+    Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+
+  responses:
+    Error:
+      description: an error
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Me:
+      description: the signed-in user
+      content: { application/json: { schema: { $ref: '#/components/schemas/Me' } } }
+
+  schemas:
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          {
+            type: string,
+            description: 'a stable code: bad_request, unauthorized, forbidden, not_found, conflict, unprocessable, too_large, range_not_satisfiable, request_timeout, rate_limited, unavailable, internal',
+          }
+        message: { type: string, description: one sentence for a person }
+        details: { type: array, items: { type: string } }
+    Health:
+      type: object
+      required: [status, version]
+      properties:
+        status: { type: string, enum: [ok, unavailable] }
+        version: { type: string }
+        checks: { type: object, additionalProperties: { type: string } }
+
+    InstanceRole: { type: string, enum: [admin, member] }
+    ProjectRole: { type: string, enum: [admin, qa_lead, engineer, stakeholder] }
+    Locale: { type: string, enum: [id, en] }
+    User:
+      type: object
+      required: [id, email, name, role, disabled, hasPassword, mustChangePassword, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        name: { type: string }
+        role: { $ref: '#/components/schemas/InstanceRole' }
+        disabled: { type: boolean }
+        hasPassword: { type: boolean }
+        mustChangePassword:
+          {
+            type: boolean,
+            description: 'true after an admin set the password: until POST /auth/password, every other session endpoint but GET /auth/me and POST /auth/logout answers 403 forbidden',
+          }
+        locale: { $ref: '#/components/schemas/Locale' }
+        createdAt: { type: string, format: date-time }
+    Me:
+      type: object
+      required: [user, memberships, csrfToken]
+      properties:
+        user: { $ref: '#/components/schemas/User' }
+        memberships:
+          type: array
+          items:
+            type: object
+            required: [project, role]
+            properties:
+              project: { type: string, description: slug }
+              role: { $ref: '#/components/schemas/ProjectRole' }
+        csrfToken: { type: string }
+    SetupRequest:
+      type: object
+      required: [email, name, password]
+      properties:
+        email: { type: string, format: email, maxLength: 320 }
+        name: { type: string, minLength: 1, maxLength: 200 }
+        password: { type: string, minLength: 12, maxLength: 256 }
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, maxLength: 320 }
+        password: { type: string, maxLength: 256 }
+    CreateUserRequest:
+      type: object
+      required: [email, name]
+      properties:
+        email: { type: string, format: email, maxLength: 320 }
+        name: { type: string, minLength: 1, maxLength: 200 }
+        role: { $ref: '#/components/schemas/InstanceRole' }
+        password: { type: string, minLength: 12, maxLength: 256 }
+        locale: { $ref: '#/components/schemas/Locale' }
+
+    Project:
+      type: object
+      required: [slug, name, createdAt]
+      properties:
+        slug: { type: string }
+        name: { type: string }
+        repoUrl: { type: [string, 'null'] }
+        createdAt: { type: string, format: date-time }
+        myRole:
+          {
+            oneOf: [{ $ref: '#/components/schemas/ProjectRole' }, { type: 'null' }],
+            description: the caller's role; null for an instance admin who is not a member,
+          }
+    CreateProjectRequest:
+      type: object
+      required: [slug, name]
+      properties:
+        slug: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,62}$' }
+        name: { type: string, minLength: 1, maxLength: 200 }
+        repoUrl: { type: string, format: uri, maxLength: 500 }
+    Member:
+      type: object
+      required: [user, role, addedAt]
+      properties:
+        user: { $ref: '#/components/schemas/User' }
+        role: { $ref: '#/components/schemas/ProjectRole' }
+        addedAt: { type: string, format: date-time }
+
+    EnrollRequest:
+      type: object
+      required: [token, name, publicKey]
+      properties:
+        token: { type: string }
+        name: { type: string, minLength: 1, maxLength: 100, description: 'e.g. github-actions or a host name' }
+        publicKey: { type: string, description: PEM-encoded Ed25519 SubjectPublicKeyInfo }
+    EnrollResponse:
+      type: object
+      required: [runnerId, keyId, project]
+      properties:
+        runnerId: { type: string, format: uuid }
+        keyId: { type: string, description: 'what `vgate.signature/1` names as keyId' }
+        project: { type: string }
+    Runner:
+      type: object
+      required: [id, name, keyId, project, enrolledAt, revoked]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        keyId: { type: string }
+        project: { type: string }
+        enrolledAt: { type: string, format: date-time }
+        enrolledBy: { type: [string, 'null'], description: user name }
+        lastSeenAt: { type: [string, 'null'], format: date-time }
+        revoked: { type: boolean }
+        revokedAt: { type: [string, 'null'], format: date-time }
+
+    BundleKind:
+      { type: string, enum: [gate, guard, decision, resources, mutation, migrations, smoke, canary, manual, other] }
+    Outcome: { type: string, enum: [passed, failed, attention, neutral] }
+    ArtifactKind: { type: string, enum: [screenshot, video, trace, log, junit, report, other] }
+    BundleFile:
+      type: object
+      required: [path, sha256, size, mediaType]
+      properties:
+        path: { type: string }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        size: { type: integer, minimum: 0 }
+        mediaType: { type: string }
+    BundleManifest:
+      description: packages/schema/bundle.ts is authoritative (validateManifest); this mirrors it
+      type: object
+      required:
+        [
+          schema,
+          id,
+          project,
+          stage,
+          kind,
+          title,
+          outcome,
+          verdict,
+          summary,
+          commit,
+          startedAt,
+          finishedAt,
+          vgateVersion,
+          documents,
+          artifacts,
+        ]
+      properties:
+        schema: { const: vgate.bundle/1 }
+        id: { type: string, format: uuid }
+        project: { type: string }
+        service: { type: string }
+        stage: { type: string }
+        kind: { $ref: '#/components/schemas/BundleKind' }
+        title: { type: string }
+        outcome: { $ref: '#/components/schemas/Outcome' }
+        verdict: { type: string }
+        summary: { type: string }
+        commit:
+          type: object
+          required: [sha, dirty]
+          properties:
+            sha: { type: [string, 'null'] }
+            branch: { type: string }
+            dirty: { type: boolean }
+        pullRequest:
+          {
+            type: object,
+            required: [number],
+            properties:
+              {
+                number: { type: integer },
+                url: { type: string },
+                headSha: { type: string, pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$', description: 'the request head commit (full); where the vgate/sign-off status goes' },
+              },
+          }
+        build: { type: object, required: [digest], properties: { digest: { type: string } } }
+        ci:
+          {
+            type: object,
+            required: [provider],
+            properties:
+              {
+                provider: { type: string },
+                runUrl: { type: string },
+                job: { type: string },
+                sha: { type: string, description: 'the commit CI checked out (GITHUB_SHA, CI_COMMIT_SHA); compare with commit.sha' },
+              },
+          }
+        change: { $ref: '#/components/schemas/ChangeRef' }
+        cost: { $ref: '#/components/schemas/Cost' }
+        startedAt: { type: string, format: date-time }
+        finishedAt: { type: string, format: date-time }
+        vgateVersion: { type: string }
+        documents:
+          type: array
+          items:
+            {
+              allOf:
+                [
+                  { $ref: '#/components/schemas/BundleFile' },
+                  { type: object, required: [schema], properties: { schema: { type: string } } },
+                ],
+            }
+        artifacts:
+          type: array
+          items:
+            {
+              allOf:
+                [
+                  { $ref: '#/components/schemas/BundleFile' },
+                  {
+                    type: object,
+                    required: [kind],
+                    properties: { kind: { $ref: '#/components/schemas/ArtifactKind' }, test: { type: string } },
+                  },
+                ],
+            }
+    SignedBundle:
+      type: object
+      required: [payload, signature]
+      properties:
+        payload: { $ref: '#/components/schemas/BundleManifest' }
+        signature:
+          type: object
+          required: [schema, algorithm, keyId, signedAt, digest]
+          properties:
+            schema: { const: vgate.signature/1 }
+            algorithm: { const: ed25519 }
+            keyId: { type: string }
+            signedAt: { type: string, format: date-time }
+            digest:
+              {
+                type: string,
+                description: 'base64 Ed25519 signature over canonicalJson({payload, algorithm, keyId, signedAt, oidc?}) (packages/verification/signing.ts)',
+              }
+            oidc: { type: object, additionalProperties: { type: string } }
+    BundleState:
+      type: object
+      required: [bundleId, state, missing]
+      properties:
+        bundleId: { type: string, format: uuid }
+        state: { type: string, enum: [pending, complete] }
+        missing: { type: array, items: { type: string }, description: sha256 of the blobs still to upload }
+        runId: { type: [string, 'null'], format: uuid }
+
+    RunOrigin:
+      type: object
+      required: [type]
+      properties:
+        type: { type: string, enum: [runner, manual] }
+        runner: { type: string, description: runner name (type runner) }
+        runnerRevoked: { type: boolean }
+        user: { type: string, description: uploader's name (type manual) }
+        userId: { type: string, format: uuid, description: uploader's id (type manual) }
+    RunSummary:
+      type: object
+      required:
+        [id, project, stage, kind, title, outcome, verdict, summary, commit, startedAt, receivedAt, origin, approval]
+      properties:
+        id: { type: string, format: uuid }
+        project: { type: string }
+        service: { type: [string, 'null'] }
+        stage: { type: string }
+        kind: { $ref: '#/components/schemas/BundleKind' }
+        title: { type: string }
+        outcome: { $ref: '#/components/schemas/Outcome' }
+        verdict: { type: string }
+        summary: { type: string }
+        commit:
+          {
+            type: object,
+            required: [sha, dirty],
+            properties: { sha: { type: [string, 'null'] }, branch: { type: string }, dirty: { type: boolean } },
+          }
+        pullRequest:
+          {
+            type: [object, 'null'],
+            properties:
+              {
+                number: { type: integer },
+                url: { type: string },
+                headSha: { type: string, description: the pull request's head commit (runner runs only) },
+              },
+          }
+        ci:
+          {
+            type: [object, 'null'],
+            properties:
+              {
+                provider: { type: string },
+                runUrl: { type: string },
+                job: { type: string },
+                sha: { type: string, description: 'the commit CI checked out; differs from commit.sha when the evidence judged another commit' },
+              },
+          }
+        startedAt: { type: string, format: date-time }
+        receivedAt: { type: string, format: date-time }
+        origin: { $ref: '#/components/schemas/RunOrigin' }
+        approval: { type: string, enum: [none, approved, rejected], description: the latest sign-off decision }
+        screenshots: { type: integer, description: how many screenshot artifacts }
+        change: { oneOf: [{ $ref: '#/components/schemas/ChangeRef' }, { type: 'null' }] }
+        cost: { oneOf: [{ $ref: '#/components/schemas/Cost' }, { type: 'null' }] }
+    RunPage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/RunSummary' } }
+        nextCursor: { type: [string, 'null'] }
+    RunFile:
+      type: object
+      required: [path, sha256, size, mediaType, role]
+      properties:
+        path: { type: string }
+        sha256: { type: string }
+        size: { type: integer }
+        mediaType: { type: string }
+        role: { type: string, enum: [document, artifact] }
+        kind: { $ref: '#/components/schemas/ArtifactKind' }
+        schema: { type: string }
+        test: { type: string }
+    RunDetail:
+      allOf:
+        - { $ref: '#/components/schemas/RunSummary' }
+        - type: object
+          required: [files, documents, documentsTruncated, approvals, signature, vgateVersion, finishedAt]
+          properties:
+            finishedAt: { type: string, format: date-time }
+            vgateVersion: { type: string }
+            build: { type: [object, 'null'], properties: { digest: { type: string } } }
+            files: { type: array, items: { $ref: '#/components/schemas/RunFile' } }
+            documents:
+              type: object
+              description: each document's parsed JSON, keyed by its path (verdict.json -> the vgate.verdict/1 object)
+              additionalProperties: true
+            approvals: { type: array, items: { $ref: '#/components/schemas/Approval' } }
+            signature:
+              type: object
+              required: [verified]
+              properties:
+                verified: { type: boolean, description: false only for manual runs }
+                keyId: { type: string }
+                signedAt: { type: string, format: date-time }
+            consistency:
+              type: array
+              items: { type: string }
+              description: disagreements between the manifest and its documents the server found (empty when consistent)
+            documentsTruncated:
+              type: array
+              items: { type: string }
+              description: >-
+                paths of documents larger than 256 KiB: not in `documents`; read them through
+                /runs/{runId}/files/{sha256} (their verdicts were still checked)
+
+    EnrollmentToken:
+      type: object
+      required: [id, issuedBy, createdAt, expiresAt, state]
+      properties:
+        id: { type: string, format: uuid }
+        issuedBy:
+          { type: object, required: [id, name], properties: { id: { type: string, format: uuid }, name: { type: string } } }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        usedAt: { type: [string, 'null'], format: date-time }
+        revokedAt: { type: [string, 'null'], format: date-time }
+        state: { type: string, enum: [active, used, revoked, expired] }
+
+    ApprovalRequest:
+      type: object
+      required: [decision]
+      properties:
+        decision: { type: string, enum: [approve, reject] }
+        comment: { type: string, maxLength: 4000 }
+        acknowledgeMissing:
+          type: boolean
+          description: 'qa_lead or admin only, with decision approve, a comment saying why, on the latest decision for its commit (else 409): the services and stages that decided on an earlier commit of the change but will not decide on this one (removed for good) no longer hold it. Audited.'
+    Approval:
+      type: object
+      required: [id, decision, user, at]
+      properties:
+        id: { type: string, format: uuid }
+        decision: { type: string, enum: [approve, reject] }
+        comment: { type: [string, 'null'] }
+        user:
+          {
+            type: object,
+            required: [id, name],
+            properties: { id: { type: string, format: uuid }, name: { type: string }, email: { type: string } },
+          }
+        role: { $ref: '#/components/schemas/ProjectRole' }
+        at: { type: string, format: date-time }
+        acknowledgesMissing: { type: boolean, description: the approval acknowledged missing decisions (ApprovalRequest.acknowledgeMissing) }
+
+    NotificationEvent: { type: string, enum: [run.failed, run.attention, run.passed, approval.recorded] }
+    NotificationRuleInput:
+      type: object
+      required: [channel, target, events]
+      properties:
+        channel: { type: string, enum: [slack, email, webhook] }
+        target:
+          {
+            type: string,
+            maxLength: 1000,
+            description: 'slack: incoming-webhook URL; email: address; webhook: https URL',
+          }
+        events: { type: array, minItems: 1, items: { $ref: '#/components/schemas/NotificationEvent' } }
+        locale: { $ref: '#/components/schemas/Locale' }
+        filter: { type: object, properties: { stage: { type: string }, service: { type: string } } }
+    NotificationRule:
+      allOf:
+        - { $ref: '#/components/schemas/NotificationRuleInput' }
+        - type: object
+          required: [id, createdAt]
+          properties:
+            id: { type: string, format: uuid }
+            createdAt: { type: string, format: date-time }
+            hasSecret:
+              {
+                type: boolean,
+                description: 'webhook rules are signed (X-Vgate-Signature: sha256=<hmac>); the secret is shown once at creation in `secret`',
+              }
+            secret: { type: string, description: only in the 201 response of a webhook rule }
+
+    AuditEntry:
+      type: object
+      required: [seq, at, actor, action, target, hash]
+      properties:
+        seq: { type: integer }
+        at: { type: string, format: date-time }
+        actor:
+          {
+            type: object,
+            required: [type],
+            properties:
+              { type: { type: string, enum: [user, runner, system] }, id: { type: string }, name: { type: string } },
+          }
+        action:
+          {
+            type: string,
+            description: 'e.g. run.created, approval.recorded, runner.enrolled, runner.revoked, member.role_changed, user.created',
+          }
+        target: { type: string }
+        details: { type: object, additionalProperties: true }
+        hash: { type: string }
+    AuditPage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/AuditEntry' } }
+        nextCursor: { type: [string, 'null'] }
+
+    ChangeRef:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string, description: 'pr-<n>, mr-<n> or branch-<slug>-<8 hex> (packages/schema/bundle.ts changeIdOf)' }
+        revert: { type: boolean, description: the change undoes an earlier one }
+    Cost:
+      type: object
+      description: what producing the evidence cost, when an agent did the work; at least one of usd or tokens
+      properties:
+        usd: { type: number, minimum: 0, maximum: 100000 }
+        inputTokens: { type: number, minimum: 0 }
+        outputTokens: { type: number, minimum: 0 }
+        agent: { type: string, maxLength: 100 }
+    ChangeSummary:
+      type: object
+      required: [id, title, state, firstRunAt, lastRunAt, runs, reworked, revert, manualOnly]
+      properties:
+        id: { type: string }
+        title: { type: string, description: the latest run's title }
+        pullRequest:
+          {
+            type: [object, 'null'],
+            properties: { number: { type: integer }, url: { type: string }, headSha: { type: string } },
+          }
+        branch: { type: [string, 'null'] }
+        state: { type: string, enum: [open, accepted, rejected], description: 'the rule on GET /projects/{slug}/changes' }
+        firstRunAt: { type: string, format: date-time }
+        lastRunAt: { type: string, format: date-time }
+        acceptedAt:
+          {
+            type: [string, 'null'],
+            format: date-time,
+            description: 'when the change last became accepted, replaying its history (every decision arrival and every sign-off on its head''s decisions, in time order): the arrival of the decision that passed it, or the sign-off that cleared it. A later redundant approval or a later passing re-run never moves it. Null unless accepted',
+          }
+        runs: { type: integer }
+        reworked:
+          {
+            type: boolean,
+            description: 'within one group of gate or decision runs (same kind, service and stage), a run failed or needed a person and a later run of that group is on a different commit (the code changed in response). A re-run on the same commit, a problem in one service and a pass in another, or one approved decision is not rework',
+          }
+        revert: { type: boolean }
+        manualOnly: { type: boolean, description: every run of the change is a manual result; such a change is listed but not counted in the KPIs }
+        humanReviewHours: { type: [number, 'null'], description: summed time from a run needing a person to its first sign-off; 0 when nobody was needed; null while open }
+        costUsd: { type: [number, 'null'], description: summed cost.usd of its runs; null when none reported one }
+    ChangePage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/ChangeSummary' } }
+        nextCursor: { type: [string, 'null'] }
+    ChangeDetail:
+      allOf:
+        - { $ref: '#/components/schemas/ChangeSummary' }
+        - type: object
+          required: [timeline]
+          properties:
+            timeline: { type: array, items: { $ref: '#/components/schemas/RunSummary' }, description: every run of the change, oldest first }
+            incidents: { type: array, items: { $ref: '#/components/schemas/Incident' } }
+            head:
+              type: [object, 'null']
+              description: the change's current head and how each expected decision group stands on it (the shared rule of decisions.ts); null when the change has no decision yet
+              required: [sha, groups]
+              properties:
+                sha: { type: string }
+                groups:
+                  type: array
+                  items:
+                    type: object
+                    required: [service, stage, state]
+                    properties:
+                      service: { type: [string, 'null'] }
+                      stage: { type: string }
+                      state: { type: string, enum: [clear, waiting, blocked, missing], description: 'missing: decided on an earlier commit of the change but not yet on this head' }
+                      runId: { type: [string, 'null'], format: uuid, description: the group's latest decision on the head, when there is one }
+                      reason: { type: string, description: one plain sentence, e.g. "rejected by Rina; sign off the new run" }
+                acknowledgeable: { type: boolean, description: true when only missing groups block and the head's latest decision can take an acknowledgeMissing approval }
+    Kpis:
+      type: object
+      required: [days, changes, accepted, acceptanceRate, reworkRate, reverts, revertRate, escapedDefects, humanReview, cost, weekly]
+      properties:
+        days: { type: integer }
+        changes: { type: integer, description: changes whose first run is in the window }
+        accepted: { type: integer, description: 'KPI 1: accepted changes' }
+        acceptanceRate: { type: [number, 'null'] }
+        humanReview:
+          type: object
+          required: [medianHours, unattendedShare]
+          description: 'KPI 2: human review time per accepted change'
+          properties:
+            medianHours: { type: [number, 'null'] }
+            unattendedShare: { type: [number, 'null'], description: share of accepted changes no person had to look at }
+        reworkRate: { type: [number, 'null'], description: 'KPI 3: share of accepted changes that were reworked' }
+        reverts: { type: integer, description: 'KPI 4a: reverting changes in the window' }
+        revertRate: { type: [number, 'null'], description: accepted reverts / accepted changes (at most 1) }
+        escapedDefects: { type: integer, description: 'KPI 4b: incidents detected in the window' }
+        cost:
+          type: object
+          required: [totalUsd, perAcceptedChangeUsd, measuredChanges]
+          description: 'KPI 5: compute and token cost per accepted change'
+          properties:
+            totalUsd: { type: number, description: summed costUsd of the window's changes, whatever their state }
+            perAcceptedChangeUsd: { type: [number, 'null'], description: over accepted changes that reported a cost }
+            measuredChanges: { type: integer, description: changes with at least one run reporting cost.usd }
+        weekly:
+          type: array
+          items:
+            type: object
+            required: [weekStart, changes, accepted, reworked, reverts, escapedDefects, costUsd]
+            properties:
+              weekStart: { type: string, format: date, description: Monday (UTC) }
+              changes: { type: integer }
+              accepted: { type: integer }
+              reworked: { type: integer, description: accepted changes that were reworked (the numerator of reworkRate) }
+              reverts: { type: integer }
+              escapedDefects: { type: integer }
+              costUsd: { type: number }
+    IncidentInput:
+      type: object
+      required: [title, severity, detectedAt]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+        severity: { type: string, enum: [critical, high, medium, low] }
+        detectedAt: { type: string, format: date-time }
+        description: { type: string, maxLength: 8000 }
+        link: { type: string, format: uri, maxLength: 1000, description: 'http(s) only: the ticket or postmortem' }
+        changeId:
+          {
+            type: string,
+            pattern: '^(pr-[1-9][0-9]{0,9}|mr-[1-9][0-9]{0,9}|branch-[a-z0-9][a-z0-9-]{0,80}-[0-9a-f]{8})$',
+            description: the change that introduced it, when known,
+          }
+        service: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,62}$' }
+    Incident:
+      allOf:
+        - { $ref: '#/components/schemas/IncidentInput' }
+        - type: object
+          required: [id, status, reportedBy, createdAt]
+          properties:
+            id: { type: string, format: uuid }
+            status: { type: string, enum: [open, resolved] }
+            regressionTest: { type: [string, 'null'] }
+            reportedBy: { type: object, required: [id, name], properties: { id: { type: string, format: uuid }, name: { type: string } } }
+            createdAt: { type: string, format: date-time }
+            resolvedAt: { type: [string, 'null'], format: date-time }
+    IncidentPage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Incident' } }
+        nextCursor: { type: [string, 'null'] }
+    GithubIntegrationInput:
+      type: object
+      required: [repo, token]
+      properties:
+        repo: { type: string, pattern: '^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$', description: owner/name }
+        token: { type: string, minLength: 20, maxLength: 400, description: 'a fine-grained token with "Commit statuses: write" on that repository only' }
+    GithubIntegration:
+      type: object
+      description: |
+        The commit status `vgate/sign-off` on a pull request's head commit (keyed on `pullRequest.headSha`: a decision
+        without it counts for its change but sets no status; two pull requests with the same head share one status)
+        is computed when it is sent, from every decision run for that commit, by the rule a change's state follows.
+        Runs are grouped by (service, stage); each group stands for its latest decision in completion order (seq) and
+        that run's latest sign-off: failed or rejected is `failure`; passed, or approved after it needed a person
+        (`attention` or `neutral`), is `success`; else `pending`. A rejection holds the group at `failure` ("Rejected in
+        vgate by <name>; sign off the new run") until a newer decision of the group is approved or the rejected run
+        itself is approved again; a pass on its own does not lift it, and approving a failed run never does. Every
+        (service, stage) that decided on any commit of the same change or pull request is expected: one that has not
+        decided on this commit is `pending` ("Waiting for <group> on this commit") unless a qa_lead or admin
+        acknowledged it (ApprovalRequest.acknowledgeMissing). Groups combine: any `failure` fails; else any `pending`
+        is pending; else `success`; the description names the blocking group. Signers' names appear in descriptions,
+        visible to everyone who can read the repository. Deliveries run under a per-commit lock, are retried with
+        backoff for about a day (a new event restarts the attempts), and are given up at once when GitHub reports the
+        repository moved (301/307).
+      required: [configured, statusContext]
+      properties:
+        configured: { type: boolean }
+        repo: { type: [string, 'null'] }
+        statusContext: { type: string, description: always vgate/sign-off }
+        lastDeliveredAt: { type: [string, 'null'], format: date-time }
+        lastError:
+          type: [string, 'null']
+          description: 'the last delivery failure, as GitHub answered (no token), or "repository moved or renamed: <location>"'
+    Stats:
+      type: object
+      required: [days, runs, byOutcome, manualShare, passRate, signOff, daily]
+      properties:
+        days: { type: integer }
+        runs: { type: integer }
+        byOutcome:
+          {
+            type: object,
+            required: [passed, failed, attention, neutral],
+            properties:
+              {
+                passed: { type: integer },
+                failed: { type: integer },
+                attention: { type: integer },
+                neutral: { type: integer },
+              },
+          }
+        manualShare: { type: number, description: share of runs that are manual, 0-1 }
+        passRate: { type: [number, 'null'], description: passed / (passed + failed + attention) }
+        signOff:
+          {
+            type: object,
+            required: [approved, rejected, pending, medianHours],
+            properties:
+              {
+                approved: { type: integer },
+                rejected: { type: integer },
+                pending: { type: integer },
+                medianHours: { type: [number, 'null'] },
+              },
+          }
+        daily:
+          type: array
+          items:
+            type: object
+            required: [date, passed, failed, attention, neutral, manual]
+            properties:
+              date: { type: string, format: date }
+              passed: { type: integer }
+              failed: { type: integer }
+              attention: { type: integer }
+              neutral: { type: integer }
+              manual: { type: integer }

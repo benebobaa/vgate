@@ -1,0 +1,12 @@
+# Build context is the repository root; send only what the image needs.
+*
+!apps/server
+!apps/dashboard
+!packages/schema
+!packages/verification/signing.ts
+**/node_modules
+**/.vite
+**/dist
+**/test-results
+**/playwright-report
+apps/server/test

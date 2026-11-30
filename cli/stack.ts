@@ -7,7 +7,7 @@ import { envDown, envStatus, envUp, readState } from '../framework/env/lifecycle
 import type { ProjectConfig } from '../framework/project.ts';
 import { stackUp } from './doctor.ts';
 import { CLI, EXIT, UsageError, tail, type Result } from './output.ts';
-import { prepare, stepEnv, type Runtime } from './runtime.ts';
+import { prepare, stepEnv, withoutJudgeSecrets, type Runtime } from './runtime.ts';
 import { sweepMutate } from './mutate.ts';
 import { sweepResources } from './resources.ts';
 
@@ -35,7 +35,7 @@ export function runStreamed(command: string, args: string[], options: StreamOpti
     const chunks: Buffer[] = [];
     const child = spawn(command, args, {
       cwd: options.cwd,
-      env: options.env ?? process.env,
+      env: options.env ?? withoutJudgeSecrets(process.env),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const take = (chunk: Buffer) => {
@@ -151,7 +151,7 @@ async function stackAction(project: ProjectConfig, runtime: Runtime, options: St
 
   const run = await runStreamed('bash', [script, action], {
     cwd: root,
-    env: { ...process.env, ...stepEnv(project, runtime), SERVICE: service, TEST_ENV: options.env },
+    env: { ...withoutJudgeSecrets(process.env), ...stepEnv(project, runtime), SERVICE: service, TEST_ENV: options.env },
     live: options.live,
   });
   const ok = run.code === 0;

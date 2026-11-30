@@ -1,0 +1,6 @@
+dist
+node_modules
+src/api/schema.ts
+bun.lock
+test-results
+playwright-report

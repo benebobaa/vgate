@@ -1,0 +1,32 @@
+{
+  "name": "@vgate/server",
+  "version": "0.1.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "The self-hosted vgate server: signed evidence bundles, runs, files, sign-off, audit, notifications and stats",
+  "type": "module",
+  "engines": {
+    "bun": ">=1.4.4"
+  },
+  "scripts": {
+    "dev": "bun --watch src/main.ts",
+    "start": "bun dist/server.js",
+    "build": "bun scripts/build.ts",
+    "test": "bun test --timeout 60000",
+    "test:docker-smoke": "bun scripts/docker-smoke.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "lint": "tsc -p tsconfig.json && prettier --check \"src/**/*.ts\" \"test/**/*.ts\" \"scripts/**/*.ts\" README.md",
+    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\" \"scripts/**/*.ts\" README.md"
+  },
+  "dependencies": {
+    "hono": "4.13.18",
+    "nodemailer": "10.5.0",
+    "openid-client": "6.9.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.4",
+    "prettier": "3.9.10",
+    "typescript": "5.9.3"
+  }
+}

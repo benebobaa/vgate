@@ -1,0 +1,903 @@
+/**
+ * Each vgate document rendered for people: a gate verdict, a merge decision, resource budgets, a guard report, a
+ * mutation report; anything else as data. Every value is rendered as text. Every field is checked before use:
+ * documents are untrusted JSON from any vgate version.
+ */
+import { useQuery } from '@tanstack/react-query';
+import { useState, type ReactNode } from 'react';
+import { fileUrl } from '../../api/client.ts';
+import { ToneBadge } from '../../components/Badges.tsx';
+import { Icon } from '../../components/Icon.tsx';
+import { JsonViewer } from '../../components/JsonViewer.tsx';
+import { ErrorState, Mono, Skeleton } from '../../components/ui.tsx';
+import {
+  documentKind,
+  list,
+  MAX_DOCUMENT_RENDER,
+  num,
+  orderedDocuments,
+  schemaOf,
+  str,
+  strings,
+  survivors,
+  truncatedDocuments,
+  type Decision,
+  type GateVerdict,
+  type GuardReport,
+  type MutationReport,
+  type ResourcesReport,
+  type TestFailure,
+} from '../../evidence/documents.ts';
+import { useI18n } from '../../i18n/index.tsx';
+import { shortSha } from '../../lib/format.ts';
+import { severityTone, verdictTone } from '../../lib/outcome.ts';
+
+function DocCard({
+  title,
+  verdict,
+  path,
+  doc,
+  children,
+}: {
+  title: ReactNode;
+  verdict?: { word: string; label: string };
+  path: string;
+  doc: unknown;
+  children: ReactNode;
+}) {
+  const { t } = useI18n();
+  const [raw, setRaw] = useState(false);
+  return (
+    <article className="doc">
+      <header className="doc__head">
+        <div>
+          <h3 className="doc__title">{title}</h3>
+          <p className="doc__path">
+            <Mono>{path}</Mono>
+          </p>
+        </div>
+        {verdict && (
+          <ToneBadge tone={verdictTone(verdict.word)} size="md">
+            {verdict.label}
+          </ToneBadge>
+        )}
+      </header>
+      <div className="doc__body">{children}</div>
+      <footer className="doc__foot">
+        <button type="button" className="btn btn--ghost btn--sm" aria-expanded={raw} onClick={() => setRaw((v) => !v)}>
+          {raw ? t.run.hideRaw : t.run.showRaw}
+        </button>
+        {raw && <JsonViewer value={doc} label={`${t.run.rawJson}: ${path}`} />}
+      </footer>
+    </article>
+  );
+}
+
+function Block({ title, children, tone }: { title: ReactNode; children: ReactNode; tone?: 'failed' | 'attention' }) {
+  return (
+    <section className={`block${tone ? ` block--${tone}` : ''}`}>
+      <h4 className="block__title">{title}</h4>
+      {children}
+    </section>
+  );
+}
+
+function Lines({ items, mono }: { items: string[]; mono?: boolean }) {
+  return (
+    <ul className={`lines${mono ? ' lines--mono' : ''}`}>
+      {items.map((item, i) => (
+        <li key={`${i}-${item}`}>{item}</li>
+      ))}
+    </ul>
+  );
+}
+
+function Failures({ failures }: { failures: TestFailure[] }) {
+  return (
+    <ul className="failures">
+      {failures.map((f, i) => (
+        <li key={i} className="failure">
+          <p className="failure__title">
+            {f.id && !str(f.title)?.includes(f.id) && <Mono>{f.id}</Mono>} {str(f.title)}
+          </p>
+          {f.message && <p className="failure__message">{f.message}</p>}
+          {f.file && (
+            <p className="failure__where">
+              <Mono>
+                {f.file}
+                {num(f.line) !== undefined ? `:${f.line}` : ''}
+              </Mono>
+            </p>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+export function GateView({ doc, path }: { doc: GateVerdict; path: string }) {
+  const { t, fmt } = useI18n();
+  const verdict = str(doc.verdict) ?? '';
+  const steps = list(doc.steps);
+  const failures = list(doc.tests?.failures);
+  const known = list(doc.tests?.knownFailures);
+  const cov = doc.coverage;
+  const outbound = list(doc.sandbox?.outbound);
+  const ui = doc.ui;
+  const failedTails = steps.filter((s) => s.status === 'fail' && strings(s.tail).length > 0);
+  return (
+    <DocCard
+      title={t.gate.title(str(doc.service) ?? '?', str(doc.environment) ?? '?')}
+      verdict={
+        verdict
+          ? { word: verdict, label: verdict === 'pass' ? t.gate.pass : verdict === 'fail' ? t.gate.fail : verdict }
+          : undefined
+      }
+      path={path}
+      doc={doc}
+    >
+      {doc.complete === false && <p className="doc__warn">{t.gate.incomplete}</p>}
+      {steps.length > 0 && (
+        <Block title={t.gate.steps}>
+          <div className="table-wrap" tabIndex={0}>
+            <table className="table table--compact">
+              <thead>
+                <tr>
+                  <th scope="col">{t.gate.step}</th>
+                  <th scope="col">{t.gate.status}</th>
+                  <th scope="col" className="num">
+                    {t.gate.duration}
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {steps.map((s, i) => (
+                  <tr key={`${s.name}-${i}`}>
+                    <th scope="row">{str(s.name)}</th>
+                    <td>
+                      <ToneBadge tone={verdictTone(str(s.status) ?? '')} size="sm">
+                        {s.status === 'pass' ? t.gate.pass : s.status === 'fail' ? t.gate.fail : str(s.status)}
+                      </ToneBadge>
+                    </td>
+                    <td className="num">
+                      {num(s.durationMs) !== undefined ? fmt.duration(s.durationMs as number) : ''}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Block>
+      )}
+      {doc.tests && (
+        <Block title={t.gate.tests} tone={failures.length > 0 ? 'failed' : undefined}>
+          <p className="block__line">
+            {t.gate.testsLine(num(doc.tests.total) ?? 0, num(doc.tests.failed) ?? 0, num(doc.tests.skipped) ?? 0)}
+          </p>
+          {failures.length > 0 ? (
+            <>
+              <p className="block__sub">{t.gate.failures}</p>
+              <Failures failures={failures} />
+            </>
+          ) : (
+            <p className="muted">{t.gate.noFailures}</p>
+          )}
+          {known.length > 0 && (
+            <>
+              <p className="block__sub">{t.gate.knownFailures}</p>
+              <p className="muted">{t.gate.knownFailuresLead}</p>
+              <ul className="lines">
+                {known.map((k, i) => (
+                  <li key={i}>
+                    <Mono>{str(k.ticket) ?? str(k.id)}</Mono> {str(k.title)}
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </Block>
+      )}
+      {failedTails.map((s, i) => (
+        <Block key={i} title={`${t.gate.logTail}: ${str(s.name)}`} tone="failed">
+          <pre className="text-preview text-preview--short">{strings(s.tail).join('\n')}</pre>
+        </Block>
+      ))}
+      {cov && (
+        <Block title={t.gate.coverage} tone={strings(cov.gaps).length > 0 ? 'attention' : undefined}>
+          {num(cov.covered) !== undefined && num(cov.demanded) !== undefined && (
+            <div className="meter">
+              <p className="block__line">
+                {t.gate.coverageLine(cov.covered as number, cov.demanded as number)}
+                {num(cov.percent) !== undefined && <strong> ({fmt.number(cov.percent as number, 1)}%)</strong>}
+              </p>
+              <span className="meter__track" aria-hidden="true">
+                <span
+                  className="meter__fill"
+                  style={{
+                    width: `${Math.min(100, ((cov.covered as number) / Math.max(1, cov.demanded as number)) * 100)}%`,
+                  }}
+                />
+              </span>
+            </div>
+          )}
+          {strings(cov.gaps).length > 0 && (
+            <>
+              <p className="block__sub">{t.gate.gaps}</p>
+              <Lines items={strings(cov.gaps)} mono />
+            </>
+          )}
+          {strings(cov.undocumented).length > 0 && (
+            <>
+              <p className="block__sub">{t.gate.undocumented}</p>
+              <Lines items={strings(cov.undocumented)} mono />
+            </>
+          )}
+          {strings(cov.untested).length > 0 && (
+            <>
+              <p className="block__sub">{t.gate.untested}</p>
+              <Lines items={strings(cov.untested)} mono />
+            </>
+          )}
+          {strings(cov.unguarded).length > 0 && (
+            <>
+              <p className="block__sub">{t.gate.unguarded}</p>
+              <Lines items={strings(cov.unguarded)} />
+            </>
+          )}
+          {strings(cov.uncomparedBaselines).length > 0 && (
+            <>
+              <p className="block__sub">{t.gate.uncompared}</p>
+              <Lines items={strings(cov.uncomparedBaselines)} mono />
+            </>
+          )}
+        </Block>
+      )}
+      {ui && (
+        <Block
+          title={t.gate.ui}
+          tone={
+            strings(ui.a11y).length + strings(ui.baselinesWritten).length + (num(ui.consoleErrors) ?? 0) > 0
+              ? 'attention'
+              : undefined
+          }
+        >
+          <p className="block__line">
+            {t.gate.uiLine(num(ui.tests) ?? 0, num(ui.pages) ?? 0, num(ui.consoleErrors) ?? 0)}
+          </p>
+          {strings(ui.a11y).length > 0 && (
+            <>
+              <p className="block__sub">{t.gate.a11y}</p>
+              <Lines items={strings(ui.a11y)} mono />
+            </>
+          )}
+          {strings(ui.budgetBreaches).length > 0 && (
+            <>
+              <p className="block__sub">{t.gate.budgetBreaches}</p>
+              <Lines items={strings(ui.budgetBreaches)} />
+            </>
+          )}
+          {strings(ui.baselinesWritten).length > 0 && (
+            <>
+              <p className="block__sub">{t.gate.baselinesWritten}</p>
+              <Lines items={strings(ui.baselinesWritten)} mono />
+            </>
+          )}
+          {strings(ui.outbound).length > 0 && (
+            <>
+              <p className="block__sub">{t.gate.uiOutbound}</p>
+              <Lines items={strings(ui.outbound)} mono />
+            </>
+          )}
+        </Block>
+      )}
+      {doc.sandbox && (
+        <Block title={t.gate.sandbox} tone={outbound.some((o) => o.blocked) ? 'attention' : undefined}>
+          <p className="block__line">
+            {doc.sandbox.kind === 'script'
+              ? t.gate.sandboxScript
+              : doc.sandbox.sealed
+                ? t.gate.sandboxSealed
+                : t.gate.sandboxOpen}
+          </p>
+          {outbound.length === 0 ? (
+            <p className="muted">{t.gate.noOutbound}</p>
+          ) : (
+            <div className="table-wrap" tabIndex={0}>
+              <table className="table table--compact">
+                <caption className="visually-hidden">{t.gate.outbound}</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">{t.gate.outboundFrom}</th>
+                    <th scope="col">{t.gate.outboundHost}</th>
+                    <th scope="col">{t.gate.status}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {outbound.map((o, i) => (
+                    <tr key={i}>
+                      <td>{str(o.from)}</td>
+                      <td>
+                        <Mono>
+                          {str(o.host)}
+                          {num(o.port) !== undefined ? `:${o.port}` : ''}
+                        </Mono>
+                      </td>
+                      <td>
+                        <ToneBadge tone={o.blocked ? 'attention' : 'neutral'} size="sm">
+                          {o.blocked ? t.gate.blocked : t.gate.allowed}
+                        </ToneBadge>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Block>
+      )}
+      {doc.registry && (strings(doc.registry.expired).length > 0 || strings(doc.registry.stale).length > 0) && (
+        <Block title={t.gate.registry} tone="attention">
+          {strings(doc.registry.expired).length > 0 && (
+            <>
+              <p className="block__sub">{t.gate.expired}</p>
+              <Lines items={strings(doc.registry.expired)} />
+            </>
+          )}
+          {strings(doc.registry.stale).length > 0 && (
+            <>
+              <p className="block__sub">{t.gate.stale}</p>
+              <Lines items={strings(doc.registry.stale)} />
+            </>
+          )}
+        </Block>
+      )}
+    </DocCard>
+  );
+}
+
+export function DecisionView({ doc, path }: { doc: Decision; path: string }) {
+  const { t } = useI18n();
+  const word = str(doc.decision) ?? '';
+  const label = word === 'merge' || word === 'needs-approval' || word === 'blocked' ? t.decision[word] : word;
+  const services = list(doc.services);
+  const reasons = strings(doc.reasons);
+  const word2 = (value: string | undefined) => {
+    if (!value) return '';
+    if (value === 'pass') return t.gate.pass;
+    if (value === 'fail') return t.gate.fail;
+    if (value === 'missing') return t.decision.missing;
+    if (value === 'auto') return t.decision.auto;
+    if (value === 'needs-human') return t.decision.needsHuman;
+    return value;
+  };
+  const words = (names: Record<string, string>) => (state: string) => names[state] ?? word2(state);
+  const extra: Array<{
+    title: string;
+    label: (state: string) => string;
+    rows: Array<{ service?: string; state?: string; reasons?: string[] }>;
+  }> = [
+    {
+      title: t.decision.migrations,
+      label: words({ 'needs-approval': t.decision['needs-approval'], blocked: t.decision.blocked, safe: t.gate.pass }),
+      rows: list(doc.migrations),
+    },
+    { title: t.decision.mutation, label: words(t.mutation.verdict), rows: list(doc.mutation) },
+    { title: t.decision.resources, label: words(t.resources.verdict), rows: list(doc.resources) },
+  ];
+  return (
+    <DocCard title={t.decision.title} verdict={word ? { word, label } : undefined} path={path} doc={doc}>
+      {reasons.length > 0 && (
+        <Block
+          title={t.decision.reasons}
+          tone={word === 'blocked' ? 'failed' : word === 'needs-approval' ? 'attention' : undefined}
+        >
+          <Lines items={reasons} />
+        </Block>
+      )}
+      <dl className="facts facts--inline">
+        {doc.base && (
+          <div>
+            <dt>{t.decision.base}</dt>
+            <dd>
+              <Mono>{doc.base}</Mono>
+            </dd>
+          </div>
+        )}
+        {doc.head && (
+          <div>
+            <dt>{t.decision.head}</dt>
+            <dd>
+              <Mono title={doc.head}>{shortSha(doc.head)}</Mono>
+            </dd>
+          </div>
+        )}
+        {num(doc.changedFiles) !== undefined && (
+          <div>
+            <dt>{t.decision.change}</dt>
+            <dd>{t.decision.changedFiles(doc.changedFiles as number)}</dd>
+          </div>
+        )}
+        {doc.author?.harness && (
+          <div>
+            <dt>{t.decision.author}</dt>
+            <dd>
+              {doc.author.harness}
+              {doc.author.model ? ` (${doc.author.model})` : ''}
+            </dd>
+          </div>
+        )}
+      </dl>
+      {services.length > 0 && (
+        <Block title={t.decision.services}>
+          <div className="table-wrap" tabIndex={0}>
+            <table className="table table--compact">
+              <thead>
+                <tr>
+                  <th scope="col">{t.decision.service}</th>
+                  <th scope="col">{t.decision.change}</th>
+                  <th scope="col">{t.decision.gate}</th>
+                  <th scope="col">{t.decision.guard}</th>
+                  <th scope="col" className="num">
+                    {t.decision.tests}
+                  </th>
+                  <th scope="col" className="num">
+                    {t.decision.coverage}
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {services.map((s, i) => (
+                  <tr key={`${s.name}-${i}`}>
+                    <th scope="row">{str(s.name)}</th>
+                    <td>{s.change === 'deleted' ? t.decision.deleted : t.decision.affected}</td>
+                    <td>
+                      {s.gate && (
+                        <ToneBadge tone={verdictTone(s.gate)} size="sm" title={str(s.gateDetail)}>
+                          {word2(s.gate)}
+                        </ToneBadge>
+                      )}
+                    </td>
+                    <td>
+                      {s.guard && (
+                        <ToneBadge tone={verdictTone(s.guard)} size="sm" title={str(s.guardDetail)}>
+                          {word2(s.guard)}
+                        </ToneBadge>
+                      )}
+                    </td>
+                    <td className="num">
+                      {s.tests
+                        ? `${(num(s.tests.total) ?? 0) - (num(s.tests.failed) ?? 0)}/${num(s.tests.total) ?? 0}`
+                        : ''}
+                    </td>
+                    <td className="num">
+                      {s.coverage ? `${num(s.coverage.covered) ?? 0}/${num(s.coverage.demanded) ?? 0}` : ''}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {services.flatMap((s) => list(s.failures)).length > 0 && (
+            <>
+              <p className="block__sub">{t.gate.failures}</p>
+              <Failures failures={services.flatMap((s) => list(s.failures))} />
+            </>
+          )}
+          {services.flatMap((s) => list(s.guardFindings)).length > 0 && (
+            <>
+              <p className="block__sub">{t.guard.findings}</p>
+              <ul className="lines">
+                {services
+                  .flatMap((s) => list(s.guardFindings))
+                  .map((f, i) => (
+                    <li key={i}>
+                      <Mono>{str(f.rule)}</Mono> {str(f.file)}: {str(f.detail)}
+                    </li>
+                  ))}
+              </ul>
+            </>
+          )}
+        </Block>
+      )}
+      {extra
+        .filter((e) => e.rows.length > 0)
+        .map((e) => (
+          <Block key={e.title} title={e.title}>
+            <ul className="checks">
+              {e.rows.map((row, i) => (
+                <li key={i}>
+                  <span className="checks__name">{str(row.service)}</span>
+                  {row.state && (
+                    <ToneBadge tone={verdictTone(row.state)} size="sm">
+                      {e.label(row.state)}
+                    </ToneBadge>
+                  )}
+                  {strings(row.reasons).length > 0 && <Lines items={strings(row.reasons)} />}
+                </li>
+              ))}
+            </ul>
+          </Block>
+        ))}
+    </DocCard>
+  );
+}
+
+const SEVERITIES = ['block', 'approve', 'note'] as const;
+function isSeverity(value: unknown): value is (typeof SEVERITIES)[number] {
+  return (SEVERITIES as readonly unknown[]).includes(value);
+}
+
+export function ResourcesView({ doc, path }: { doc: ResourcesReport; path: string }) {
+  const { t, fmt } = useI18n();
+  const verdict = str(doc.verdict) ?? '';
+  const names = t.resources.verdict as Record<string, string>;
+  const findings = list(doc.findings);
+  const value = (n: number | null | undefined) => (typeof n === 'number' ? fmt.number(n, 2) : '—');
+  return (
+    <DocCard
+      title={t.resources.title(str(doc.service) ?? '?')}
+      verdict={verdict ? { word: verdict, label: names[verdict] ?? verdict } : undefined}
+      path={path}
+      doc={doc}
+    >
+      {strings(doc.reasons).length > 0 && (
+        <Block
+          title={t.decision.reasons}
+          tone={verdict === 'breach' ? 'failed' : verdict === 'pass' ? undefined : 'attention'}
+        >
+          <Lines items={strings(doc.reasons)} />
+        </Block>
+      )}
+      <Block title={t.resources.findings}>
+        {findings.length === 0 ? (
+          <p className="muted">{t.resources.noFindings}</p>
+        ) : (
+          <div className="table-wrap" tabIndex={0}>
+            <table className="table table--compact">
+              <thead>
+                <tr>
+                  <th scope="col">{t.resources.severity}</th>
+                  <th scope="col">{t.resources.signal}</th>
+                  <th scope="col">{t.resources.detail}</th>
+                  <th scope="col" className="num">
+                    {t.resources.base}
+                  </th>
+                  <th scope="col" className="num">
+                    {t.resources.head}
+                  </th>
+                  <th scope="col" className="num">
+                    {t.resources.limit}
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {findings.map((f, i) => {
+                  const sev = isSeverity(f.severity) ? f.severity : 'note';
+                  const signals = t.resources.signals as Record<string, string>;
+                  return (
+                    <tr key={i}>
+                      <td>
+                        <ToneBadge tone={severityTone(sev)} size="sm">
+                          {t.resources.severityWord[sev]}
+                        </ToneBadge>
+                      </td>
+                      <td>
+                        {signals[str(f.signal) ?? ''] ?? str(f.signal)}
+                        {f.operation && (
+                          <>
+                            <br />
+                            <Mono>{f.operation}</Mono>
+                          </>
+                        )}
+                      </td>
+                      <td className="wrap">{str(f.detail)}</td>
+                      <td className="num">{value(f.base)}</td>
+                      <td className="num">{value(f.head)}</td>
+                      <td className="num">{value(f.limit)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Block>
+      {doc.mergeBase && (
+        <p className="doc__meta">
+          {t.resources.mergeBase} <Mono title={doc.mergeBase}>{shortSha(doc.mergeBase)}</Mono>
+        </p>
+      )}
+    </DocCard>
+  );
+}
+
+export function GuardView({ doc, path }: { doc: GuardReport; path: string }) {
+  const { t } = useI18n();
+  const decision = str(doc.decision) ?? '';
+  const findings = list(doc.findings);
+  const info = list(doc.info);
+  const table = (rows: typeof findings, caption: string) => (
+    <div className="table-wrap" tabIndex={0}>
+      <table className="table table--compact">
+        <caption className="visually-hidden">{caption}</caption>
+        <thead>
+          <tr>
+            <th scope="col">{t.guard.rule}</th>
+            <th scope="col">{t.guard.file}</th>
+            <th scope="col">{t.guard.detail}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((f, i) => (
+            <tr key={i}>
+              <td>
+                <Mono>{str(f.rule)}</Mono>
+              </td>
+              <td>
+                <Mono>{str(f.file)}</Mono>
+              </td>
+              <td className="wrap">{str(f.detail)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+  return (
+    <DocCard
+      title={t.guard.title(str(doc.service) ?? '?')}
+      verdict={
+        decision
+          ? {
+              word: decision,
+              label: decision === 'auto' ? t.guard.auto : decision === 'needs-human' ? t.guard.needsHuman : decision,
+            }
+          : undefined
+      }
+      path={path}
+      doc={doc}
+    >
+      <Block title={t.guard.findings} tone={findings.length > 0 ? 'attention' : undefined}>
+        {findings.length === 0 ? <p className="muted">{t.guard.noFindings}</p> : table(findings, t.guard.findings)}
+      </Block>
+      {info.length > 0 && <Block title={t.guard.info}>{table(info, t.guard.info)}</Block>}
+    </DocCard>
+  );
+}
+
+export function MutationView({ doc, path }: { doc: MutationReport; path: string }) {
+  const { t, fmt } = useI18n();
+  const verdict = str(doc.verdict) ?? '';
+  const names = t.mutation.verdict as Record<string, string>;
+  const counts = doc.counts ?? {};
+  const score = num(counts.score);
+  const threshold = num(doc.threshold);
+  const left = survivors(doc);
+  const notJudged =
+    (num(counts.timeout) ?? 0) + (num(counts.buildError) ?? 0) + (num(counts.notRun) ?? 0) + (num(counts.flaky) ?? 0);
+  return (
+    <DocCard
+      title={t.mutation.title(str(doc.service) ?? '?')}
+      verdict={verdict ? { word: verdict, label: names[verdict] ?? verdict } : undefined}
+      path={path}
+      doc={doc}
+    >
+      <div className="score">
+        <p className="score__value">{score === undefined ? '—' : fmt.percent(score)}</p>
+        <div className="score__text">
+          <p className="score__label">{t.mutation.score}</p>
+          <p className="muted">
+            {threshold === undefined ? t.mutation.noThreshold : t.mutation.threshold(fmt.percent(threshold))}
+          </p>
+        </div>
+        <dl className="score__counts">
+          <div>
+            <dt>{t.mutation.killed}</dt>
+            <dd>{fmt.number(num(counts.killed) ?? 0)}</dd>
+          </div>
+          <div>
+            <dt>{t.mutation.survived}</dt>
+            <dd>{fmt.number(num(counts.survived) ?? 0)}</dd>
+          </div>
+          <div>
+            <dt>{t.mutation.other}</dt>
+            <dd>{fmt.number(notJudged)}</dd>
+          </div>
+        </dl>
+      </div>
+      {strings(doc.reasons).length > 0 && (
+        <Block title={t.decision.reasons}>
+          <Lines items={strings(doc.reasons)} />
+        </Block>
+      )}
+      <Block title={t.mutation.survivors} tone={left.length > 0 ? 'attention' : undefined}>
+        {left.length === 0 ? (
+          <p className="muted">{t.mutation.noSurvivors}</p>
+        ) : (
+          <ul className="survivors">
+            {left.map((m, i) => (
+              <li key={m.id ?? i} className="survivor">
+                <p className="survivor__where">
+                  <Mono>
+                    {str(m.file)}:{num(m.line) ?? '?'}
+                  </Mono>
+                </p>
+                <div className="diff" aria-label={t.mutation.change}>
+                  <code className="diff__line diff__line--del">− {str(m.before) ?? str(m.original)}</code>
+                  <code className="diff__line diff__line--add">+ {str(m.after) ?? str(m.replacement)}</code>
+                </div>
+                {m.hint && (
+                  <p className="survivor__hint">
+                    <strong>{t.mutation.hint}:</strong> {m.hint}
+                  </p>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </Block>
+    </DocCard>
+  );
+}
+
+export function GenericView({ doc, path }: { doc: unknown; path: string }) {
+  const { t } = useI18n();
+  return (
+    <article className="doc">
+      <header className="doc__head">
+        <div>
+          <h3 className="doc__title">{schemaOf(doc)}</h3>
+          <p className="doc__path">
+            <Mono>{path}</Mono>
+          </p>
+        </div>
+      </header>
+      <div className="doc__body">
+        <p className="muted">{t.run.unknownDocument(schemaOf(doc))}</p>
+        <JsonViewer value={doc} label={path} />
+      </div>
+    </article>
+  );
+}
+
+export function DocumentView({ doc, path }: { doc: unknown; path: string }) {
+  switch (documentKind(doc)) {
+    case 'verdict':
+      return <GateView doc={doc as GateVerdict} path={path} />;
+    case 'decision':
+      return <DecisionView doc={doc as Decision} path={path} />;
+    case 'resources':
+      return <ResourcesView doc={doc as ResourcesReport} path={path} />;
+    case 'guard':
+      return <GuardView doc={doc as GuardReport} path={path} />;
+    case 'mutation':
+      return <MutationView doc={doc as MutationReport} path={path} />;
+    default:
+      return <GenericView doc={doc} path={path} />;
+  }
+}
+
+type Truncated = ReturnType<typeof truncatedDocuments>[number];
+
+/**
+ * A document the server did not inline (over 256 KiB). Up to MAX_DOCUMENT_RENDER it is fetched on demand (or at once
+ * for the Summary) and rendered like any other; larger ones are offered as a download only.
+ */
+function TruncatedDocument({ runId, doc, mode }: { runId: string; doc: Truncated; mode: 'summary' | 'raw' }) {
+  const { t, fmt } = useI18n();
+  const renderable = !!doc.sha256 && (doc.size ?? Infinity) <= MAX_DOCUMENT_RENDER;
+  const [open, setOpen] = useState(mode === 'summary');
+  const parsed = useQuery({
+    queryKey: ['document', runId, doc.sha256],
+    queryFn: async () => {
+      const response = await fetch(fileUrl(runId, doc.sha256 ?? ''), { credentials: 'same-origin' });
+      if (!response.ok) throw new Error(`${response.status}`);
+      return JSON.parse(await response.text()) as unknown;
+    },
+    enabled: renderable && open,
+    staleTime: Infinity,
+    retry: false,
+  });
+  if (mode === 'summary' && renderable && parsed.isSuccess) return <DocumentView doc={parsed.data} path={doc.path} />;
+  return (
+    <article className="doc">
+      <header className="doc__head">
+        <div>
+          <h3 className="doc__title">{doc.schema ?? 'JSON'}</h3>
+          <p className="doc__path">
+            <Mono>{doc.path}</Mono>
+          </p>
+        </div>
+        {doc.size !== undefined && <span className="chip">{fmt.bytes(doc.size)}</span>}
+      </header>
+      <div className="doc__body">
+        <p className="muted">{renderable ? t.run.largeDocument : t.run.tooLargeDocument}</p>
+        <div className="doc__actions">
+          {renderable && mode === 'raw' && (
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm"
+              aria-expanded={open}
+              onClick={() => setOpen((v) => !v)}
+            >
+              {open ? t.run.hideRaw : t.run.viewAsText}
+            </button>
+          )}
+          {doc.sha256 && (
+            <a className="btn btn--secondary btn--sm" href={fileUrl(runId, doc.sha256, true)} download>
+              <Icon name="download" size={15} />
+              {t.app.download}
+              <span className="visually-hidden"> {doc.path}</span>
+            </a>
+          )}
+        </div>
+        {open && renderable && parsed.isPending && <Skeleton lines={4} />}
+        {open && renderable && parsed.isError && (
+          <ErrorState error={parsed.error} onRetry={() => void parsed.refetch()} />
+        )}
+        {open && mode === 'raw' && parsed.isSuccess && <JsonViewer value={parsed.data} label={doc.path} />}
+      </div>
+    </article>
+  );
+}
+
+/** The Summary tab: every known document rendered; unknown ones are left to the Documents tab. */
+export function SummaryDocuments({
+  documents,
+  truncated,
+  runId,
+}: {
+  documents: Record<string, unknown>;
+  truncated: Truncated[];
+  runId: string;
+}) {
+  const ordered = orderedDocuments(documents);
+  const known = ordered.filter((d) => d.kind !== 'unknown');
+  return (
+    <div className="docs">
+      {known.map((d) => (
+        <DocumentView key={d.path} doc={d.doc} path={d.path} />
+      ))}
+      {truncated
+        .filter((d) => d.kind !== 'unknown')
+        .map((d) => (
+          <TruncatedDocument key={d.path} runId={runId} doc={d} mode="summary" />
+        ))}
+    </div>
+  );
+}
+
+/** The Documents tab: every document as data. */
+export function RawDocuments({
+  documents,
+  truncated,
+  runId,
+}: {
+  documents: Record<string, unknown>;
+  truncated: Truncated[];
+  runId: string;
+}) {
+  const ordered = orderedDocuments(documents);
+  return (
+    <div className="docs">
+      {ordered.map((d) => (
+        <article className="doc" key={d.path}>
+          <header className="doc__head">
+            <div>
+              <h3 className="doc__title">{schemaOf(d.doc)}</h3>
+              <p className="doc__path">
+                <Mono>{d.path}</Mono>
+              </p>
+            </div>
+          </header>
+          <div className="doc__body">
+            <JsonViewer value={d.doc} label={d.path} />
+          </div>
+        </article>
+      ))}
+      {truncated.map((d) => (
+        <TruncatedDocument key={d.path} runId={runId} doc={d} mode="raw" />
+      ))}
+    </div>
+  );
+}

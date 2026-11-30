@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { withoutJudgeSecrets } from './secrets.ts';
 import { performance } from 'node:perf_hooks';
 import process from 'node:process';
 
@@ -111,7 +112,8 @@ export function runCliSurface(checks: CliCheckSpec[], cwd: string): SurfaceRunRe
     const res = spawnSync(check.command, check.args ?? [], {
       cwd: check.cwd ?? cwd,
       input: check.stdin,
-      env: check.env ? { ...process.env, ...check.env } : process.env,
+      // A check runs the code under judgement; its own `env` cannot put a judge secret back either.
+      env: withoutJudgeSecrets({ ...process.env, ...check.env }),
       encoding: 'utf8',
       shell: false,
       timeout: check.timeoutMs,
@@ -195,7 +197,7 @@ export function runLibrarySurface(config: LibrarySurfaceConfig, cwd: string): Su
   const start = performance.now();
   const res = spawnSync(config.testCommand, config.args ?? [], {
     cwd: config.cwd ?? cwd,
-    env: config.env ? { ...process.env, ...config.env } : process.env,
+    env: withoutJudgeSecrets({ ...process.env, ...config.env }),
     encoding: 'utf8',
     shell: false,
     timeout: config.timeoutMs,

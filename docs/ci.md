@@ -178,6 +178,23 @@ a service whose source changed and has no current `resources.json` (the step did
 `blocked`, so give the GitHub gate job's `timeout-minutes` room for the extra runs of a slow suite, or narrow the
 workload with `budgets.workload.grep`.
 
+## Dogfood: vgate's own evidence on a vgate server
+
+vgate's own CI (`.github/workflows/ci.yml`, job `dogfood`) pushes the evidence of its gate the way a user's CI does,
+to a throwaway server: no public server and no repository secret. After the four `gate` jobs it downloads their
+`reports-<service>` artifacts, starts Postgres (a service container) and the server from `apps/server` with Bun, and:
+
+1. `scripts/dogfood.ts bootstrap` creates the first admin, the project `vgate` and a one-time enrolment token;
+2. `vgate runner enroll --print-env` (the token from `VGATE_ENROLL_TOKEN`) writes the runner's secrets to a file;
+3. a step of its own, with only those secrets, runs `vgate push --reports <artifact> --project vgate --stage pr` per
+   service;
+4. `scripts/dogfood.ts verify` checks, signed in as the admin: one gate run per service with the outcome its
+   `verdict.json` gives, every screenshot the gate wrote in the run as a screenshot, every file downloadable with the
+   type the server must serve it as and the bytes pushed, `change.id = pr-<n>` on a pull request, and the audit
+   chain intact. It writes a table (service, outcome, files, screenshots) to the job summary.
+
+Both script commands can run again on the same server; every failure is listed with what was expected.
+
 ## What was tested, and what was not
 
 - **GitHub workflow:** passes actionlint and parses; its jq and shell snippets were exercised on sample data. It has

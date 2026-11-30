@@ -83,6 +83,21 @@ export interface Plan {
   migrations: PlannedMigration[];
 }
 
+/**
+ * `value` with every `$` in every string doubled. Compose interpolates `$VAR` and `${VAR}` in a compose file from the
+ * caller's environment, and the file holds the pull request's own text (app env values, image names, build paths,
+ * labels): a value such as `${VGATE_SIGNING_KEY}` must reach the container as written, never as the judge's key. vgate
+ * relies on no interpolation of its own in these files, so every string is literal. Keys are left alone (compose does
+ * not interpolate them). Pure; exported for tests.
+ */
+export function composeLiteral<T>(value: T): T {
+  if (typeof value === 'string') return value.replaceAll('$', '$$$$') as T;
+  if (Array.isArray(value)) return value.map((item: unknown) => composeLiteral(item)) as T;
+  if (typeof value === 'object' && value !== null)
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, composeLiteral(item)])) as T;
+  return value;
+}
+
 /** `vgate-<service>-<run id>`, lower-case and compose-safe. */
 export function projectName(service: string, runId: string): string {
   return `vgate-${service}-${runId}`.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
@@ -278,7 +293,7 @@ export function plan(input: PlanInput): Plan {
 
   return {
     project,
-    compose: {
+    compose: composeLiteral({
       name: project,
       networks: {
         // internal: Docker gives the network no gateway, so nothing on it reaches anything off it.
@@ -286,7 +301,7 @@ export function plan(input: PlanInput): Plan {
         edge: { ipam: { config: [{ subnet: edgeNet.subnet }] }, ...labelled },
       },
       services,
-    },
+    }),
     edgeConfig,
     corefile: COREFILE,
     published,

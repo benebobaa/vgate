@@ -1,0 +1,1003 @@
+/**
+ * Invented example data for the mocked API: "Toko Kopi", a fictional coffee shop with an `orders` API, a `payments`
+ * API and a `storefront` web frontend. Every object is typed with the contract's own types (src/api/types.ts), so a
+ * contract change that breaks a fixture fails the typecheck.
+ */
+import { createHash } from 'node:crypto';
+import type {
+  Approval,
+  Incident,
+  Kpis,
+  AuditEntry,
+  Member,
+  NotificationRule,
+  Project,
+  RunDetail,
+  RunFile,
+  Runner,
+  RunSummary,
+  Stats,
+  User,
+} from '../../src/api/types.ts';
+import { changeIdOf } from '../../../../packages/schema/bundle.ts';
+import { shopScreenshot } from './png.ts';
+
+export const NOW = new Date('2026-11-27T09:30:00Z');
+const minutes = (n: number) => new Date(NOW.getTime() - n * 60_000).toISOString();
+const days = (n: number) => minutes(n * 24 * 60);
+
+export const PASSWORD = 'kopi-susu-gula-aren';
+
+export const USERS: User[] = [
+  {
+    id: '0b7a6a3e-1111-4c8f-9a51-000000000001',
+    email: 'rina@tokokopi.example',
+    name: 'Rina Wijaya',
+    role: 'admin',
+    disabled: false,
+    hasPassword: true,
+    mustChangePassword: false,
+    locale: 'id',
+    createdAt: days(90),
+  },
+  {
+    id: '0b7a6a3e-1111-4c8f-9a51-000000000002',
+    email: 'budi@tokokopi.example',
+    name: 'Budi Santoso',
+    role: 'member',
+    disabled: false,
+    hasPassword: true,
+    mustChangePassword: false,
+    locale: 'id',
+    createdAt: days(80),
+  },
+  {
+    id: '0b7a6a3e-1111-4c8f-9a51-000000000003',
+    email: 'dewi@tokokopi.example',
+    name: 'Dewi Lestari',
+    role: 'member',
+    disabled: false,
+    hasPassword: true,
+    mustChangePassword: false,
+    locale: 'en',
+    createdAt: days(80),
+  },
+  {
+    id: '0b7a6a3e-1111-4c8f-9a51-000000000004',
+    email: 'agus@tokokopi.example',
+    name: 'Agus Pratama',
+    role: 'member',
+    disabled: false,
+    hasPassword: false,
+    mustChangePassword: false,
+    createdAt: days(40),
+  },
+];
+
+export const [RINA, BUDI, DEWI, AGUS] = USERS as [User, User, User, User];
+
+export const PROJECT: Project = {
+  slug: 'toko-kopi',
+  name: 'Toko Kopi',
+  repoUrl: 'https://git.example.com/toko-kopi/shop',
+  createdAt: days(90),
+  myRole: null,
+};
+
+export const MEMBERS: Member[] = [
+  { user: RINA, role: 'admin', addedAt: days(90) },
+  { user: BUDI, role: 'stakeholder', addedAt: days(80) },
+  { user: DEWI, role: 'qa_lead', addedAt: days(80) },
+  { user: AGUS, role: 'engineer', addedAt: days(40) },
+];
+
+export const RUNNERS: Runner[] = [
+  {
+    id: '5f0c1d2e-2222-4b7a-8c3d-000000000001',
+    name: 'ci-linux-1',
+    keyId: 'ed25519:7Hq2Lx9vK3mN8pR4',
+    project: 'toko-kopi',
+    enrolledAt: days(60),
+    enrolledBy: 'Rina Wijaya',
+    lastSeenAt: minutes(12),
+    revoked: false,
+    revokedAt: null,
+  },
+  {
+    id: '5f0c1d2e-2222-4b7a-8c3d-000000000002',
+    name: 'build-mac-mini',
+    keyId: 'ed25519:Qw8Zt5Yb2Jc6Fd1S',
+    project: 'toko-kopi',
+    enrolledAt: days(45),
+    enrolledBy: 'Dewi Lestari',
+    lastSeenAt: days(2),
+    revoked: false,
+    revokedAt: null,
+  },
+  {
+    id: '5f0c1d2e-2222-4b7a-8c3d-000000000003',
+    name: 'old-jenkins',
+    keyId: 'ed25519:Mv3Ne7Pa1Ux4Ko9T',
+    project: 'toko-kopi',
+    enrolledAt: days(85),
+    enrolledBy: 'Rina Wijaya',
+    lastSeenAt: days(20),
+    revoked: true,
+    revokedAt: days(19),
+  },
+];
+
+// ------------------------------------------------------------------------------------------------- blobs
+
+export interface Blob {
+  bytes: Buffer;
+  mediaType: string;
+}
+
+export const BLOBS = new Map<string, Blob>();
+
+function blob(bytes: Buffer | string, mediaType: string): { sha256: string; size: number; mediaType: string } {
+  const buf = typeof bytes === 'string' ? Buffer.from(bytes, 'utf8') : bytes;
+  const sha256 = createHash('sha256').update(buf).digest('hex');
+  BLOBS.set(sha256, { bytes: buf, mediaType });
+  return { sha256, size: buf.length, mediaType };
+}
+
+function shot(path: string, variant: number, test?: string, error = false): RunFile {
+  return {
+    path,
+    role: 'artifact',
+    kind: 'screenshot',
+    ...blob(shopScreenshot(variant, { error }), 'image/png'),
+    ...(test ? { test } : {}),
+  };
+}
+
+function doc(path: string, value: Record<string, unknown>): RunFile {
+  return {
+    path,
+    role: 'document',
+    schema: String(value.schema),
+    ...blob(JSON.stringify(value, null, 2), 'application/json'),
+  };
+}
+
+const LOG = [
+  '[vgate] gate storefront/uat',
+  '[selftest] ok',
+  '[typecheck] ok (2.1s)',
+  '[test] Running 24 tests using 4 workers',
+  '  ✓ [SF-101] home shows the menu (1.2s)',
+  '  ✓ [SF-102] adds a latte to the cart (2.0s)',
+  '  ✘ [SF-204] pays with a saved card (5.1s)',
+  '    Error: expect(locator).toHaveText("Pesanan diterima")',
+  '    Received: "Pembayaran gagal, coba lagi"',
+  '  23 passed, 1 failed',
+].join('\n');
+
+const JUNIT =
+  '<?xml version="1.0"?><testsuites><testsuite name="storefront" tests="24" failures="1"><testcase name="[SF-204] pays with a saved card"><failure message="expected Pesanan diterima"/></testcase></testsuite></testsuites>';
+const REPORT =
+  '<!doctype html><html><body><h1>Playwright report</h1><script>alert("never runs in the dashboard")</script></body></html>';
+
+// ------------------------------------------------------------------------------------------------- documents
+
+const SHA_A = '3f9c2b1d8e7a6f5c4b3a29180716f5e4d3c2b1a0';
+const SHA_B = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+const BASE = '9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a291807';
+
+const storefrontVerdict = {
+  schema: 'vgate.verdict/1',
+  service: 'storefront',
+  environment: 'uat',
+  verdict: 'fail',
+  complete: true,
+  startedAt: minutes(48),
+  durationMs: 312_400,
+  expectations: {},
+  commit: { sha: SHA_A, dirty: false, fingerprint: null },
+  steps: [
+    { name: 'selftest', status: 'pass', exitCode: 0, durationMs: 820, log: 'reports/logs/selftest.log' },
+    { name: 'typecheck', status: 'pass', exitCode: 0, durationMs: 2100, log: 'reports/logs/typecheck.log' },
+    { name: 'lint', status: 'pass', exitCode: 0, durationMs: 3900, log: 'reports/logs/lint.log' },
+    {
+      name: 'test',
+      status: 'fail',
+      exitCode: 1,
+      durationMs: 271_000,
+      log: 'reports/logs/test.log',
+      tail: ['  23 passed, 1 failed', 'Error: 1 test failed'],
+    },
+    { name: 'contract', status: 'pass', exitCode: 0, durationMs: 18_200, log: 'reports/logs/contract.log' },
+    { name: 'coverage', status: 'pass', exitCode: 0, durationMs: 1400, log: 'reports/logs/coverage.log' },
+  ],
+  tests: {
+    total: 24,
+    failed: 1,
+    skipped: 0,
+    failures: [
+      {
+        id: 'SF-204',
+        title: 'pays with a saved card',
+        file: 'regression/storefront/tests/checkout.spec.ts',
+        line: 88,
+        message: 'expect(locator).toHaveText("Pesanan diterima") — received "Pembayaran gagal, coba lagi"',
+      },
+    ],
+    knownFailures: [
+      { id: 'SF-150', ticket: 'SHOP-412', title: 'gift card balance rounds down', file: 'tests/gift.spec.ts' },
+    ],
+  },
+  coverage: {
+    covered: 41,
+    demanded: 44,
+    excluded: 2,
+    percent: 93.2,
+    gaps: ['POST /api/orders 409 ORDER_ALREADY_PAID', 'POST /api/payments 402 CARD_DECLINED', 'GET /api/menu 503'],
+    undocumented: [],
+    untested: ['SF-310'],
+  },
+  sandbox: {
+    kind: 'declared',
+    sealed: true,
+    project: 'vgate-storefront-uat',
+    outbound: [
+      { from: 'app', host: 'payments.internal', port: 8080, blocked: false },
+      { from: 'app', host: 'analytics.thirdparty.example', port: 443, blocked: true },
+    ],
+  },
+  ui: {
+    tests: 24,
+    pages: 7,
+    outbound: [],
+    consoleErrors: 1,
+    a11y: ['color-contrast (serious)'],
+    budgetBreaches: [],
+  },
+  evidence: {},
+};
+
+const decision = {
+  schema: 'vgate.decision/1',
+  decision: 'needs-approval',
+  reasons: [
+    'payments: the guard found a weakened expectation (tests-weakened) — a person must review it.',
+    'orders: mutation score 0.71 is below policy.mutationScore 0.8.',
+  ],
+  base: 'origin/main',
+  mergeBase: BASE,
+  head: SHA_B,
+  policy: {},
+  risk: {},
+  services: [
+    {
+      name: 'orders',
+      change: 'affected',
+      gate: 'pass',
+      guard: 'auto',
+      tests: { total: 128, failed: 0, knownFailures: 0 },
+      coverage: { covered: 96, demanded: 98 },
+      failures: [],
+      guardFindings: [],
+      knownFailures: [],
+    },
+    {
+      name: 'payments',
+      change: 'affected',
+      gate: 'pass',
+      guard: 'needs-human',
+      guardDetail: '1 finding',
+      tests: { total: 74, failed: 0, knownFailures: 0 },
+      coverage: { covered: 51, demanded: 51 },
+      failures: [],
+      guardFindings: [
+        {
+          rule: 'tests-weakened',
+          file: 'regression/payments/tests/refund.spec.ts',
+          detail: 'an assertion on the refund amount was removed from [PAY-220]',
+        },
+      ],
+      knownFailures: [],
+    },
+  ],
+  deploy: { configured: false, checks: [] },
+  migrations: [],
+  mutation: [
+    {
+      service: 'orders',
+      state: 'below',
+      score: 0.71,
+      threshold: 0.8,
+      killed: 22,
+      survived: 9,
+      reasons: [],
+      survivors: [],
+    },
+  ],
+  resources: [{ service: 'orders', state: 'pass', findings: [], reasons: [], blocking: false }],
+  author: { harness: 'claude-code', family: 'claude' },
+  knownFailures: [],
+  changedFiles: 14,
+  evidence: { read: [], ignored: [] },
+};
+
+const resources = {
+  schema: 'vgate.resources/1',
+  service: 'orders',
+  verdict: 'regressed',
+  mergeBase: BASE,
+  commit: { sha: SHA_B, dirty: false, fingerprint: null },
+  startedAt: minutes(200),
+  durationMs: 540_000,
+  budgets: {},
+  how: 'declared',
+  sides: { base: null, head: null },
+  findings: [
+    {
+      signal: 'latency',
+      kind: 'regression',
+      severity: 'approve',
+      operation: 'POST /api/orders',
+      detail: 'p95 of POST /api/orders went from 41 ms to 63 ms (+54%), above the 20% the budget allows.',
+      base: 41,
+      head: 63,
+      limit: null,
+    },
+    {
+      signal: 'fds',
+      kind: 'pre-existing',
+      severity: 'note',
+      detail: 'Open file handles grow by about 2 per 100 requests on both sides: the base already had this leak.',
+      base: 2.1,
+      head: 2.0,
+      limit: null,
+    },
+    {
+      signal: 'memory',
+      kind: 'improvement',
+      severity: 'note',
+      detail: 'Resident memory at the end of the run fell from 182 MB to 171 MB.',
+      base: 182,
+      head: 171,
+      limit: 256,
+    },
+  ],
+  reasons: ['POST /api/orders is slower than the base by more than the budget allows: a person must accept it.'],
+};
+
+const guard = {
+  schema: 'vgate.guard/1',
+  service: 'payments',
+  base: 'origin/main',
+  decision: 'needs-human',
+  findings: [
+    {
+      rule: 'tests-weakened',
+      file: 'regression/payments/tests/refund.spec.ts',
+      detail: 'an assertion on the refund amount was removed from [PAY-220]',
+    },
+    {
+      rule: 'known-failure-added',
+      file: 'regression/payments/known-failures.yaml',
+      detail: 'PAY-231 is now tolerated until 2026-12-15 (ticket SHOP-498)',
+    },
+  ],
+  info: [
+    {
+      rule: 'contract-breaking',
+      file: 'regression/payments/contract/openapi.yaml',
+      detail: 'added optional field `tip` to Payment',
+    },
+  ],
+};
+
+const mutation = {
+  schema: 'vgate.mutation/1',
+  service: 'orders',
+  base: 'origin/main',
+  mergeBase: BASE,
+  commit: { sha: SHA_B, dirty: false, fingerprint: null },
+  verdict: 'below',
+  threshold: 0.8,
+  counts: { total: 34, killed: 22, survived: 9, timeout: 1, buildError: 2, notRun: 0, flaky: 0, score: 0.71 },
+  sites: { files: ['services/orders/src/pricing.ts'], lines: 18, candidates: 40 },
+  budget: 40,
+  timeoutMs: 60000,
+  mutants: [
+    {
+      id: 'm1',
+      file: 'services/orders/src/pricing.ts',
+      line: 42,
+      column: 18,
+      offset: 0,
+      operator: 'boundary',
+      original: '>=',
+      replacement: '>',
+      before: 'if (quantity >= 10) return price * 0.9;',
+      after: 'if (quantity > 10) return price * 0.9;',
+      status: 'survived',
+      durationMs: 4100,
+      hint: 'Add a test that orders exactly 10 cups and expects the bulk discount.',
+    },
+    {
+      id: 'm2',
+      file: 'services/orders/src/pricing.ts',
+      line: 57,
+      column: 10,
+      offset: 0,
+      operator: 'arithmetic',
+      original: '+',
+      replacement: '-',
+      before: 'total = subtotal + deliveryFee;',
+      after: 'total = subtotal - deliveryFee;',
+      status: 'killed',
+      killedBy: ['ORD-201'],
+      durationMs: 3900,
+    },
+  ],
+  reasons: ['9 of 31 judged mutants survived: score 0.71 is below the threshold 0.8.'],
+  startedAt: minutes(260),
+  durationMs: 820_000,
+};
+
+// ------------------------------------------------------------------------------------------------- runs
+
+/** The change a run belongs to, as `vgate push` names it (packages/schema/bundle.ts changeIdOf). */
+export function changeRef(pullRequest: number | undefined, branch: string | undefined): RunSummary['change'] {
+  const id = changeIdOf({ pullRequest, branch }, (text) => createHash('sha256').update(text).digest('hex'));
+  return id ? { id } : null;
+}
+
+function summary(
+  partial: Partial<RunSummary> & Pick<RunSummary, 'id' | 'title' | 'outcome' | 'verdict' | 'kind'>,
+): RunSummary {
+  const run: RunSummary = {
+    project: 'toko-kopi',
+    service: 'orders',
+    stage: 'pr',
+    summary: '',
+    commit: { sha: SHA_B, branch: 'feat/bulk-discount', dirty: false },
+    pullRequest: { number: 318, url: 'https://git.example.com/toko-kopi/shop/pulls/318' },
+    ci: { provider: 'github-actions', runUrl: 'https://ci.example.com/toko-kopi/shop/runs/9912', job: 'verify' },
+    startedAt: minutes(60),
+    receivedAt: minutes(55),
+    origin: { type: 'runner', runner: 'ci-linux-1', runnerRevoked: false },
+    approval: 'none',
+    screenshots: 0,
+    cost: null,
+    ...partial,
+  };
+  if (partial.change === undefined) run.change = changeRef(run.pullRequest?.number, run.commit.branch);
+  return run;
+}
+
+function detail(s: RunSummary, extra: Partial<RunDetail> & { files: RunFile[] }): RunDetail {
+  const documents: Record<string, unknown> = {};
+  // Documents over 256 KiB are not inlined by the server (documentsTruncated): fixtures mark them with `truncate`.
+  const truncated = extra.documentsTruncated ?? [];
+  for (const f of extra.files)
+    if (f.role === 'document' && !truncated.includes(f.path))
+      documents[f.path] = JSON.parse((BLOBS.get(f.sha256) as Blob).bytes.toString('utf8'));
+  return {
+    ...s,
+    finishedAt: new Date(new Date(s.startedAt).getTime() + 5 * 60_000).toISOString(),
+    vgateVersion: '0.7.0',
+    build: null,
+    documents,
+    approvals: [],
+    signature:
+      s.origin.type === 'manual'
+        ? { verified: false }
+        : { verified: true, keyId: 'ed25519:7Hq2Lx9vK3mN8pR4', signedAt: s.receivedAt },
+    consistency: [],
+    ...extra,
+    documentsTruncated: truncated,
+  };
+}
+
+export const RUN_IDS = {
+  storefront: '7a1e0c00-0000-4000-8000-000000000001',
+  decision: '7a1e0c00-0000-4000-8000-000000000002',
+  resources: '7a1e0c00-0000-4000-8000-000000000003',
+  guard: '7a1e0c00-0000-4000-8000-000000000004',
+  mutation: '7a1e0c00-0000-4000-8000-000000000005',
+  manual: '7a1e0c00-0000-4000-8000-000000000006',
+  revoked: '7a1e0c00-0000-4000-8000-000000000007',
+  inconsistent: '7a1e0c00-0000-4000-8000-000000000008',
+  pr330orders: '7a1e0c00-0000-4000-8000-000000000009',
+  pr330payments: '7a1e0c00-0000-4000-8000-000000000010',
+};
+
+export function buildRuns(): RunDetail[] {
+  const runs: RunDetail[] = [];
+
+  const sfFiles = [
+    doc('storefront/verdict.json', storefrontVerdict),
+    shot('storefront/ui/home.png', 0, '[SF-101] home shows the menu'),
+    shot('storefront/ui/menu.png', 1, '[SF-102] adds a latte to the cart'),
+    shot('storefront/ui/checkout.png', 2, '[SF-203] checkout with cash'),
+    shot('storefront/ui/checkout-card-failed.png', 3, '[SF-204] pays with a saved card', true),
+    shot('storefront/ui/menu-mobile.png', 5, '[SF-105] menu on a phone'),
+    shot('storefront/ui/receipt.png', 6, '[SF-210] receipt after payment'),
+    { path: 'storefront/logs/test.log', role: 'artifact', kind: 'log', ...blob(LOG, 'text/plain') } as RunFile,
+    {
+      path: 'storefront/junit/playwright.xml',
+      role: 'artifact',
+      kind: 'junit',
+      ...blob(JUNIT, 'application/xml'),
+    } as RunFile,
+    { path: 'storefront/report/index.html', role: 'artifact', kind: 'report', ...blob(REPORT, 'text/html') } as RunFile,
+    {
+      path: 'storefront/traces/SF-204.zip',
+      role: 'artifact',
+      kind: 'trace',
+      test: '[SF-204] pays with a saved card',
+      ...blob(Buffer.alloc(48_000, 7), 'application/zip'),
+    } as RunFile,
+  ];
+  runs.push(
+    detail(
+      summary({
+        id: RUN_IDS.storefront,
+        title: 'gate storefront/uat',
+        service: 'storefront',
+        stage: 'uat',
+        kind: 'gate',
+        outcome: 'failed',
+        verdict: 'fail',
+        summary: '23 of 24 tests passed; [SF-204] pays with a saved card failed. Coverage 41/44.',
+        commit: { sha: SHA_A, branch: 'release/2026.11', dirty: false },
+        pullRequest: null,
+        receivedAt: minutes(42),
+        startedAt: minutes(48),
+        screenshots: 6,
+      }),
+      { files: sfFiles },
+    ),
+  );
+
+  runs.push(
+    detail(
+      summary({
+        id: RUN_IDS.decision,
+        title: 'decide #318 bulk discount',
+        cost: { usd: 1.84, inputTokens: 412_000, outputTokens: 38_000, agent: 'claude-code' },
+        service: null,
+        kind: 'decision',
+        outcome: 'attention',
+        verdict: 'needs-approval',
+        summary: 'needs-approval: payments guard finding, orders mutation score below policy.',
+        receivedAt: minutes(95),
+      }),
+      {
+        files: [
+          doc('decision.json', decision),
+          // A huge document (its manifest size is over the dashboard's render limit): a download only.
+          { ...doc('decision-history.json', { schema: 'vgate.history/1', entries: [] }), size: 6 * 1024 * 1024 },
+        ],
+        documentsTruncated: ['decision-history.json'],
+      },
+    ),
+  );
+
+  runs.push(
+    detail(
+      summary({
+        id: RUN_IDS.resources,
+        title: 'resources orders',
+        kind: 'resources',
+        outcome: 'attention',
+        verdict: 'regressed',
+        summary: 'POST /api/orders p95 41 ms → 63 ms (+54%).',
+        receivedAt: minutes(190),
+      }),
+      { files: [doc('orders/resources.json', resources)] },
+    ),
+  );
+
+  runs.push(
+    detail(
+      summary({
+        id: RUN_IDS.guard,
+        title: 'guard payments',
+        service: 'payments',
+        kind: 'guard',
+        outcome: 'attention',
+        verdict: 'needs-human',
+        summary: '2 findings need a person: tests-weakened, known-failure-added.',
+        receivedAt: minutes(230),
+      }),
+      { files: [doc('payments/guard.json', guard)] },
+    ),
+  );
+
+  runs.push(
+    detail(
+      summary({
+        id: RUN_IDS.mutation,
+        title: 'mutate orders',
+        kind: 'mutation',
+        outcome: 'attention',
+        verdict: 'below',
+        summary: 'Score 0.71, below the threshold 0.8: 9 mutants survived.',
+        receivedAt: minutes(250),
+      }),
+      // A big report: not inlined, fetched by the page (it is under the dashboard's render limit).
+      { files: [doc('orders/mutation.json', mutation)], documentsTruncated: ['orders/mutation.json'] },
+    ),
+  );
+
+  const manual = detail(
+    summary({
+      id: RUN_IDS.manual,
+      title: 'Checkout with QRIS on Android',
+      service: 'storefront',
+      stage: 'uat',
+      kind: 'manual',
+      outcome: 'passed',
+      verdict: 'passed',
+      summary:
+        'Ordered 2 kopi susu with QRIS on a Pixel 6 (Chrome). Payment confirmed within 5 seconds, receipt shows the right total. Tried a second order with low battery mode on: same result.',
+      commit: { sha: SHA_A, branch: 'release/2026.11', dirty: false },
+      pullRequest: null,
+      ci: null,
+      origin: { type: 'manual', user: 'Dewi Lestari', userId: DEWI.id },
+      receivedAt: minutes(300),
+      startedAt: minutes(330),
+      screenshots: 3,
+    }),
+    {
+      files: [
+        shot('manual/qris-1-cart.png', 5, 'Cart with two items'),
+        shot('manual/qris-2-pay.png', 6, 'QRIS code shown'),
+        shot('manual/qris-3-receipt.png', 2, 'Receipt'),
+      ],
+      vgateVersion: 'dashboard',
+    },
+  );
+  runs.push(manual);
+
+  runs.push(
+    detail(
+      summary({
+        id: RUN_IDS.revoked,
+        title: 'gate orders/sit',
+        stage: 'sit',
+        kind: 'gate',
+        outcome: 'passed',
+        verdict: 'pass',
+        summary: '128 tests passed. Coverage 96/98.',
+        origin: { type: 'runner', runner: 'old-jenkins', runnerRevoked: true },
+        approval: 'approved',
+        receivedAt: days(21),
+      }),
+      {
+        files: [
+          doc('orders/verdict.json', {
+            ...storefrontVerdict,
+            service: 'orders',
+            environment: 'sit',
+            verdict: 'pass',
+            ui: undefined,
+            tests: { total: 128, failed: 0, skipped: 2, failures: [], knownFailures: [] },
+            steps: storefrontVerdict.steps.map((s) => ({ ...s, status: 'pass', exitCode: 0, tail: undefined })),
+            coverage: { covered: 96, demanded: 98, excluded: 0, percent: 98, gaps: [], undocumented: [], untested: [] },
+          }),
+        ],
+        approvals: [
+          {
+            id: 'aa000000-0000-4000-8000-000000000001',
+            decision: 'approve',
+            comment: 'SIT green, matches the release checklist.',
+            user: { id: DEWI.id, name: DEWI.name },
+            role: 'qa_lead',
+            at: days(20),
+          },
+        ],
+      },
+    ),
+  );
+
+  runs.push(
+    detail(
+      summary({
+        id: RUN_IDS.inconsistent,
+        title: 'gate payments/pr',
+        service: 'payments',
+        kind: 'gate',
+        outcome: 'passed',
+        verdict: 'pass',
+        summary: 'All 74 tests passed.',
+        receivedAt: minutes(400),
+        ci: {
+          provider: 'github-actions',
+          runUrl: 'https://ci.example.com/toko-kopi/shop/runs/9950',
+          job: 'verify',
+          sha: '0d1e2f3a4b5c6d7e8f9012345678901234567890',
+        },
+        approval: 'rejected',
+      }),
+      {
+        files: [
+          doc('payments/verdict.json', { ...storefrontVerdict, service: 'payments', environment: 'pr', ui: undefined }),
+        ],
+        consistency: ['the manifest says passed, but payments/verdict.json says fail'],
+        approvals: [
+          {
+            id: 'aa000000-0000-4000-8000-000000000002',
+            decision: 'reject',
+            comment: 'The verdict file says fail. Re-run the gate before we look again.',
+            user: { id: BUDI.id, name: BUDI.name },
+            role: 'stakeholder',
+            at: minutes(380),
+          },
+        ],
+      },
+    ),
+  );
+
+  // Pull request #330 moved to a new commit: payments decided on it, orders (which decided on the first commit) has
+  // not yet. The change waits for orders · pr, and a QA lead may acknowledge that orders will not decide again.
+  const OLD_330 = '330a'.repeat(10);
+  const HEAD_330 = '330b'.repeat(10);
+  const pr330 = (id: string, service: string, sha: string, receivedAt: string) =>
+    detail(
+      summary({
+        id,
+        title: `decide #330 split refunds (${service})`,
+        service,
+        kind: 'decision',
+        outcome: 'passed',
+        verdict: 'merge',
+        summary: `merge: ${service} passed its gate and guard.`,
+        commit: { sha, branch: 'feat/split-refunds', dirty: false },
+        pullRequest: { number: 330, url: 'https://git.example.com/toko-kopi/shop/pulls/330', headSha: sha },
+        receivedAt,
+        startedAt: receivedAt,
+      }),
+      { files: [] },
+    );
+  runs.push(pr330(RUN_IDS.pr330orders, 'orders', OLD_330, days(3)));
+  runs.push(pr330(RUN_IDS.pr330payments, 'payments', HEAD_330, minutes(600)));
+
+  // A month of ordinary history, deterministic.
+  const services = ['orders', 'payments', 'storefront'];
+  const stages = ['pr', 'pr', 'pr', 'sit', 'uat'];
+  let seed = 7;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return seed / 2147483647;
+  };
+  for (let i = 0; i < 46; i++) {
+    const r = rand();
+    const outcome: RunSummary['outcome'] =
+      r < 0.68 ? 'passed' : r < 0.82 ? 'failed' : r < 0.95 ? 'attention' : 'neutral';
+    const manualRun = rand() < Math.max(0.05, 0.4 - i * 0.008) && outcome !== 'neutral';
+    const service = services[i % 3];
+    const sha = createHash('sha1').update(String(i)).digest('hex');
+    // Every third pull request ends in a merge decision (with what the agent's work cost); one is a revert.
+    const decisionRun = !manualRun && i % 4 !== 0 && i % 3 === 0;
+    const s = summary({
+      id: `7a1e0c00-0000-4000-8000-${String(100 + i).padStart(12, '0')}`,
+      title: manualRun
+        ? `Manual check ${service} #${i}`
+        : decisionRun
+          ? `decide #${280 + i}${i === 9 ? ' revert bulk pricing' : ''}`
+          : `gate ${service}/${stages[i % 5]}`,
+      service: decisionRun ? null : service,
+      stage: stages[i % 5],
+      kind: manualRun ? 'manual' : decisionRun ? 'decision' : 'gate',
+      outcome,
+      verdict: manualRun
+        ? outcome
+        : outcome === 'passed'
+          ? decisionRun
+            ? 'merge'
+            : 'pass'
+          : outcome === 'failed'
+            ? decisionRun
+              ? 'blocked'
+              : 'fail'
+            : outcome === 'neutral'
+              ? 'not-applicable'
+              : 'needs-approval',
+      ...(decisionRun
+        ? {
+            cost: {
+              usd: Math.round((0.4 + (i % 7) * 0.31) * 100) / 100,
+              inputTokens: 90_000 + i * 5000,
+              outputTokens: 9000 + i * 300,
+              agent: 'claude-code',
+            },
+            change: { id: `pr-${280 + i}`, ...(i === 9 ? { revert: true } : {}) },
+          }
+        : {}),
+      summary: '',
+      commit: { sha, branch: i % 4 === 0 ? 'main' : `feat/change-${i}`, dirty: false },
+      pullRequest:
+        i % 4 === 0 ? null : { number: 280 + i, url: `https://git.example.com/toko-kopi/shop/pulls/${280 + i}` },
+      origin: manualRun
+        ? i % 2
+          ? { type: 'manual', user: DEWI.name, userId: DEWI.id }
+          : { type: 'manual', user: AGUS.name, userId: AGUS.id }
+        : { type: 'runner', runner: i % 3 ? 'ci-linux-1' : 'build-mac-mini' },
+      approval: i % 5 === 0 ? 'none' : i % 7 === 0 ? 'rejected' : 'approved',
+      receivedAt: minutes(480 + i * 900 + Math.floor(rand() * 300)),
+      startedAt: minutes(490 + i * 900),
+      screenshots: service === 'storefront' || manualRun ? 2 : 0,
+    });
+    runs.push(
+      detail(s, {
+        files:
+          manualRun || service === 'storefront'
+            ? [shot(`${service}/ui/a-${i}.png`, i, 'menu'), shot(`${service}/ui/b-${i}.png`, i + 1, 'cart')]
+            : [],
+      }),
+    );
+  }
+  return runs.sort((a, b) => b.receivedAt.localeCompare(a.receivedAt));
+}
+
+export function statsFor(runs: RunSummary[], windowDays: number): Stats {
+  const since = NOW.getTime() - windowDays * 24 * 3600_000;
+  const inWindow = runs.filter((r) => new Date(r.receivedAt).getTime() >= since);
+  const byOutcome = { passed: 0, failed: 0, attention: 0, neutral: 0 };
+  for (const r of inWindow) byOutcome[r.outcome]++;
+  const judged = byOutcome.passed + byOutcome.failed + byOutcome.attention;
+  const daily: Stats['daily'] = [];
+  for (let d = windowDays - 1; d >= 0; d--) {
+    const day = new Date(NOW.getTime() - d * 24 * 3600_000).toISOString().slice(0, 10);
+    const of = inWindow.filter((r) => r.receivedAt.slice(0, 10) === day);
+    daily.push({
+      date: day,
+      passed: of.filter((r) => r.outcome === 'passed').length,
+      failed: of.filter((r) => r.outcome === 'failed').length,
+      attention: of.filter((r) => r.outcome === 'attention').length,
+      neutral: of.filter((r) => r.outcome === 'neutral').length,
+      manual: of.filter((r) => r.origin.type === 'manual').length,
+    });
+  }
+  return {
+    days: windowDays,
+    runs: inWindow.length,
+    byOutcome,
+    manualShare: inWindow.length ? inWindow.filter((r) => r.origin.type === 'manual').length / inWindow.length : 0,
+    passRate: judged ? byOutcome.passed / judged : null,
+    signOff: {
+      approved: inWindow.filter((r) => r.approval === 'approved').length,
+      rejected: inWindow.filter((r) => r.approval === 'rejected').length,
+      pending: inWindow.filter((r) => r.approval === 'none').length,
+      medianHours: 3.4,
+    },
+    daily,
+  };
+}
+
+export const NOTIFICATIONS: NotificationRule[] = [
+  {
+    id: 'bb000000-0000-4000-8000-000000000001',
+    channel: 'slack',
+    target: 'https://hooks.slack.example/services/T000/B000/XXXX',
+    events: ['run.failed', 'run.attention'],
+    locale: 'id',
+    filter: { stage: 'uat' },
+    createdAt: days(30),
+  },
+  {
+    id: 'bb000000-0000-4000-8000-000000000002',
+    channel: 'email',
+    target: 'release-managers@tokokopi.example',
+    events: ['approval.recorded'],
+    locale: 'en',
+    createdAt: days(25),
+  },
+];
+
+export function auditEntries(): AuditEntry[] {
+  const actions: Array<[AuditEntry['action'], AuditEntry['actor'], string, Record<string, unknown>?]> = [
+    ['project.created', { type: 'user', id: RINA.id, name: RINA.name }, 'toko-kopi'],
+    ['member.added', { type: 'user', id: RINA.id, name: RINA.name }, 'Budi Santoso', { role: 'stakeholder' }],
+    ['member.added', { type: 'user', id: RINA.id, name: RINA.name }, 'Dewi Lestari', { role: 'qa_lead' }],
+    ['enrollment_token.issued', { type: 'user', id: RINA.id, name: RINA.name }, 'toko-kopi', { expiresInMinutes: 60 }],
+    ['runner.enrolled', { type: 'runner', name: 'ci-linux-1' }, 'ci-linux-1'],
+    ['run.created', { type: 'runner', name: 'ci-linux-1' }, 'gate orders/sit'],
+    ['approval.recorded', { type: 'user', id: DEWI.id, name: DEWI.name }, 'gate orders/sit', { decision: 'approve' }],
+    ['runner.revoked', { type: 'user', id: RINA.id, name: RINA.name }, 'old-jenkins'],
+    [
+      'member.role_changed',
+      { type: 'user', id: RINA.id, name: RINA.name },
+      'Agus Pratama',
+      { from: 'stakeholder', to: 'engineer' },
+    ],
+    ['approval.recorded', { type: 'user', id: BUDI.id, name: BUDI.name }, 'gate payments/pr', { decision: 'reject' }],
+    ['notification.created', { type: 'user', id: RINA.id, name: RINA.name }, 'slack', {}],
+    [
+      'run.created',
+      { type: 'user', id: DEWI.id, name: DEWI.name },
+      'Checkout with QRIS on Android',
+      { origin: 'manual' },
+    ],
+  ];
+  return actions
+    .map(([action, actor, target, details], i) => ({
+      seq: i + 1,
+      at: days(actions.length - i),
+      actor,
+      action,
+      target,
+      details: details ?? {},
+      hash: createHash('sha256').update(`${i}${action}${target}`).digest('hex'),
+    }))
+    .reverse();
+}
+
+export const INCIDENTS: Incident[] = [
+  {
+    id: 'dd000000-0000-4000-8000-000000000001',
+    title: 'Bulk discount applied twice for 20+ cups',
+    severity: 'high',
+    detectedAt: days(1),
+    description:
+      'Two cafés ordered 24 cups and paid 81% of the price instead of 90%. Found by finance on the daily report.',
+    link: 'https://tickets.tokokopi.example/SHOP-512',
+    changeId: 'pr-318',
+    service: 'orders',
+    status: 'open',
+    regressionTest: null,
+    reportedBy: { id: DEWI.id, name: DEWI.name },
+    createdAt: days(1),
+    resolvedAt: null,
+  },
+  {
+    id: 'dd000000-0000-4000-8000-000000000002',
+    title: 'Receipt showed the wrong VAT line',
+    severity: 'medium',
+    detectedAt: days(16),
+    description: 'VAT was printed on gift-card top-ups.',
+    changeId: 'pr-301',
+    service: 'storefront',
+    status: 'resolved',
+    regressionTest: '[INC-2] gift-card top-up receipt has no VAT line',
+    reportedBy: { id: AGUS.id, name: AGUS.name },
+    createdAt: days(16),
+    resolvedAt: days(12),
+  },
+];
+
+/** Change-level KPIs over the last 30 days, eight weeks of trend (what GET /kpis answers for the fixture project). */
+export function kpisFixture(windowDays: number): Kpis {
+  const weeks = [
+    [9, 6, 3, 0, 0, 7.4],
+    [11, 8, 3, 1, 0, 9.1],
+    [10, 8, 2, 0, 1, 8.2],
+    [13, 10, 3, 0, 0, 11.6],
+    [12, 10, 2, 1, 0, 10.9],
+    [14, 12, 2, 0, 1, 12.3],
+    [15, 13, 2, 0, 0, 12.8],
+    [12, 11, 1, 0, 1, 10.2],
+  ];
+  const monday = new Date('2026-11-23T00:00:00Z').getTime();
+  return {
+    days: windowDays,
+    changes: 52,
+    accepted: 44,
+    acceptanceRate: 44 / 52,
+    humanReview: { medianHours: 2.6, unattendedShare: 0.59 },
+    reworkRate: 0.21,
+    reverts: 1,
+    revertRate: 1 / 44,
+    escapedDefects: 2,
+    cost: { totalUsd: 44.4, perAcceptedChangeUsd: 1.08, measuredChanges: 41 },
+    weekly: weeks.map(([changes, accepted, reworked, reverts, escapedDefects, costUsd], i) => ({
+      weekStart: new Date(monday - (weeks.length - 1 - i) * 7 * 86_400_000).toISOString().slice(0, 10),
+      changes: changes ?? 0,
+      accepted: accepted ?? 0,
+      reworked: reworked ?? 0,
+      reverts: reverts ?? 0,
+      escapedDefects: escapedDefects ?? 0,
+      costUsd: costUsd ?? 0,
+    })),
+  };
+}
+
+export type { Approval };

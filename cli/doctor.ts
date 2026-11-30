@@ -10,7 +10,15 @@ import { PROJECT_FILE, type ProjectConfig } from '../framework/project.ts';
 import { CLI, EXIT, type Result } from './output.ts';
 import { detectInstaller, dockerInstallHint, installCommand, onPath, pnpmInstallHint } from './packages.ts';
 import { capture, listServices } from './project.ts';
-import { ensureRuntime, linkProject, runtimeState, stepEnv, toolEnv, type Runtime } from './runtime.ts';
+import {
+  ensureRuntime,
+  linkProject,
+  runtimeState,
+  stepEnv,
+  toolEnv,
+  withoutJudgeSecrets,
+  type Runtime,
+} from './runtime.ts';
 import { checkPin, VERSION } from './version.ts';
 
 export type Status = 'ok' | 'warn' | 'fail';
@@ -369,7 +377,7 @@ const AUTOFIX: Record<string, (project: ProjectConfig, runtime: Runtime) => bool
       ['--taskfile', join(runtime.root, 'Taskfile.yml'), 'spec:types'],
       runtime.root,
       600_000,
-      { ...process.env, ...stepEnv(project, runtime) },
+      { ...withoutJudgeSecrets(process.env), ...stepEnv(project, runtime) },
     ).code === 0,
 };
 /** Repairs depend on each other: the runtime first, then what leads to it, then what it generates. */

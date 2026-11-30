@@ -14,6 +14,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { withoutJudgeSecrets } from '../../packages/verification/secrets.ts';
 import { processName } from '../env/lifecycle.ts';
 import type { ProcessSample, SideRun } from './types.ts';
 
@@ -315,7 +316,7 @@ interface Exec {
 
 function runProgram(command: string, args: string[], timeoutMs = 30_000): Promise<Exec> {
   return new Promise((done) => {
-    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], env: withoutJudgeSecrets(process.env) });
     let out = '';
     let err = '';
     const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);

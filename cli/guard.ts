@@ -21,7 +21,7 @@ import {
   ratchetBaselineRule,
 } from '../packages/guardrails/index.ts';
 import { QUARANTINE_FILE, quarantineGuardRule } from '../packages/verification/flake.ts';
-import { formalGuardRule, type FormalSpecConfig } from '../packages/verification/formal.ts';
+import { formalGuardRule, formalModelRule, type FormalSpecConfig } from '../packages/verification/formal.ts';
 import { writeSignedOrPlainJson } from '../packages/verification/signing.ts';
 import { treeState, type TreeState } from './commit.ts';
 import { CLI, EXIT, UsageError, type Result } from './output.ts';
@@ -975,6 +975,9 @@ export interface GuardReport {
   decision: 'auto' | 'needs-human';
   findings: Finding[];
   info: Finding[];
+  /** When the guard ran (optional: absent from reports written before 0.2): what `vgate push` dates the evidence by. */
+  startedAt?: string;
+  durationMs?: number;
 }
 
 export const REPO_GUARD_SERVICE = '_repo';
@@ -984,6 +987,7 @@ export function guard(root: string, options: { service?: string; base: string | 
     throw new UsageError(
       `Pass --base <git ref>, e.g. ${CLI} guard ${options.service ? `--service ${options.service} ` : ''}--base origin/main`,
     );
+  const startedAt = new Date();
   const realRoot = realpathSync(root);
   // An earlier report (or one committed with the change) must not outlive a guard that stops before judging: CI would
   // otherwise carry it to vgate decide as this run's answer.
@@ -1070,13 +1074,17 @@ export function guard(root: string, options: { service?: string; base: string | 
     return isObject(raw) && Array.isArray(raw.formal) ? (raw.formal as FormalSpecConfig[]) : [];
   };
   const [baseVgate, headVgate] = both('vgate.yaml');
-  const formalOutcome = formalGuardRule('vgate.yaml', parseFormalSpecs(baseVgate), parseFormalSpecs(headVgate));
+  const [baseFormal, headFormal] = [parseFormalSpecs(baseVgate), parseFormalSpecs(headVgate)];
+  const formalOutcome = formalGuardRule('vgate.yaml', baseFormal, headFormal);
+  // The models themselves are judge files too: an edit to one is read by a person, like vgate.yaml.
+  const formalModels = formalModelRule(repo.changed(), baseFormal, headFormal);
 
   outcomes.push(
     guardrailsConfigRule(GUARDRAILS_FILE, ...both(GUARDRAILS_FILE)),
     ratchetBaselineRule(RATCHET_FILE, ...both(RATCHET_FILE)),
     quarantineGuardRule(QUARANTINE_FILE, ...both(QUARANTINE_FILE)),
     formalOutcome,
+    formalModels,
     machineryRule(repo.changed(), servicesDir),
   );
   const findings = outcomes.flatMap((o) => o.findings);
@@ -1090,6 +1098,8 @@ export function guard(root: string, options: { service?: string; base: string | 
     decision,
     findings,
     info,
+    startedAt: startedAt.toISOString(),
+    durationMs: Date.now() - startedAt.getTime(),
   };
 
   const out = join(project.reportsDir, 'guard.json');

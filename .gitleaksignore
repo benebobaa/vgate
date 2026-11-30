@@ -1,0 +1,6 @@
+# Reviewed false positives in d19801c (generic-api-key). The lines carry `gitleaks:allow` from the next commit on.
+d19801cb1c25f1416c84f905d87ccd7dac605e3c:apps/dashboard/src/lib/password.ts:generic-api-key:4
+d19801cb1c25f1416c84f905d87ccd7dac605e3c:apps/dashboard/e2e/support/mock-api.ts:generic-api-key:356
+d19801cb1c25f1416c84f905d87ccd7dac605e3c:apps/dashboard/e2e/support/mock-api.ts:generic-api-key:403
+d19801cb1c25f1416c84f905d87ccd7dac605e3c:apps/server/src/config.ts:generic-api-key:100
+d19801cb1c25f1416c84f905d87ccd7dac605e3c:apps/dashboard/e2e-real/story.spec.ts:generic-api-key:19

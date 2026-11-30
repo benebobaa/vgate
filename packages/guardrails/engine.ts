@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { withoutJudgeSecrets } from '../verification/secrets.ts';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { matchesGlob } from '../../cli/glob.ts';
@@ -635,6 +636,8 @@ export function runGuardrails(root: string, options?: RunGuardrailsOptions): Lin
     for (const linter of config.nativeLinters) {
       const proc = spawnSync(linter.command, linter.args ?? [], {
         cwd: root,
+        // A native linter loads the pull request's own config and plugins (an ESLint plugin is code it runs).
+        env: withoutJudgeSecrets(process.env),
         shell: false,
         encoding: 'utf8',
         maxBuffer: 10 * 1024 * 1024,

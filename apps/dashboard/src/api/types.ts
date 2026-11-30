@@ -1,0 +1,75 @@
+/**
+ * Names for the contract's types. Everything here is an alias into src/api/schema.ts, which is generated from
+ * apps/server/openapi.yaml (`bun run gen:api`); no API type is written by hand.
+ */
+import type { components, paths } from './schema.ts';
+
+type S = components['schemas'];
+
+export type ApiErrorBody = S['Error'];
+export type User = S['User'];
+export type Me = S['Me'];
+export type Locale = S['Locale'];
+export type InstanceRole = S['InstanceRole'];
+export type ProjectRole = S['ProjectRole'];
+export type Project = S['Project'];
+export type Member = S['Member'];
+export type Runner = S['Runner'];
+export type BundleKind = S['BundleKind'];
+export type Outcome = S['Outcome'];
+export type ArtifactKind = S['ArtifactKind'];
+export type BundleManifest = S['BundleManifest'];
+export type BundleState = S['BundleState'];
+export type RunOrigin = S['RunOrigin'];
+export type RunSummary = S['RunSummary'];
+export type RunPage = S['RunPage'];
+export type RunFile = S['RunFile'];
+export type RunDetail = S['RunDetail'];
+export type Approval = S['Approval'];
+export type ApprovalRequest = S['ApprovalRequest'];
+export type NotificationEvent = S['NotificationEvent'];
+export type NotificationRuleInput = S['NotificationRuleInput'];
+export type NotificationRule = S['NotificationRule'];
+export type AuditEntry = S['AuditEntry'];
+export type AuditPage = S['AuditPage'];
+export type Stats = S['Stats'];
+export type ChangeRef = S['ChangeRef'];
+export type Cost = S['Cost'];
+export type ChangeSummary = S['ChangeSummary'];
+export type ChangePage = S['ChangePage'];
+export type ChangeDetail = S['ChangeDetail'];
+export type ChangeState = ChangeSummary['state'];
+export type Kpis = S['Kpis'];
+export type KpiWeek = Kpis['weekly'][number];
+export type Incident = S['Incident'];
+export type IncidentInput = S['IncidentInput'];
+export type IncidentPage = S['IncidentPage'];
+export type IncidentSeverity = IncidentInput['severity'];
+export type GithubIntegration = S['GithubIntegration'];
+export type GithubIntegrationInput = S['GithubIntegrationInput'];
+export type SetupRequest = S['SetupRequest'];
+export type LoginRequest = S['LoginRequest'];
+export type CreateUserRequest = S['CreateUserRequest'];
+export type CreateProjectRequest = S['CreateProjectRequest'];
+
+type Json<T> = T extends { content: { 'application/json': infer B } } ? B : never;
+
+export type RunFilters = NonNullable<paths['/projects/{slug}/runs']['get']['parameters']['query']>;
+export type OidcConfig = Json<paths['/auth/oidc']['get']['responses']['200']>;
+/** The token as issued: its value is in this answer only. */
+export type IssuedToken = Json<paths['/projects/{slug}/enrollment-tokens']['post']['responses']['201']>;
+/** A token as listed later: never its value. */
+export type EnrollmentToken = S['EnrollmentToken'];
+export type AuditHead = Json<paths['/audit/head']['get']['responses']['200']>;
+export type AuditVerifyQuery = NonNullable<paths['/audit/verify']['get']['parameters']['query']>;
+export type AuditVerify = Json<paths['/audit/verify']['get']['responses']['200']>;
+export type ChangePasswordRequest = Json<NonNullable<paths['/auth/password']['post']['requestBody']>>;
+export type ResetPasswordRequest = Json<NonNullable<paths['/users/{userId}/password']['post']['requestBody']>>;
+export type UpdateUserRequest = Json<NonNullable<paths['/users/{userId}']['patch']['requestBody']>>;
+export type IncidentUpdate = Json<
+  NonNullable<paths['/projects/{slug}/incidents/{incidentId}']['patch']['requestBody']>
+>;
+export type UsersList = Json<paths['/users']['get']['responses']['200']>;
+export type SetupState = Json<paths['/auth/setup']['get']['responses']['200']>;
+export type UpdateProfileRequest = Json<NonNullable<paths['/auth/profile']['patch']['requestBody']>>;
+export type Facets = Json<paths['/projects/{slug}/facets']['get']['responses']['200']>;

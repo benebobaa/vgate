@@ -1,0 +1,187 @@
+/*
+ * Design tokens. Light by default; dark from prefers-color-scheme unless the person chose light, or from the toggle
+ * (html[data-theme]). Outcome colours are always paired with an icon and a word, never the only signal.
+ * Contrast: every text token is AA (4.5:1) on --surface and --bg in its theme.
+ */
+:root {
+  color-scheme: light;
+
+  --font-sans: 'IBM Plex Sans Variable', 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+
+  /* type scale (px): 12 13 14 16 20 26 34 */
+  --text-xs: 0.75rem;
+  --text-sm: 0.8125rem;
+  --text-md: 0.875rem;
+  --text-lg: 1rem;
+  --text-xl: 1.25rem;
+  --text-2xl: 1.625rem;
+  --text-3xl: 2.125rem;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
+  --space-8: 64px;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+
+  --sidebar-width: 244px;
+  --content-max: 1180px;
+
+  /* neutrals: cool slate */
+  --bg: #f4f5f8;
+  --surface: #ffffff;
+  --surface-2: #f7f8fa;
+  --surface-hover: #f0f2f6;
+  --line: #e1e4ea;
+  --line-strong: #c9ced8;
+  --text: #161a22;
+  --text-2: #464e5c;
+  --text-3: #626b7a;
+  --text-inverse: #ffffff;
+
+  /* accent: ledger blue */
+  --accent: #2f45c0;
+  --accent-hover: #26399f;
+  --accent-soft: #eceffc;
+  --accent-line: #c3cbf3;
+  --focus: #2f45c0;
+
+  --passed: #16703f;
+  --passed-soft: #e5f4ea;
+  --passed-line: #a8d5b8;
+  --failed: #b42318;
+  --failed-soft: #fdecea;
+  --failed-line: #f2b8b2;
+  --attention: #8f5000;
+  --attention-soft: #fdf2df;
+  --attention-line: #ecc98a;
+  --neutral: #535c6b;
+  --neutral-soft: #eef0f4;
+  --neutral-line: #d3d8e0;
+
+  /* manual evidence: hatched, never solid like a signature */
+  --manual: #5a4a9c;
+  --manual-soft: #f1eefa;
+  --manual-hatch: rgba(90, 74, 156, 0.14);
+
+  /* chart fills (bars carry a lighter fill than text so they read as areas) */
+  --chart-passed: #3a9a64;
+  --chart-failed: #c63f33;
+  --chart-attention: #e3aa3c;
+  --chart-neutral: #a3abb8;
+  --chart-manual: #5a4a9c;
+  --chart-grid: #e7e9ee;
+
+  --shadow-pop: 0 1px 2px rgba(22, 26, 34, 0.06), 0 8px 28px rgba(22, 26, 34, 0.14);
+  --shadow-sheet: 0 0 0 1px var(--line);
+  --overlay: rgba(14, 17, 23, 0.55);
+
+  --code-key: #2f45c0;
+  --code-string: #16703f;
+  --code-number: #9a4a00;
+  --code-literal: #8a2f8f;
+  --code-punct: #626b7a;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+    --bg: #0f1218;
+    --surface: #161a22;
+    --surface-2: #1b2029;
+    --surface-hover: #212734;
+    --line: #2a313d;
+    --line-strong: #3a4352;
+    --text: #e9ecf2;
+    --text-2: #b4bccb;
+    --text-3: #949eae;
+    --text-inverse: #0f1218;
+    --accent: #95a5ff;
+    --accent-hover: #b3bfff;
+    --accent-soft: #1f2645;
+    --accent-line: #39457e;
+    --focus: #a9b6ff;
+    --passed: #6fd39b;
+    --passed-soft: #12291d;
+    --passed-line: #24553a;
+    --failed: #ff8f85;
+    --failed-soft: #341816;
+    --failed-line: #6d2a25;
+    --attention: #f3b960;
+    --attention-soft: #33240f;
+    --attention-line: #6b4a17;
+    --neutral: #aab2c0;
+    --neutral-soft: #222833;
+    --neutral-line: #3a4352;
+    --manual: #c3b5ff;
+    --manual-soft: #241f3d;
+    --manual-hatch: rgba(195, 181, 255, 0.16);
+    --chart-passed: #45a874;
+    --chart-failed: #e8584d;
+    --chart-attention: #ecc062;
+    --chart-neutral: #5c6676;
+    --chart-manual: #c3b5ff;
+    --chart-grid: #262c37;
+    --shadow-pop: 0 1px 2px rgba(0, 0, 0, 0.4), 0 10px 32px rgba(0, 0, 0, 0.5);
+    --overlay: rgba(4, 6, 10, 0.72);
+    --code-key: #a9b6ff;
+    --code-string: #7fd8a5;
+    --code-number: #f3b960;
+    --code-literal: #e3a6f0;
+    --code-punct: #949eae;
+  }
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #0f1218;
+  --surface: #161a22;
+  --surface-2: #1b2029;
+  --surface-hover: #212734;
+  --line: #2a313d;
+  --line-strong: #3a4352;
+  --text: #e9ecf2;
+  --text-2: #b4bccb;
+  --text-3: #949eae;
+  --text-inverse: #0f1218;
+  --accent: #95a5ff;
+  --accent-hover: #b3bfff;
+  --accent-soft: #1f2645;
+  --accent-line: #39457e;
+  --focus: #a9b6ff;
+  --passed: #6fd39b;
+  --passed-soft: #12291d;
+  --passed-line: #24553a;
+  --failed: #ff8f85;
+  --failed-soft: #341816;
+  --failed-line: #6d2a25;
+  --attention: #f3b960;
+  --attention-soft: #33240f;
+  --attention-line: #6b4a17;
+  --neutral: #aab2c0;
+  --neutral-soft: #222833;
+  --neutral-line: #3a4352;
+  --manual: #c3b5ff;
+  --manual-soft: #241f3d;
+  --manual-hatch: rgba(195, 181, 255, 0.16);
+  --chart-passed: #45a874;
+  --chart-failed: #e8584d;
+  --chart-attention: #ecc062;
+  --chart-neutral: #5c6676;
+  --chart-manual: #c3b5ff;
+  --chart-grid: #262c37;
+  --shadow-pop: 0 1px 2px rgba(0, 0, 0, 0.4), 0 10px 32px rgba(0, 0, 0, 0.5);
+  --overlay: rgba(4, 6, 10, 0.72);
+  --code-key: #a9b6ff;
+  --code-string: #7fd8a5;
+  --code-number: #f3b960;
+  --code-literal: #e3a6f0;
+  --code-punct: #949eae;
+}

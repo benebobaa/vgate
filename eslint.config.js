@@ -17,6 +17,8 @@ export default defineConfig(
       '.claude/**',
       'reports/**',
       'dist/**',
+      // The server and dashboard are their own packages (own package.json, lockfile, tsconfig and lint).
+      'apps/**',
       `${services}/node_modules/**`,
       `${services}/*/generated/**`,
       `${services}/*/perf/**`,

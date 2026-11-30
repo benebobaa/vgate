@@ -1,0 +1,248 @@
+/**
+ * Sessions, CSRF, the sign-in rate limit and the authorisation matrix.
+ *
+ * A session is an opaque 32-byte token in the `vgate_session` cookie; only its SHA-256 is stored. Every state-changing
+ * request made with a session must carry the session's CSRF token in `X-Vgate-CSRF`.
+ */
+import type { MiddlewareHandler } from 'hono';
+import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
+import { getConnInfo } from 'hono/bun';
+import { newToken, safeEqual, sessionLabel, sha256Hex } from './crypto.ts';
+import type { Queryable } from './db.ts';
+import { forbidden, HttpError, notFound, unauthorized } from './errors.ts';
+import { iso, type AppEnv, type Ctx, type Deps, type SessionUser } from './http.ts';
+
+/** The session cookie: `__Host-` prefixed (Secure, Path=/, no Domain, so no subdomain can set it) behind https. */
+export const sessionCookieName = (secure: boolean): string => (secure ? '__Host-vgate_session' : 'vgate_session');
+
+export type ProjectRole = 'admin' | 'qa_lead' | 'engineer' | 'stakeholder';
+export const PROJECT_ROLES: ProjectRole[] = ['admin', 'qa_lead', 'engineer', 'stakeholder'];
+
+/**
+ * What each project role may do. A member without the permission gets 403; a non-member gets 404 for every project
+ * resource, so a project's existence does not leak. An instance admin who is not a member may see the project and
+ * manage its membership (`project.view`, `members.view`, `members.manage`, `project.update`) and nothing else: evidence
+ * is reached only through a membership, which is on the audit record.
+ */
+export const PERMISSIONS = {
+  'project.view': ['admin', 'qa_lead', 'engineer', 'stakeholder'],
+  'project.update': ['admin'],
+  'members.view': ['admin', 'qa_lead', 'engineer', 'stakeholder'],
+  'members.manage': ['admin'],
+  'runners.view': ['admin', 'qa_lead', 'engineer', 'stakeholder'],
+  'runners.enroll': ['admin', 'qa_lead'],
+  'runners.revoke': ['admin', 'qa_lead'],
+  'runs.view': ['admin', 'qa_lead', 'engineer', 'stakeholder'],
+  'runs.upload_manual': ['admin', 'qa_lead', 'engineer'],
+  'runs.approve': ['admin', 'qa_lead', 'stakeholder'],
+  'notifications.view': ['admin', 'qa_lead'],
+  'notifications.manage': ['admin'],
+  'audit.view': ['admin', 'qa_lead'],
+  'stats.view': ['admin', 'qa_lead', 'engineer', 'stakeholder'],
+  'changes.view': ['admin', 'qa_lead', 'engineer', 'stakeholder'],
+  'incidents.view': ['admin', 'qa_lead', 'engineer', 'stakeholder'],
+  'incidents.manage': ['admin', 'qa_lead', 'engineer'],
+  'integrations.view': ['admin', 'qa_lead'],
+  'integrations.manage': ['admin'],
+} as const satisfies Record<string, readonly ProjectRole[]>;
+
+export type Permission = keyof typeof PERMISSIONS;
+
+/** What an instance admin who is not a member of the project may do there. */
+export const INSTANCE_ADMIN_PERMISSIONS: readonly Permission[] = [
+  'project.view',
+  'project.update',
+  'members.view',
+  'members.manage',
+];
+
+export function allowed(role: ProjectRole | null, instanceAdmin: boolean, permission: Permission): boolean {
+  if (role && (PERMISSIONS[permission] as readonly ProjectRole[]).includes(role)) return true;
+  return instanceAdmin && INSTANCE_ADMIN_PERMISSIONS.includes(permission);
+}
+
+export interface ProjectAccess {
+  id: string;
+  slug: string;
+  name: string;
+  repoUrl: string | null;
+  createdAt: Date;
+  role: ProjectRole | null;
+}
+
+/**
+ * Loads a project as the signed-in user sees it, enforcing `permission`. 404 when the project does not exist or the
+ * user may not even know it exists; 403 when they may see it but not do this.
+ */
+export async function projectFor(c: Ctx, db: Queryable, slug: string, permission: Permission): Promise<ProjectAccess> {
+  const user = requireUser(c);
+  return projectAccess(db, user, slug, permission);
+}
+
+export async function projectAccess(
+  db: Queryable,
+  user: SessionUser,
+  slug: string,
+  permission: Permission,
+): Promise<ProjectAccess> {
+  const { rows } = await db.query(
+    `SELECT p.id, p.slug, p.name, p.repo_url, p.created_at, m.role
+       FROM projects p LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = $2
+      WHERE p.slug = $1`,
+    [slug, user.id],
+  );
+  const row = rows[0];
+  const instanceAdmin = user.role === 'admin';
+  if (!row || (!row.role && !instanceAdmin)) throw notFound('No such project.');
+  const role = (row.role as ProjectRole | null) ?? null;
+  const canSee = allowed(role, instanceAdmin, 'project.view');
+  if (!canSee) throw notFound('No such project.');
+  if (!allowed(role, instanceAdmin, permission)) throw forbidden();
+  return { id: row.id, slug: row.slug, name: row.name, repoUrl: row.repo_url, createdAt: row.created_at, role };
+}
+
+/** What a user with a temporary password may still do: read who they are, change it, sign out. */
+const TEMPORARY_PASSWORD_ALLOWED = new Set([
+  'GET /api/v1/auth/me',
+  'POST /api/v1/auth/password',
+  'POST /api/v1/auth/logout',
+]);
+
+/**
+ * The signed-in user, or 401. On a state-changing request, also checks the CSRF header (403). A user whose password
+ * an admin set must choose their own before anything else (403).
+ */
+export function requireUser(c: Ctx): SessionUser {
+  const user = c.get('user');
+  if (!user) throw unauthorized();
+  const method = c.req.method;
+  if (method !== 'GET' && method !== 'HEAD') {
+    const header = c.req.header('x-vgate-csrf') ?? '';
+    if (!safeEqual(header, user.csrfToken))
+      throw new HttpError('forbidden', 'The X-Vgate-CSRF header is missing or wrong.');
+  }
+  if (user.mustChangePassword && !TEMPORARY_PASSWORD_ALLOWED.has(`${method} ${c.req.path}`))
+    throw new HttpError('forbidden', 'Choose your own password first (POST /auth/password).');
+  return user;
+}
+
+export function requireInstanceAdmin(c: Ctx): SessionUser {
+  const user = requireUser(c);
+  if (user.role !== 'admin') throw forbidden('Only an instance admin can do that.');
+  return user;
+}
+
+export function clientIp(c: Ctx, trustProxy: boolean): string {
+  if (trustProxy) {
+    const forwarded = c.req.header('x-forwarded-for');
+    const last = forwarded?.split(',').pop()?.trim();
+    if (last) return last;
+  }
+  try {
+    return getConnInfo(c).remote.address ?? 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** Loads the session named by the cookie, if any, into `c.var.user`. Never rejects: routes decide. */
+export function sessionMiddleware(deps: Deps): MiddlewareHandler<AppEnv> {
+  const cookie = sessionCookieName(deps.config.secureCookies);
+  return async (c, next) => {
+    c.set('user', null);
+    c.set('clientIp', clientIp(c, deps.config.trustProxy));
+    c.set('bodyTimeoutMs', deps.config.bodyTimeoutMs);
+    const token = getCookie(c, cookie);
+    if (token && token.length <= 128) {
+      const { rows } = await deps.db.query(
+        `SELECT s.id AS session_id, s.csrf_token, s.token_hash, u.*
+           FROM sessions s JOIN users u ON u.id = s.user_id
+          WHERE s.token_hash = $1 AND s.expires_at > now() AND NOT u.disabled`,
+        [sha256Hex(token)],
+      );
+      const row = rows[0];
+      if (row)
+        c.set('user', {
+          ...userFromRow(row),
+          sessionId: row.session_id,
+          csrfToken: row.csrf_token,
+          sessionLabel: sessionLabel(row.token_hash),
+        });
+    }
+    await next();
+  };
+}
+
+export function userFromRow(row: any): Omit<SessionUser, 'sessionId' | 'csrfToken' | 'sessionLabel'> {
+  return {
+    id: row.id,
+    email: row.email,
+    name: row.name,
+    role: row.role,
+    disabled: row.disabled,
+    hasPassword: row.password_hash !== null && row.password_hash !== undefined,
+    mustChangePassword: row.must_change_password === true,
+    oidcLinked: row.oidc_subject !== null && row.oidc_subject !== undefined,
+    locale: row.locale ?? null,
+    createdAt: row.created_at,
+  };
+}
+
+export function userJson(row: any) {
+  const u = 'hasPassword' in row ? row : userFromRow(row);
+  return {
+    id: u.id,
+    email: u.email,
+    name: u.name,
+    role: u.role,
+    disabled: u.disabled,
+    hasPassword: u.hasPassword,
+    mustChangePassword: u.mustChangePassword,
+    ...(u.locale ? { locale: u.locale } : {}),
+    createdAt: iso(u.createdAt),
+  };
+}
+
+/** Creates a session for a user and sets its cookie. */
+export async function startSession(c: Ctx, deps: Deps, db: Queryable, userId: string): Promise<SessionUser> {
+  const token = newToken();
+  const csrf = newToken();
+  const tokenHash = sha256Hex(token);
+  const ttl = deps.config.sessionTtlHours;
+  const { rows } = await db.query(
+    `INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at)
+     VALUES ($1, $2, $3, now() + make_interval(hours => $4)) RETURNING id`,
+    [tokenHash, userId, csrf, ttl],
+  );
+  setCookie(c, sessionCookieName(deps.config.secureCookies), token, {
+    httpOnly: true,
+    sameSite: 'Lax',
+    secure: deps.config.secureCookies,
+    path: '/',
+    maxAge: ttl * 3600,
+  });
+  const user = (await db.query('SELECT * FROM users WHERE id = $1', [userId])).rows[0];
+  return { ...userFromRow(user), sessionId: rows[0].id, csrfToken: csrf, sessionLabel: sessionLabel(tokenHash) };
+}
+
+export function clearSessionCookie(c: Ctx, deps: Deps): void {
+  deleteCookie(c, sessionCookieName(deps.config.secureCookies), {
+    path: '/',
+    secure: deps.config.secureCookies,
+    httpOnly: true,
+    sameSite: 'Lax',
+  });
+}
+
+export async function meJson(db: Queryable, user: SessionUser) {
+  const { rows } = await db.query(
+    `SELECT p.slug, m.role FROM project_members m JOIN projects p ON p.id = m.project_id
+      WHERE m.user_id = $1 ORDER BY p.slug`,
+    [user.id],
+  );
+  return {
+    user: userJson(user),
+    memberships: rows.map((r) => ({ project: r.slug, role: r.role })),
+    csrfToken: user.csrfToken,
+  };
+}
