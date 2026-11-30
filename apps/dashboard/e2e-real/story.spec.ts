@@ -787,6 +787,8 @@ test('agents: `vgate runner serve --once --unsafe-worktree` verifies a pull requ
     ],
     home,
     { TINY_PORT: String(fixture.port) },
+    // A whole job (agent, re-check on head and base, push): about a minute, more on a loaded machine.
+    270_000,
   );
   expect(served.code, `${served.stdout}\n${served.stderr}`).toBe(0);
   const job = await get<Job>(engineer, `/api/v1/jobs/${jobId}`);

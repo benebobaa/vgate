@@ -42,6 +42,8 @@ test('the jobs list shows state, kind, target, runner and agent, spend against b
   await expect(list.locator('.job')).toHaveCount(1);
   await expect(list).toContainText('Pull request #321');
   await page.getByRole('group', { name: 'State' }).getByRole('button', { name: 'All' }).click();
+  // React Router's functional search-param update reads the last render: let the URL settle first, as a person does.
+  await expect(page).not.toHaveURL(/state=/);
   await page.getByLabel('Kind').selectOption('reproduce-bug');
   await expect(page).toHaveURL(/kind=reproduce-bug/);
   await expect(list.locator('.job')).toHaveCount(3);

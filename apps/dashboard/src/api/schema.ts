@@ -1029,8 +1029,13 @@ export interface paths {
         /**
          * A runner asks for work (docs/agents.md). Signed like POST /bundles (X-Vgate-Runner, X-Vgate-Date, X-Vgate-Content-SHA256, X-Vgate-Runner-Signature over `POST /api/v1/runners/jobs/claim <date> <sha256>`).
          * @description Hands out the oldest queued job of the runner's project whose kind the runner accepts, unless the project's
-         *     agent work is stopped, agent policy is disabled, or today's spend reached the daily cap (204 then). A
-         *     verify-pr job is never handed to a runner whose agent family matches the change's known author family.
+         *     agent work is stopped, agent policy is disabled, or today's spend plus the remaining budgets reserved by
+         *     currently running jobs (`sum(max(0, budget_usd - spent_usd))`) plus the job's budget would exceed `dailyUsdCap`
+         *     (204 then; the policy row is locked `FOR UPDATE` so parallel claims cannot race the cap).
+         *     `agent.family` is cross-checked against `agent.harness`/`agent.model` (400 on mismatch). A `verify-pr` job is
+         *     never handed to a runner whose agent family matches the change's known author family (persisted even when the
+         *     authoring decision/claim document exceeded 256 KiB), nor to an opaque family (`multi`, `cursor`, `unknown`) when
+         *     the change's author family is known.
          *     The job is leased for `leaseSeconds`; the runner must heartbeat before it expires.
          */
         post: {
@@ -1083,7 +1088,16 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Extends the lease and reports spend so far. Signed like claim. Answers whether to continue. */
+        /**
+         * Extends the lease and reports cumulative spend so far. Signed like claim. Answers whether to continue.
+         * @description Refused (409) when another runner holds the job (or nobody does: its lease expired and it went back to the queue).
+         *     The reported spend is always recorded first, monotonic and cumulative up to a hard ceiling of $1,000 per job (not
+         *     clamped to the job budget, so overruns count against `dailyUsdCap` and show in KPIs), even when the job was
+         *     cancelled meanwhile. When the job is no longer `running`, its lease has expired, or the project's agent policy is
+         *     disabled or stopped, the answer is `continue: false` with `leaseSeconds: 0` and the lease is not extended.
+         *     Otherwise the lease is extended and the answer is `continue: false` once the job's dollar or time budget or the
+         *     project's daily cap is spent.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -1109,7 +1123,7 @@ export interface paths {
                     };
                     content: {
                         "application/json": {
-                            /** @description false when the job was cancelled */
+                            /** @description false once the job's dollar or time budget or the day's cap is spent */
                             continue: boolean;
                             reason?: string;
                             leaseSeconds: number;
@@ -1139,7 +1153,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Reports the end of a job. Signed like claim. Every bundle id must be a completed bundle pushed by this runner with manifest job.id = this job. */
+        /**
+         * Reports the end of a job. Signed like claim. Every bundle id must be a completed bundle pushed by this runner with manifest job.id = this job.
+         * @description Refused (409) unless the job is `running`, claimed by this runner, its lease has not expired
+         *     (`lease_until >= now()`), and the project's agent policy is enabled and not stopped.
+         *     Spend is recorded monotonically up to $1,000 per job (not clamped to the job budget).
+         */
         post: {
             parameters: {
                 query?: never;
@@ -1318,6 +1337,9 @@ export interface paths {
          *     than 5 minutes off, or a signature that does not verify is 401 without reading a byte. The body (at most
          *     4 MB) must hash to `X-Vgate-Content-SHA256` (else 400) and its envelope must name the same `keyId`.
          *     A manifest holds at most 64 documents, totalling at most 32 MB, each file listed once among them (422).
+         *     A manifest naming `job.id` is accepted only while that job of the runner's project is `running`, claimed by
+         *     this runner, with an active lease (`lease_until >= now()`), and the project's agent policy enabled and not
+         *     stopped (422 otherwise).
          *     A new bundle must fit the project's storage quota (413) and its runner's limit of pending bundles (429).
          */
         post: {
@@ -1439,7 +1461,14 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Step 3. Turn a pending bundle whose blobs are all present into a run */
+        /**
+         * Step 3. Turn a pending bundle whose blobs are all present into a run
+         * @description For a job-linked bundle (`manifest.job.id`), locks the job row inside the completion transaction and refuses
+         *     (409, creating no run) unless the job is `running`, claimed by this runner, its lease has not expired, and the
+         *     project's agent policy is enabled and not stopped. For `verification` and `reproduction` bundles, the run
+         *     outcome is derived solely from the required evidence document (`vgate.verification/1` or
+         *     `vgate.reproduction/1`), never from `manifest.outcome`.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -1747,7 +1776,13 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Sign off a run (stakeholder, qa_lead or admin of its project). The uploader of a manual run cannot sign it off. */
+        /**
+         * Sign off a run (stakeholder, qa_lead or admin of its project). The uploader of a manual run cannot sign it off.
+         * @description Approving a failed `verification` run is an explicit human overrule of an agent finding: allowed only for a
+         *     project `qa_lead` or `admin` (403 for other roles) with a required non-empty `comment` (400 without one), and
+         *     audited as `approval.recorded` with `overrulesAgent: true`. Deterministic `decision` runs that failed can still
+         *     never be lifted by approval.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -2667,7 +2702,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Stop or resume all agent work in the project (qa_lead or admin; a reason is required). Stopping takes effect at the next claim and heartbeat. Audited. */
+        /** Stop or resume all agent work in the project (qa_lead or admin; a reason is required). Stopping refuses claims (204), bundle creation (422), and bundle completion, heartbeats and finishes (409). Audited. */
         post: {
             parameters: {
                 query?: never;
@@ -3057,7 +3092,7 @@ export interface components {
             };
             /** @description disagreements between the manifest and its documents the server found (empty when consistent) */
             consistency?: string[];
-            /** @description paths of documents larger than 256 KiB: not in `documents`; read them through /runs/{runId}/files/{sha256} (their verdicts were still checked) */
+            /** @description paths of documents larger than 256 KiB: not in `documents`; read them through /runs/{runId}/files/{sha256} (their verdicts and, for decision/claim documents, author family were still recorded before truncation) */
             documentsTruncated: string[];
         };
         EnrollmentToken: {
@@ -3082,6 +3117,7 @@ export interface components {
         ApprovalRequest: {
             /** @enum {string} */
             decision: "approve" | "reject";
+            /** @description required when acknowledging missing decisions or overruling a failed verification run */
             comment?: string;
             /** @description qa_lead or admin only, with decision approve, a comment saying why, on the latest decision for its commit (else 409): the services and stages that decided on an earlier commit of the change but will not decide on this one (removed for good) no longer hold it. Audited. */
             acknowledgeMissing?: boolean;
@@ -3211,7 +3247,7 @@ export interface components {
                 sha: string;
                 groups: {
                     /**
-                     * @description verification: an agent verification run (docs/agents.md) - a regression it proved blocks, notes wait for a person, a pass is only clear
+                     * @description verification: an agent verification run (docs/agents.md) - an evidence-backed regression holds the group blocked on that commit (a later verification PASS never clears it) until a new head commit or a qa_lead/admin approval with comment overruling it; notes wait for a person; a pass is only clear
                      * @enum {string}
                      */
                     kind: "decision" | "verification";
@@ -3329,7 +3365,11 @@ export interface components {
          *     that run's latest sign-off: failed or rejected is `failure`; passed, or approved after it needed a person
          *     (`attention` or `neutral`), is `success`; else `pending`. A rejection holds the group at `failure` ("Rejected in
          *     vgate by <name>; sign off the new run") until a newer decision of the group is approved or the rejected run
-         *     itself is approved again; a pass on its own does not lift it, and approving a failed run never does. Every
+         *     itself is approved again; a pass on its own does not lift it, and approving a failed decision run never does.
+         *     For a `verification` group, an evidence-backed `failed` verification on a commit holds the group at `failure`
+         *     even if a later verification passes on the same commit; the hold is lifted only by a new head commit or by a
+         *     `qa_lead` or `admin` approving that failed verification run with a required comment (`overrulesAgent: true`).
+         *     Every
          *     (service, stage) that decided on any commit of the same change or pull request is expected: one that has not
          *     decided on this commit is `pending` ("Waiting for <group> on this commit") unless a qa_lead or admin
          *     acknowledged it (ApprovalRequest.acknowledgeMissing). Groups combine: any `failure` fails; else any `pending`
@@ -3359,7 +3399,7 @@ export interface components {
         VerifyPrInput: {
             pullRequest: number;
             headSha: string;
-            /** @description the merge base to compare against; the runner computes it when absent */
+            /** @description the merge base to compare against (must differ from headSha, else 400); the runner computes it when absent */
             baseSha?: string;
             /** @description what to look at hardest */
             focus?: string;
@@ -3445,7 +3485,7 @@ export interface components {
             agent: {
                 harness: string;
                 model?: string;
-                /** @description anthropic, openai, google, ... (packages/adapters/harnesses.ts) */
+                /** @description anthropic, openai, google, ... (cross-checked against harness/model, else 400; opaque families multi, cursor, unknown cannot claim verify-pr when the author family is known) */
                 family: string;
                 /**
                  * @description docker: the agent and every run of the code under test happen in containers that never see the runner key. unsafe-worktree: they run as the runner's own user and could read its key; recorded on the job and shown as unsandboxed
