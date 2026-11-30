@@ -14,6 +14,9 @@ if (!process.env.VGATE_TEST_DATABASE_URL) {
     '--rm',
     '--label',
     'vgate-server-test=1',
+    // Data in memory: no anonymous volume is left behind, even when the container is killed.
+    '--tmpfs',
+    '/var/lib/postgresql/data',
     '-e',
     'POSTGRES_USER=vgate',
     '-e',
@@ -34,7 +37,7 @@ if (!process.env.VGATE_TEST_DATABASE_URL) {
     .trim();
   const stop = () => {
     try {
-      execFileSync('docker', ['rm', '-f', container], { stdio: 'ignore' });
+      execFileSync('docker', ['rm', '-fv', container], { stdio: 'ignore' });
     } catch {
       // already gone
     }

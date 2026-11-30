@@ -10,7 +10,16 @@ export type {
 export { loadFeatureMap, maintainFeatureMap } from './feature-map.ts';
 export type { FeatureDrift, FeatureEntry, FeatureMapLoadResult, MaintainReport } from './feature-map.ts';
 
-export { checkSyncDrift, formalGuardRule, parseTlaStates, renderStatechart, runFormalChecks } from './formal.ts';
+export {
+  checkSyncDrift,
+  coveredContent,
+  formalGuardRule,
+  formalModelRule,
+  parseTlaStates,
+  renderStatechart,
+  rewriteSyncHashes,
+  runFormalChecks,
+} from './formal.ts';
 export type {
   FormalCheckResult,
   FormalEngine,

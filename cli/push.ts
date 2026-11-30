@@ -21,7 +21,7 @@ import {
   realpathSync,
   type Stats,
 } from 'node:fs';
-import { join, relative, sep } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import type { ProjectConfig } from '../framework/project.ts';
 import type { ResourcesReport } from '../framework/resources/types.ts';
 import { headlineOf } from './resources.ts';
@@ -51,6 +51,9 @@ import { VERSION } from './version.ts';
 import { ciOidcClaims, signEvidence } from '../packages/verification/signing.ts';
 import {
   BUNDLE_SCHEMA,
+  CHANGE_ID,
+  changeIdOf,
+  isRevertMessage,
   LIMITS,
   outcomeOf,
   safeRelativePath,
@@ -60,6 +63,7 @@ import {
   type BundleDocument,
   type BundleKind,
   type BundleManifest,
+  type Outcome,
 } from '../packages/schema/bundle.ts';
 
 /** The evidence documents vgate writes, by file name, with the schema each must carry. */
@@ -228,7 +232,9 @@ export interface Candidate {
   signed: boolean;
   /** When the envelope was signed, for a signed document. */
   signedAt?: string;
-  artifacts: Array<FileEntry & { kind: ArtifactKind }>;
+  artifacts: Array<FileEntry & { kind: ArtifactKind; test?: string }>;
+  /** What was noticed while its artifacts were gathered (a JUnit report that could not be read). */
+  warnings: string[];
 }
 
 function parseDocument(
@@ -253,27 +259,122 @@ function parseDocument(
   return { payload: obj, signed: false };
 }
 
+const XML_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+/** A code point an XML character reference may name; anything else (out of range, a surrogate) becomes U+FFFD. */
+const codePoint = (n: number) =>
+  Number.isInteger(n) && n >= 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) ? String.fromCodePoint(n) : '\ufffd';
+const unescapeXml = (text: string) =>
+  text.replace(/&(amp|lt|gt|quot|apos|#\d{1,8}|#x[0-9a-f]{1,8});/gi, (whole, e: string) =>
+    e[1] === 'x' || e[1] === 'X'
+      ? codePoint(parseInt(e.slice(2), 16))
+      : e.startsWith('#')
+        ? codePoint(Number(e.slice(1)))
+        : (XML_ENTITIES[e.toLowerCase()] ?? whole),
+  );
+
+// eslint-disable-next-line no-control-regex
+const UNPRINTABLE_TITLE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+
+/** A test title fit to show: control and direction characters become spaces, whitespace collapses, 500 at most. */
+export function cleanTitle(title: string): string | undefined {
+  const clean = title.replace(UNPRINTABLE_TITLE, ' ').replace(/\s+/g, ' ').trim().slice(0, 500).trim();
+  return clean === '' ? undefined : clean;
+}
+
+/**
+ * Which test each Playwright output file belongs to, from the JUnit reports: Playwright lists a test's attachments
+ * (its screenshot, video, trace) as `[[ATTACHMENT|<path>]]` in the test case's output. Keyed by the path from
+ * `test-results/` on, so it does not matter which directory the reporter made the paths relative to.
+ */
+export function testsOfAttachments(junitXml: string[]): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const xml of junitXml)
+    for (const m of xml.matchAll(/<testcase\b([^>]*)>([\s\S]*?)<\/testcase>/g)) {
+      const name = /\bname="([^"]*)"/.exec(m[1])?.[1];
+      const title = name === undefined ? undefined : cleanTitle(unescapeXml(name));
+      if (!title) continue;
+      for (const a of m[2].matchAll(/\[\[ATTACHMENT\|([^\]\r\n]+)\]\]/g)) {
+        const path = a[1].trim().split('\\').join('/');
+        const at = path.lastIndexOf('test-results/');
+        if (at >= 0) out.set(path.slice(at), title);
+      }
+    }
+  return out;
+}
+
+/** Whether a file reads as a JUnit report at all (a `<testsuites>` or `<testsuite>` element). */
+export const isJunit = (xml: string) => /<testsuites?[\s>/]/.test(xml);
+
+/**
+ * A test's title as well as its Playwright output folder tells it, when no JUnit report names it: the folder is the
+ * spec file, the test's title and the project, dashed (`home-spec-ts-renders-the-home-page-chromium`), maybe with
+ * `-retry<n>`. The best that can be done is the words back.
+ */
+export function testOfFolder(folder: string): string | undefined {
+  return cleanTitle(
+    folder
+      .replace(/-retry\d+$/, '')
+      .replace(/-(chromium|firefox|webkit|mobile-[a-z0-9-]+)$/, '')
+      .replace(/-/g, ' '),
+  );
+}
+
 /** The artifacts of a document, from the directories vgate writes them to. */
-function artifactsOf(kind: BundleKind, payload: Record<string, unknown>, files: FileEntry[]) {
+function artifactsOf(
+  kind: BundleKind,
+  payload: Record<string, unknown>,
+  files: FileEntry[],
+  reportsDir: string,
+  warnings: string[],
+) {
   const under = (sub: string) => files.filter((f) => f.rel.startsWith(`${sub}/`));
   const directly = (sub: string, ext: RegExp) =>
     under(sub).filter((f) => !f.rel.slice(sub.length + 1).includes('/') && ext.test(f.rel));
   const named = (name: string) => files.filter((f) => f.rel === name);
-  const out: Array<FileEntry & { kind: ArtifactKind }> = [];
+  const out: Array<FileEntry & { kind: ArtifactKind; test?: string }> = [];
+  // Playwright's output files are labelled with the test that wrote them: from JUnit when it says, else the folder.
+  let labels: Map<string, string> | undefined;
+  const testOf = (f: FileEntry): string | undefined => {
+    if (!f.rel.startsWith('test-results/')) return undefined;
+    if (labels === undefined) {
+      // One report at a time: an unreadable or malformed one is skipped with a warning, never the evidence with it.
+      const reports: string[] = [];
+      for (const j of directly('junit', /\.xml$/i)) {
+        let xml: string;
+        try {
+          xml = readInside(reportsDir, j.abs).toString('utf8');
+        } catch (error) {
+          warnings.push(`${printable(j.rel)} not read for test names: ${printable((error as Error).message)}`);
+          continue;
+        }
+        if (isJunit(xml)) reports.push(xml);
+        else warnings.push(`${printable(j.rel)} is not a JUnit report: its tests do not name the screenshots`);
+      }
+      labels = testsOfAttachments(reports);
+    }
+    // test-results/<suite>/<test folder>/<file> (or, from older runs, test-results/<test folder>/<file>).
+    const parts = f.rel.split('/');
+    return labels.get(f.rel) ?? (parts.length > 2 ? testOfFolder(parts[parts.length - 2]) : undefined);
+  };
   const add = (list: FileEntry[], as: ArtifactKind | ((f: FileEntry) => ArtifactKind)) =>
-    list.forEach((f) => out.push({ ...f, kind: typeof as === 'function' ? as(f) : as }));
+    list.forEach((f) => {
+      const test = testOf(f);
+      out.push({ ...f, kind: typeof as === 'function' ? as(f) : as, ...(test ? { test } : {}) });
+    });
+  // Playwright's output of this run only: a file older than the run (a screenshot an earlier run left behind) is not
+  // its evidence. A second of slack for file systems that round modification times.
+  const since = Date.parse(String(payload.startedAt)) - 1000;
+  const fresh = (f: FileEntry) => Number.isNaN(since) || f.mtimeMs >= since;
   switch (kind) {
     case 'gate':
       add(directly('junit', /\.xml$/i), 'junit');
-      add(under('test-results'), (f) => testResultKind(f.rel));
+      add(under('test-results').filter(fresh), (f) => testResultKind(f.rel));
       add(directly('gate', /\.log$/i), 'log');
       add(under('ui'), (f) => (IMAGE.test(f.rel) ? 'screenshot' : 'other'));
       add(under('coverage'), 'report');
       break;
     case 'smoke': {
       // junit/ and test-results/ are shared with the gate: only what this smoke run wrote belongs to it.
-      const since = Date.parse(String(payload.startedAt)) - 1000;
-      const fresh = (f: FileEntry) => Number.isNaN(since) || f.mtimeMs >= since;
       add(under('smoke'), (f) => (/\.(log|txt)$/i.test(f.rel) ? 'log' : 'other'));
       add(directly('junit', /\.xml$/i).filter(fresh), 'junit');
       add(under('test-results').filter(fresh), (f) => testResultKind(f.rel));
@@ -338,12 +439,14 @@ export function collect(
     }
     const service = typeof parsed.payload.service === 'string' ? parsed.payload.service : undefined;
     if (filter.service !== undefined && service !== filter.service) continue;
+    const warnings: string[] = [];
     candidates.push({
       kind: known.kind,
       document: { ...file, size: bytes.length },
       bytes,
       ...parsed,
-      artifacts: artifactsOf(known.kind, parsed.payload, files),
+      artifacts: artifactsOf(known.kind, parsed.payload, files, reportsDir, warnings),
+      warnings,
     });
   }
   return { candidates, skipped };
@@ -443,16 +546,81 @@ export interface CiContext {
   runUrl?: string;
   job?: string;
   branch?: string;
-  pullRequest?: { number: number; url?: string };
+  /** The pull or merge request; `headSha` is its head commit, full length, when the CI says which. */
+  pullRequest?: { number: number; url?: string; headSha?: string };
   /** The commit CI checked out, for evidence that names none of its own (smoke, canary). */
   sha?: string;
+  /** Whether the checked-out commit is one the CI made up: GitHub's refs/pull/<n>/merge, GitLab's merged results. */
+  mergeCommit?: true;
+  /** A push to the repository's default branch: not a change under review. */
+  defaultBranch?: true;
 }
 
-/** Where this push runs: provider, run URL, job, branch and pull/merge request, from the CI's own variables. */
+const FULL_SHA = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
+
+export interface GithubEvent {
+  pullRequest: { headSha?: string; title?: string; body?: string };
+  /** repository.default_branch. */
+  defaultBranch?: string;
+}
+
+/** What the GitHub event file says, read defensively (a bounded, regular file of JSON); empty outside GitHub. */
+export function githubEvent(env: NodeJS.ProcessEnv): GithubEvent {
+  const path = env.GITHUB_ACTIONS === 'true' ? env.GITHUB_EVENT_PATH : undefined;
+  if (!path) return { pullRequest: {} };
+  let event: { pull_request?: unknown; repository?: unknown };
+  try {
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.size > 5 * 1024 * 1024) return { pullRequest: {} };
+    event = JSON.parse(readFileSync(path, 'utf8')) as typeof event;
+  } catch {
+    return { pullRequest: {} };
+  }
+  if (typeof event !== 'object' || event === null) return { pullRequest: {} };
+  const pr = (
+    typeof event.pull_request === 'object' && event.pull_request !== null ? event.pull_request : {}
+  ) as Record<string, unknown>;
+  const head = (pr.head as Record<string, unknown> | undefined)?.sha;
+  const repo = (typeof event.repository === 'object' && event.repository !== null ? event.repository : {}) as Record<
+    string,
+    unknown
+  >;
+  return {
+    pullRequest: {
+      ...(typeof head === 'string' && FULL_SHA.test(head) ? { headSha: head } : {}),
+      ...(typeof pr.title === 'string' ? { title: pr.title.slice(0, 1000) } : {}),
+      ...(typeof pr.body === 'string' ? { body: pr.body.slice(0, 65_536) } : {}),
+    },
+    ...(typeof repo.default_branch === 'string' && repo.default_branch !== ''
+      ? { defaultBranch: repo.default_branch }
+      : {}),
+  };
+}
+
+/**
+ * Where this push runs: provider, run URL, job, branch and pull/merge request (with its head commit), from the CI's own
+ * variables and, on GitHub, the event file.
+ *
+ * The merge request's head on GitLab: CI_MERGE_REQUEST_SOURCE_BRANCH_SHA (set in merged-results and merge-train
+ * pipelines, where CI_COMMIT_SHA is a merge GitLab made), else CI_COMMIT_SHA only in a detached merge-request
+ * pipeline, where it is the source branch's head. Otherwise none is claimed.
+ */
 export function ciContext(env: NodeJS.ProcessEnv, cwd?: string): CiContext {
   const gitlab = env.GITLAB_CI === 'true';
   const github = env.GITHUB_ACTIONS === 'true';
+  const event = github ? githubEvent(env) : { pullRequest: {} as GithubEvent['pullRequest'] };
+  const mergeResults = ['merged_result', 'merge_train'].includes(env.CI_MERGE_REQUEST_EVENT_TYPE ?? '');
   const ctx: CiContext = { provider: github ? 'github' : gitlab ? 'gitlab' : 'local' };
+  if ((github && /^refs\/pull\/\d+\/merge$/.test(env.GITHUB_REF ?? '')) || (gitlab && mergeResults))
+    ctx.mergeCommit = true;
+  if (
+    (github &&
+      env.GITHUB_EVENT_NAME === 'push' &&
+      event.defaultBranch !== undefined &&
+      env.GITHUB_REF === `refs/heads/${event.defaultBranch}`) ||
+    (gitlab && !!env.CI_COMMIT_BRANCH && env.CI_COMMIT_BRANCH === env.CI_DEFAULT_BRANCH)
+  )
+    ctx.defaultBranch = true;
   if (github && env.GITHUB_SERVER_URL && env.GITHUB_REPOSITORY && env.GITHUB_RUN_ID)
     ctx.runUrl = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`;
   else if (gitlab && env.CI_PIPELINE_URL) ctx.runUrl = env.CI_PIPELINE_URL;
@@ -475,11 +643,23 @@ export function ciContext(env: NodeJS.ProcessEnv, cwd?: string): CiContext {
       ...(env.GITHUB_SERVER_URL && env.GITHUB_REPOSITORY
         ? { url: `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/pull/${number}` }
         : {}),
+      ...(event.pullRequest.headSha ? { headSha: event.pullRequest.headSha } : {}),
     };
   } else if (env.CI_MERGE_REQUEST_IID && /^\d+$/.test(env.CI_MERGE_REQUEST_IID)) {
     const number = Number(env.CI_MERGE_REQUEST_IID);
     const project = env.CI_MERGE_REQUEST_PROJECT_URL || env.CI_PROJECT_URL;
-    ctx.pullRequest = { number, ...(project ? { url: `${project}/-/merge_requests/${number}` } : {}) };
+    const source = env.CI_MERGE_REQUEST_SOURCE_BRANCH_SHA;
+    const headSha =
+      source && FULL_SHA.test(source)
+        ? source
+        : env.CI_MERGE_REQUEST_EVENT_TYPE === 'detached' && env.CI_COMMIT_SHA && FULL_SHA.test(env.CI_COMMIT_SHA)
+          ? env.CI_COMMIT_SHA
+          : undefined;
+    ctx.pullRequest = {
+      number,
+      ...(project ? { url: `${project}/-/merge_requests/${number}` } : {}),
+      ...(headSha ? { headSha } : {}),
+    };
   }
   const sha = env.GITHUB_SHA || env.CI_COMMIT_SHA;
   if (sha && /^[0-9a-f]{7,64}$/.test(sha)) ctx.sha = sha;
@@ -488,16 +668,189 @@ export function ciContext(env: NodeJS.ProcessEnv, cwd?: string): CiContext {
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
 
-/** The commit the document says it judged, as it says it: a TreeState (`commit`, or a guard's `head`), else a sha. */
-function commitOf(kind: BundleKind, payload: Record<string, unknown>, ci: CiContext): BundleManifest['commit'] {
+/**
+ * A commit id at full length: as given when it is, resolved in the checkout at `cwd` when it is short, null when it
+ * cannot be resolved (a short id says too little to bind evidence to).
+ */
+export function fullSha(cwd: string | undefined, sha: string | undefined): string | null {
+  if (sha === undefined || !/^[0-9a-f]{7,64}$/.test(sha)) return null;
+  if (FULL_SHA.test(sha)) return sha;
+  if (!cwd) return null;
+  const resolved = git(cwd, ['rev-parse', '--verify', '--quiet', `${sha}^{commit}`]);
+  const out = resolved.out.trim();
+  return resolved.code === 0 && FULL_SHA.test(out) ? out : null;
+}
+
+/**
+ * The commit the document says it judged: a TreeState (`commit`, or a guard's `head`), a decision's `head`, else (smoke,
+ * canary: a deployment, not a tree) the commit CI checked out. Always full length or null.
+ */
+function commitOf(
+  kind: BundleKind,
+  payload: Record<string, unknown>,
+  ci: CiContext,
+  cwd?: string,
+): BundleManifest['commit'] {
+  const branch = ci.branch ? { branch: ci.branch } : {};
   const tree = (kind === 'guard' ? payload.head : payload.commit) as Record<string, unknown> | undefined;
   if (typeof tree === 'object' && tree !== null)
-    return { sha: str(tree.sha) ?? null, dirty: tree.dirty === true, ...(ci.branch ? { branch: ci.branch } : {}) };
-  // A decision names its head commit; it reads the tree of a CI checkout.
-  if (kind === 'decision' && str(payload.head) && /^[0-9a-f]{7,64}$/.test(String(payload.head)))
-    return { sha: String(payload.head), dirty: false, ...(ci.branch ? { branch: ci.branch } : {}) };
-  // Smoke and canary judge a deployment, not a tree: the commit CI checked out is the best binding there is.
-  return { sha: ci.sha ?? null, dirty: false, ...(ci.branch ? { branch: ci.branch } : {}) };
+    return { sha: fullSha(cwd, str(tree.sha)), dirty: tree.dirty === true, ...branch };
+  if (kind === 'decision' && str(payload.head))
+    return { sha: fullSha(cwd, str(payload.head)), dirty: false, ...branch };
+  return { sha: fullSha(cwd, ci.sha), dirty: false, ...branch };
+}
+
+/**
+ * The outcome the manifest records for a document: its verdict word's (outcomeOf), except that a gate verdict that ran
+ * only some steps is never `passed` (it says nothing about the others): a person looks. Exported for scripts/dogfood.ts.
+ */
+export function outcomeFor(kind: BundleKind, payload: Record<string, unknown>): Outcome {
+  const outcome = outcomeOf(verdictOf(kind, payload));
+  return kind === 'gate' && payload.complete === false && outcome === 'passed' ? 'attention' : outcome;
+}
+
+/** The full message of a commit in the checkout at `cwd`, or undefined when it is not there (a shallow clone). */
+function commitMessage(cwd: string | undefined, rev: string): string | undefined {
+  if (!cwd || !/^([0-9a-f]{7,64}|HEAD)$/.test(rev)) return undefined;
+  const shown = git(cwd, ['log', '-1', '--format=%B', rev]);
+  return shown.code === 0 ? shown.out : undefined;
+}
+
+export interface ChangeContext {
+  /** pr-<n>, mr-<n>, branch-<slug>-<hash>; undefined when there is none to tell, or on the default branch. */
+  id?: string;
+  /** Where the id came from, for the dry run. */
+  idFrom: string;
+  /** The pull or merge request's head commit, title and body, when the CI says. */
+  request: { kind: 'pull request' | 'merge request'; headSha?: string; title?: string; body?: string } | undefined;
+  /** The commit the CI made up (refs/pull/<n>/merge, merged results): its message says nothing about the change. */
+  mergeCommit?: string;
+  cwd?: string;
+}
+
+const sha256Hex = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+
+/**
+ * The change every bundle of this push belongs to: --change, else the pull/merge request, else the branch. A push to
+ * the default branch (GitHub's push event on refs/heads/<default branch>, GitLab's CI_COMMIT_BRANCH ==
+ * CI_DEFAULT_BRANCH) is not a change under review and records none.
+ */
+export function changeContext(
+  ci: CiContext,
+  env: NodeJS.ProcessEnv,
+  cwd: string | undefined,
+  override?: string,
+): ChangeContext {
+  const github = env.GITHUB_ACTIONS === 'true';
+  const request: ChangeContext['request'] = ci.pullRequest
+    ? github
+      ? { kind: 'pull request', headSha: ci.pullRequest.headSha, ...pick(githubEvent(env).pullRequest) }
+      : {
+          kind: 'merge request',
+          headSha: ci.pullRequest.headSha,
+          ...(env.CI_MERGE_REQUEST_TITLE ? { title: env.CI_MERGE_REQUEST_TITLE } : {}),
+          ...(env.CI_MERGE_REQUEST_DESCRIPTION ? { body: env.CI_MERGE_REQUEST_DESCRIPTION } : {}),
+        }
+    : undefined;
+  const base = { request, ...(ci.mergeCommit && ci.sha ? { mergeCommit: ci.sha } : {}), cwd };
+  if (override !== undefined) return { ...base, id: override, idFrom: '--change' };
+  if (ci.defaultBranch) return { ...base, idFrom: 'none: a push to the default branch is not a change under review' };
+  const mr =
+    env.CI_MERGE_REQUEST_IID && /^\d+$/.test(env.CI_MERGE_REQUEST_IID) ? Number(env.CI_MERGE_REQUEST_IID) : undefined;
+  const id = changeIdOf(
+    { pullRequest: github ? ci.pullRequest?.number : undefined, mergeRequest: mr, branch: ci.branch },
+    sha256Hex,
+  );
+  const idFrom =
+    id === undefined
+      ? 'none (no pull request, merge request or branch)'
+      : id.startsWith('pr-')
+        ? 'GITHUB_REF'
+        : id.startsWith('mr-')
+          ? 'CI_MERGE_REQUEST_IID'
+          : `branch ${ci.branch ?? ''}`;
+  return { ...base, ...(id !== undefined ? { id } : {}), idFrom };
+}
+
+function pick(pr: GithubEvent['pullRequest']): { title?: string; body?: string } {
+  return {
+    ...(pr.title !== undefined ? { title: pr.title } : {}),
+    ...(pr.body !== undefined ? { body: pr.body } : {}),
+  };
+}
+
+/**
+ * Whether the change is a revert (isRevertMessage), and which message said so: the pull or merge request's head
+ * commit, else (a shallow checkout lacks it) the request's title and body (GitHub's Revert button writes
+ * `Revert "..."` there), else the judged commit, else HEAD. A merge commit the CI made up is never judged: its message
+ * (`Merge <head> into <base>`) says nothing about the change.
+ */
+export function revertOf(ctx: ChangeContext, commitSha: string | null): { revert: boolean; from: string } {
+  const judge = (message: string | undefined, from: string) =>
+    message === undefined ? undefined : { revert: isRevertMessage(message), from };
+  const request = ctx.request;
+  const own = (sha: string | undefined) => (sha !== undefined && sha !== ctx.mergeCommit ? sha : undefined);
+  const sha = own(commitSha ?? undefined);
+  const found =
+    (request?.headSha
+      ? judge(commitMessage(ctx.cwd, request.headSha), `${request.kind} head ${request.headSha.slice(0, 12)}`)
+      : undefined) ??
+    (request?.title !== undefined
+      ? judge(`${request.title}\n\n${request.body ?? ''}`, `${request.kind} title and body`)
+      : undefined) ??
+    (sha ? judge(commitMessage(ctx.cwd, sha), `commit ${sha.slice(0, 12)}`) : undefined) ??
+    (ctx.mergeCommit === undefined ? judge(commitMessage(ctx.cwd, 'HEAD'), 'HEAD') : undefined);
+  return found ?? { revert: false, from: 'no commit message available' };
+}
+
+export interface Cost {
+  usd?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  agent?: string;
+}
+
+/**
+ * What the agent's work cost, from --cost-* or VGATE_AGENT_COST_USD / _INPUT_TOKENS / _OUTPUT_TOKENS and
+ * VGATE_AGENT_NAME (a flag wins per field). Undefined when nothing is given: an unmeasured cost is never 0.
+ */
+export function parseCost(
+  flags: { usd?: string; inputTokens?: string; outputTokens?: string; agent?: string },
+  env: NodeJS.ProcessEnv,
+): Cost | undefined {
+  const pick = (flag: string | undefined, name: string) => flag ?? (env[name] === '' ? undefined : env[name]);
+  const usd = pick(flags.usd, 'VGATE_AGENT_COST_USD');
+  const input = pick(flags.inputTokens, 'VGATE_AGENT_INPUT_TOKENS');
+  const output = pick(flags.outputTokens, 'VGATE_AGENT_OUTPUT_TOKENS');
+  const agent = pick(flags.agent, 'VGATE_AGENT_NAME');
+  const cost: Cost = {};
+  if (usd !== undefined) {
+    if (!/^\d{1,6}(\.\d{1,6})?$/.test(usd.trim()) || Number(usd) > 100_000)
+      throw new UsageError(
+        `--cost-usd (VGATE_AGENT_COST_USD) must be an amount in US dollars such as 0.42, not ${JSON.stringify(usd)}`,
+      );
+    cost.usd = Number(usd);
+  }
+  for (const [key, value, name] of [
+    ['inputTokens', input, '--cost-input-tokens (VGATE_AGENT_INPUT_TOKENS)'],
+    ['outputTokens', output, '--cost-output-tokens (VGATE_AGENT_OUTPUT_TOKENS)'],
+  ] as const)
+    if (value !== undefined) {
+      if (!/^\d{1,12}$/.test(value.trim()))
+        throw new UsageError(`${name} must be a whole number of tokens, not ${JSON.stringify(value)}`);
+      cost[key] = Number(value);
+    }
+  if (agent !== undefined) {
+    if (!/^[\w .:@/+-]{1,100}$/.test(agent))
+      throw new UsageError(
+        `--cost-agent (VGATE_AGENT_NAME) must be a short name such as claude-code, not ${JSON.stringify(agent)}`,
+      );
+    cost.agent = agent;
+  }
+  if (Object.keys(cost).length === 0) return undefined;
+  if (cost.usd === undefined && cost.inputTokens === undefined && cost.outputTokens === undefined)
+    throw new UsageError('--cost-agent needs an amount too: --cost-usd, --cost-input-tokens or --cost-output-tokens');
+  return cost;
 }
 
 /**
@@ -598,6 +951,10 @@ export interface BundleContext {
   stage: string;
   ci: CiContext;
   buildDigest?: string;
+  /** The change the bundles belong to; without it no `change` is recorded. */
+  change?: ChangeContext;
+  /** The checkout, to resolve a short commit id to its full length. */
+  cwd?: string;
 }
 
 export interface Prepared {
@@ -609,12 +966,14 @@ export interface Prepared {
   warnings: string[];
   /** Why this bundle cannot be pushed at all; empty when it can. */
   problems: string[];
+  /** Which message decided `change.revert`. */
+  revertFrom?: string;
 }
 
 /** The bundle of one document: its files hashed, its manifest filled and validated. */
 export async function prepare(reportsDir: string, candidate: Candidate, ctx: BundleContext): Promise<Prepared> {
   const { kind, payload } = candidate;
-  const warnings: string[] = [];
+  const warnings: string[] = [...candidate.warnings];
   const blobs = new Map<string, string>();
   const documentSha = createHash('sha256').update(candidate.bytes).digest('hex');
   blobs.set(documentSha, candidate.document.abs);
@@ -653,11 +1012,14 @@ export async function prepare(reportsDir: string, candidate: Candidate, ctx: Bun
       size: hashed.size,
       mediaType: mediaTypeOf(file.rel),
       kind: file.kind,
+      ...(file.test ? { test: file.test } : {}),
     });
   }
 
   const verdict = verdictOf(kind, payload);
   const service = str(payload.service);
+  const commit = commitOf(kind, payload, ctx.ci, ctx.cwd);
+  const reverted = ctx.change?.id !== undefined ? revertOf(ctx.change, commit.sha) : undefined;
   const manifest: BundleManifest = {
     schema: BUNDLE_SCHEMA,
     id: bundleId(ctx.project, ctx.stage, kind, documentSha),
@@ -667,14 +1029,13 @@ export async function prepare(reportsDir: string, candidate: Candidate, ctx: Bun
     stage: ctx.stage,
     kind,
     title: titleOf(kind, payload).slice(0, 200),
-    // A gate verdict that ran only some steps says nothing about the others: never `passed`, a person looks.
-    outcome:
-      kind === 'gate' && payload.complete === false && outcomeOf(verdict) === 'passed'
-        ? 'attention'
-        : outcomeOf(verdict),
+    outcome: outcomeFor(kind, payload),
     verdict,
     summary: summaryOf(kind, payload).slice(0, 4000),
-    commit: commitOf(kind, payload, ctx.ci),
+    commit,
+    ...(ctx.change?.id !== undefined
+      ? { change: { id: ctx.change.id, ...(reverted?.revert ? { revert: true } : {}) } }
+      : {}),
     ...(ctx.ci.pullRequest ? { pullRequest: ctx.ci.pullRequest } : {}),
     ...(ctx.buildDigest ? { build: { digest: ctx.buildDigest } } : {}),
     ci: {
@@ -690,7 +1051,7 @@ export async function prepare(reportsDir: string, candidate: Candidate, ctx: Bun
     artifacts,
   };
   const problems = validateManifest(manifest);
-  return { candidate, manifest, blobs, warnings, problems };
+  return { candidate, manifest, blobs, warnings, problems, ...(reverted ? { revertFrom: reverted.from } : {}) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -881,6 +1242,12 @@ export interface PushOptions {
   kind?: string;
   service?: string;
   buildDigest?: string;
+  /** --change: the change id, instead of the one the CI's variables give. */
+  change?: string;
+  /** --cost-*: what the agent's work cost (strings as given; validated). */
+  cost?: { usd?: string; inputTokens?: string; outputTokens?: string; agent?: string };
+  /** --reports: push from this directory (a downloaded CI artifact) instead of the project's reports directory. */
+  reports?: string;
   dryRun: boolean;
   allowInsecureHttp?: boolean;
   env?: NodeJS.ProcessEnv;
@@ -900,6 +1267,7 @@ function describe(p: Prepared): string[] {
     `${printable(m.title)}: ${m.outcome} (${printable(m.verdict)}), ${files.length} file${files.length === 1 ? '' : 's'}, ${bytes} bytes${p.candidate.signed ? ', signed document' : ''}`,
     `  ${printable(m.summary)}`,
     `  bundle ${m.id}; commit ${m.commit.sha ?? 'none'}${m.ci?.sha && m.ci.sha !== m.commit.sha ? ` (CI checked out ${m.ci.sha})` : ''}`,
+    `  change ${m.change ? `${m.change.id}${m.change.revert ? ' (a revert' : ' (not a revert'}${p.revertFrom ? `, from ${p.revertFrom})` : ')'}` : 'none'}${m.cost ? `; cost ${JSON.stringify(m.cost)}` : ''}`,
     ...files
       .slice(0, SHOWN_FILES)
       .map((f) => `  ${String(f.size).padStart(10)}  ${f.kind.padEnd(10)}  ${printable(f.path)}`),
@@ -925,7 +1293,28 @@ function summaryOfBundle(p: Prepared, extra: Partial<PushedBundle> = {}): Pushed
   };
 }
 
-export async function push(project: ProjectConfig, options: PushOptions): Promise<Result> {
+/** --reports: a real directory (not a symlink to one), as an absolute path. */
+function reportsDirOf(project: ProjectConfig | undefined, flag: string | undefined): string {
+  if (flag === undefined) {
+    if (!project)
+      throw new UsageError(
+        `Pass --reports <dir>, or run inside a vgate project (its reports directory is the default)`,
+      );
+    return project.reportsDir;
+  }
+  const dir = resolve(flag);
+  let stat: Stats;
+  try {
+    stat = lstatSync(dir);
+  } catch {
+    throw new UsageError(`--reports ${dir} does not exist`);
+  }
+  if (stat.isSymbolicLink()) throw new UsageError(`--reports ${dir} is a symlink: pass the directory itself`);
+  if (!stat.isDirectory()) throw new UsageError(`--reports ${dir} is not a directory`);
+  return dir;
+}
+
+export async function push(project: ProjectConfig | undefined, options: PushOptions): Promise<Result> {
   const env = options.env ?? process.env;
   for (const [flag, value] of [
     ['--project', options.project],
@@ -934,8 +1323,16 @@ export async function push(project: ProjectConfig, options: PushOptions): Promis
     ['--service', options.service],
     ['--build-digest', options.buildDigest],
     ['--server', options.server],
+    ['--change', options.change],
+    ['--reports', options.reports],
   ] as const)
     if (value === '') throw new UsageError(`${flag} needs a value`);
+  if (options.change !== undefined && !CHANGE_ID.test(options.change))
+    throw new UsageError(
+      `--change must be pr-<n>, mr-<n> or branch-<slug>-<8 hex>, not ${JSON.stringify(options.change)}`,
+    );
+  const cost = parseCost(options.cost ?? {}, env);
+  const reportsDir = reportsDirOf(project, options.reports);
   const kinds = [...new Set(Object.values(DOCUMENTS).map((d) => d.kind))];
   if (options.kind !== undefined && !(kinds as string[]).includes(options.kind))
     throw new UsageError(`--kind must be one of ${kinds.join(', ')}`);
@@ -983,7 +1380,6 @@ export async function push(project: ProjectConfig, options: PushOptions): Promis
     );
   projectSlug ??= loaded?.credentials.project;
 
-  const reportsDir = project.reportsDir;
   let collected: Collected;
   try {
     collected = lstatSync(reportsDir).isDirectory()
@@ -1003,11 +1399,30 @@ export async function push(project: ProjectConfig, options: PushOptions): Promis
       text: collected.skipped.map((s) => `skipped: ${s}`),
     };
 
-  const ci = ciContext(env, project.root);
+  const cwd = project?.root ?? process.cwd();
+  const ci = ciContext(env, cwd);
+  const change = changeContext(ci, env, cwd, options.change);
   // A dry run without a known project still shows every manifest; the slug is filled in at push time.
-  const ctx: BundleContext = { project: projectSlug ?? 'project', stage, ci, buildDigest: options.buildDigest };
+  const ctx: BundleContext = {
+    project: projectSlug ?? 'project',
+    stage,
+    ci,
+    buildDigest: options.buildDigest,
+    change,
+    cwd,
+  };
   const prepared: Prepared[] = [];
   for (const candidate of collected.candidates) prepared.push(await prepare(reportsDir, candidate, ctx));
+  // The cost is the change's, not each document's: it goes on one bundle of the push (the decision's when there is
+  // one, else the gate's, else the first), so summing per change counts it once per push.
+  if (cost) {
+    const carrier =
+      prepared.find((p) => p.manifest.kind === 'decision') ??
+      prepared.find((p) => p.manifest.kind === 'gate') ??
+      prepared[0];
+    carrier.manifest.cost = cost;
+    carrier.problems = validateManifest(carrier.manifest);
+  }
 
   if (options.dryRun) {
     const blocked = prepared.filter((p) => p.problems.length > 0).length;

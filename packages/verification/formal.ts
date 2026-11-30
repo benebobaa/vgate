@@ -1,9 +1,11 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { withoutJudgeSecrets } from './secrets.ts';
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import process from 'node:process';
+import { isMap, isScalar, isSeq, parseDocument, type Scalar } from 'yaml';
 import { matchesGlob } from '../../cli/glob.ts';
 
 export type FormalEngine = 'tla+' | 'lean' | 'bombadil' | 'smt';
@@ -14,6 +16,12 @@ export interface FormalSpecConfig {
   specFile: string;
   configFile?: string;
   coveredFiles: string[];
+  /**
+   * `sha256:<hex>` over the covered files' contents (coveredContent): what the model was last re-read against. A
+   * content binding survives squash merges and rebases. `vgate formal --resync` writes it.
+   */
+  syncHash?: string;
+  /** Legacy binding to a commit (stale when a covered file changed since it); ignored when `syncHash` is set. */
   syncCommit?: string;
   invariant?: string;
   scratchMutation?: { file: string; find: string; replace: string };
@@ -28,8 +36,15 @@ export interface FormalCheckResult {
   ok: boolean;
   stale: boolean;
   staleFiles: string[];
+  /** Why the spec is stale, when it is. */
+  staleReason?: string;
   syncCommit?: string;
   headCommit?: string;
+  syncHash?: string;
+  /** The covered files' content hash now (with `syncHash`): what `--resync` would write. */
+  currentHash?: string;
+  /** The engine itself passed (staleness aside). */
+  engineOk: boolean;
   mutationProven?: boolean;
   detail: string;
   durationMs: number;
@@ -42,7 +57,7 @@ export interface FormalReport {
 }
 
 export interface FormalGuardFinding {
-  rule: 'formal-weakened';
+  rule: 'formal-weakened' | 'machinery-changed';
   file: string;
   detail: string;
 }
@@ -79,15 +94,63 @@ function gitLines(repoRoot: string, args: string[]): { ok: boolean; lines: strin
 }
 
 /**
- * Checks whether any file covered by `spec.coveredFiles` has changed since `spec.syncCommit`
- * or has uncommitted working-tree modifications.
+ * The covered files as they are in the working tree: every file git knows or would add (tracked, or untracked and not
+ * ignored) that matches a `coveredFiles` entry, sorted, hashed as `path\0content\0` each. A pattern that matches no
+ * file, and a listed file that cannot be read, are reported (either makes a spec stale).
+ */
+export function coveredContent(
+  repoRoot: string,
+  coveredFiles: string[],
+): { hash: string; files: string[]; unmatched: string[]; unreadable: string[] } {
+  const listed = gitLines(repoRoot, ['ls-files', '--cached', '--others', '--exclude-standard']);
+  const all = [...new Set(listed.lines.map(normalizeRelPath))];
+  const files = all.filter((file) => matchesAnyCoveredFile(file, coveredFiles)).sort();
+  const unmatched = coveredFiles.filter((pattern) => !files.some((file) => matchesAnyCoveredFile(file, [pattern])));
+  const unreadable: string[] = [];
+  const hash = createHash('sha256');
+  for (const file of files) {
+    let content: Buffer;
+    try {
+      content = readFileSync(path.resolve(repoRoot, file));
+    } catch {
+      unreadable.push(file);
+      continue;
+    }
+    hash.update(file).update('\0').update(content).update('\0');
+  }
+  return { hash: `sha256:${hash.digest('hex')}`, files, unmatched, unreadable };
+}
+
+/**
+ * Whether a spec is stale. With `syncHash`: stale unless the covered files' contents hash to it (and every pattern
+ * matches and every file reads). Otherwise, legacy: whether any covered file changed since `syncCommit` or has
+ * uncommitted working-tree modifications.
  */
 export function checkSyncDrift(
   repoRoot: string,
   spec: FormalSpecConfig,
-): { stale: boolean; staleFiles: string[]; headCommit?: string } {
+): { stale: boolean; staleFiles: string[]; headCommit?: string; currentHash?: string; staleReason?: string } {
   const headRes = gitLines(repoRoot, ['rev-parse', 'HEAD']);
   const headCommit = headRes.ok && headRes.lines[0] ? headRes.lines[0] : undefined;
+
+  if (spec.syncHash !== undefined) {
+    const now = coveredContent(repoRoot, spec.coveredFiles);
+    const reasons: string[] = [];
+    if (now.unmatched.length > 0) reasons.push(`coveredFiles matching no file: ${now.unmatched.join(', ')}`);
+    if (now.unreadable.length > 0) reasons.push(`unreadable covered files: ${now.unreadable.join(', ')}`);
+    if (now.hash !== spec.syncHash)
+      reasons.push(
+        `the covered files changed since syncHash (now ${now.hash}): re-read the model against them, then vgate formal --resync`,
+      );
+    return {
+      stale: reasons.length > 0,
+      staleFiles:
+        reasons.length > 0 ? [...now.unreadable, ...now.files.filter((f) => !now.unreadable.includes(f))] : [],
+      ...(headCommit !== undefined ? { headCommit } : {}),
+      currentHash: now.hash,
+      ...(reasons.length > 0 ? { staleReason: reasons.join('; ') } : {}),
+    };
+  }
 
   if (!headCommit) {
     return { stale: false, staleFiles: [] };
@@ -132,7 +195,8 @@ function defaultEngineCommand(spec: FormalSpecConfig): { cmd: string; args: stri
 
   switch (spec.engine) {
     case 'tla+': {
-      const tlcArgs = [...(spec.configFile ? ['-config', spec.configFile] : []), spec.specFile];
+      // Without a `command`, `args` are extra TLC options (`-workers auto`, `-deadlock`), placed before the spec.
+      const tlcArgs = [...(spec.args ?? []), ...(spec.configFile ? ['-config', spec.configFile] : []), spec.specFile];
       if (process.env.TLA2TOOLS_JAR) {
         return { cmd: 'java', args: ['-cp', process.env.TLA2TOOLS_JAR, 'tlc2.TLC', ...tlcArgs] };
       }
@@ -181,6 +245,9 @@ export function runFormalChecks(
   },
 ): FormalReport {
   const results: FormalCheckResult[] = [];
+  // Entries that run the same command (one model checked against several scratch mutations) share one base run: the
+  // files are the same, since every mutation is undone before the next entry.
+  const baseRuns = new Map<string, { ok: boolean; output: string }>();
 
   for (const spec of specs) {
     const start = performance.now();
@@ -190,11 +257,15 @@ export function runFormalChecks(
       ? options.executor
       : (c: string, a: string[], d: string) => defaultExecutor(c, a, d, spec.timeoutMs);
 
-    let baseRun: { ok: boolean; output: string };
-    try {
-      baseRun = exec(cmd, args, repoRoot);
-    } catch (err) {
-      baseRun = { ok: false, output: `executor error: ${err instanceof Error ? err.message : String(err)}` };
+    const key = JSON.stringify([cmd, args]);
+    let baseRun = baseRuns.get(key);
+    if (!baseRun) {
+      try {
+        baseRun = exec(cmd, args, repoRoot);
+      } catch (err) {
+        baseRun = { ok: false, output: `executor error: ${err instanceof Error ? err.message : String(err)}` };
+      }
+      baseRuns.set(key, baseRun);
     }
 
     let mutationProven: boolean | undefined;
@@ -205,7 +276,9 @@ export function runFormalChecks(
     }
 
     if (drift.stale) {
-      details.push(`stale spec (${drift.staleFiles.join(', ')})`);
+      details.push(
+        drift.staleReason ? `stale spec: ${drift.staleReason}` : `stale spec (${drift.staleFiles.join(', ')})`,
+      );
     }
 
     if (options?.verifyMutation && spec.scratchMutation && baseRun.ok) {
@@ -256,8 +329,12 @@ export function runFormalChecks(
       ok,
       stale: drift.stale,
       staleFiles: drift.staleFiles,
+      ...(drift.staleReason !== undefined ? { staleReason: drift.staleReason } : {}),
       ...(spec.syncCommit !== undefined ? { syncCommit: spec.syncCommit } : {}),
       ...(drift.headCommit !== undefined ? { headCommit: drift.headCommit } : {}),
+      ...(spec.syncHash !== undefined ? { syncHash: spec.syncHash } : {}),
+      ...(drift.currentHash !== undefined ? { currentHash: drift.currentHash } : {}),
+      engineOk: baseRun.ok,
       ...(mutationProven !== undefined ? { mutationProven } : {}),
       detail,
       durationMs,
@@ -272,8 +349,10 @@ export function runFormalChecks(
 }
 
 /**
- * Guard rule that detects weakening of formal verification configuration between base and head:
- * removed formal specs, removed `coveredFiles`, or removed `invariant`.
+ * Guard rule that detects weakening of formal verification configuration between base and head: a removed spec, a
+ * removed `coveredFiles` entry, a removed or changed `invariant` or `scratchMutation`. A re-sync (only `syncHash` or
+ * `syncCommit` moved) is not weakening: it is reported as info (vgate.yaml is judge machinery, so a person still
+ * reviews it).
  */
 export function formalGuardRule(
   file: string,
@@ -316,15 +395,91 @@ export function formalGuardRule(
         detail: `Formal spec "${base.id}" removed invariant "${baseInv}"`,
       });
     } else if (baseInv && headInv && baseInv !== headInv) {
-      info.push({
+      findings.push({
         rule: 'formal-weakened',
         file,
         detail: `Formal spec "${base.id}" modified invariant from "${baseInv}" to "${headInv}"`,
       });
     }
+
+    const baseMutation = base.scratchMutation;
+    const headMutation = head.scratchMutation;
+    if (baseMutation && !headMutation) {
+      findings.push({ rule: 'formal-weakened', file, detail: `Formal spec "${base.id}" removed its scratchMutation` });
+    } else if (baseMutation && headMutation && JSON.stringify(baseMutation) !== JSON.stringify(headMutation)) {
+      findings.push({ rule: 'formal-weakened', file, detail: `Formal spec "${base.id}" changed its scratchMutation` });
+    }
+
+    if (base.syncHash !== head.syncHash || base.syncCommit !== head.syncCommit) {
+      info.push({
+        rule: 'formal-weakened',
+        file,
+        detail: `Formal spec "${base.id}" re-synced: its model was re-read against the changed covered files`,
+      });
+    }
   }
 
   return { findings, info };
+}
+
+/**
+ * The model files the judge runs (each spec's `specFile`, `configFile` and scratch mutation target) are judge files
+ * like vgate.yaml: an edit to one, in base's specs or head's, needs a person.
+ */
+export function formalModelRule(
+  changed: string[],
+  baseSpecs: FormalSpecConfig[],
+  headSpecs: FormalSpecConfig[],
+): { findings: FormalGuardFinding[]; info: FormalGuardFinding[] } {
+  const models = new Set<string>();
+  for (const spec of [...baseSpecs, ...headSpecs]) {
+    for (const file of [spec.specFile, spec.configFile, spec.scratchMutation?.file])
+      if (typeof file === 'string' && file !== '') models.add(normalizeRelPath(file));
+  }
+  const findings = [...new Set(changed.map(normalizeRelPath))]
+    .filter((file) => models.has(file))
+    .sort()
+    .map((file) => ({
+      rule: 'machinery-changed' as const,
+      file,
+      detail: 'a formal model the judge runs changed: a person re-reads it',
+    }));
+  return { findings, info: [] };
+}
+
+/**
+ * vgate.yaml with the given specs' `syncHash` values set, everything else byte for byte as it was: an existing value
+ * is replaced in place, a missing one is added on the line after the spec's `id`.
+ */
+export function rewriteSyncHashes(text: string, hashes: Record<string, string>): string {
+  const doc = parseDocument(text);
+  const formal = doc.get('formal', true);
+  if (!isSeq(formal)) throw new Error('vgate.yaml has no formal: list');
+  const edits: { start: number; end: number; text: string }[] = [];
+  for (const item of formal.items) {
+    if (!isMap(item)) continue;
+    const id = item.get('id');
+    if (typeof id !== 'string' || !(id in hashes)) continue;
+    const value = hashes[id];
+    const keyed = (name: string) => item.items.find((pair) => isScalar(pair.key) && pair.key.value === name);
+    const existing = keyed('syncHash');
+    if (existing && isScalar(existing.value) && existing.value.range) {
+      edits.push({ start: existing.value.range[0], end: existing.value.range[1], text: value });
+      continue;
+    }
+    const idKey = keyed('id')?.key as Scalar | undefined;
+    if (!idKey?.range) throw new Error(`formal spec "${id}": cannot locate its id in vgate.yaml`);
+    const keyStart = idKey.range[0];
+    const lineStart = text.lastIndexOf('\n', keyStart - 1) + 1;
+    const newline = text.indexOf('\n', keyStart);
+    const at = newline === -1 ? text.length : newline + 1;
+    const line = `${' '.repeat(keyStart - lineStart)}syncHash: ${value}\n`;
+    edits.push({ start: at, end: at, text: newline === -1 ? `\n${line}` : line });
+  }
+  let out = text;
+  for (const edit of edits.sort((a, b) => b.start - a.start))
+    out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
+  return out;
 }
 
 function extractSetValues(expr: string): string[] {

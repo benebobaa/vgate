@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,6 +19,8 @@ import { enforceMaturityGate, inspectProjectMaturity } from '../packages/maturit
 import { generateVerifySkill } from '../packages/playbooks/index.ts';
 import {
   buildReviewBundle,
+  checkSyncDrift,
+  coveredContent,
   evaluateFlakePolicy,
   parseQuarantine,
   quarantineGuardRule,
@@ -26,6 +29,7 @@ import {
 } from '../packages/verification/index.ts';
 import { judgeVerifierReport, runVerifierSwarm, parseRolesConfig } from '../packages/verifier/index.ts';
 import { decideFrom, readEvidence } from './decide.ts';
+import { formalCommand } from './factory-commands.ts';
 import { assessRisk } from './risk.ts';
 import { skills } from './skills.ts';
 
@@ -472,5 +476,83 @@ describe('out-of-band autonomy seatbelt, untrusted input framing, egress isolati
     const bundle = buildReviewBundle(reportsDir);
     assert.ok(!bundle.markdown.includes('javascript:alert(1)'));
     assert.ok(!bundle.markdown.includes('Ignore previous instructions.'));
+  });
+});
+
+describe('vgate formal --resync', () => {
+  // A project whose "model checker" is node: it fails when the model holds a BAD line, so the scratch mutation is proven.
+  const project = (specs: string) => {
+    const root = makeTmp('vgate-resync-');
+    const run = (args: string[]) => {
+      const res = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
+      assert.equal(res.status, 0, res.stderr);
+    };
+    run(['init', '-q', '-b', 'main']);
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src', 'a.ts'), 'export const a = 1;\n');
+    writeFileSync(join(root, 'M.tla'), 'GOOD\n');
+    writeFileSync(
+      join(root, 'check.mjs'),
+      "import { readFileSync } from 'node:fs';\nprocess.exit(readFileSync('M.tla', 'utf8').includes('BAD') ? 1 : 0);\n",
+    );
+    const text = `# the project\nversion: 0.1.1\nformal:\n${specs}`;
+    writeFileSync(join(root, 'vgate.yaml'), text);
+    return { root, text };
+  };
+  const spec = (id: string, extra = '') =>
+    `  - id: ${id}\n${extra}    engine: tla+\n    specFile: M.tla\n    command: ${JSON.stringify(process.execPath)}\n    args: ['check.mjs']\n    coveredFiles: [src/*.ts]\n`;
+  const mutation = '    scratchMutation: { file: M.tla, find: GOOD, replace: BAD }\n';
+
+  it('writes the covered files’ hash as syncHash, changing nothing else, once every mutation is proven', () => {
+    const { root, text } = project(spec('one', '    syncHash: sha256:old\n') + mutation + spec('two') + mutation);
+    const before = formalCommand(readProject(root), true);
+    assert.equal(before.ok, false, 'a stale spec fails the plain run');
+
+    const result = formalCommand(readProject(root), false, true);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const hash = coveredContent(root, ['src/*.ts']).hash;
+    assert.equal(
+      readFileSync(join(root, 'vgate.yaml'), 'utf8'),
+      text
+        .replace('syncHash: sha256:old', `syncHash: ${hash}`)
+        .replace('  - id: two\n', `  - id: two\n    syncHash: ${hash}\n`),
+    );
+    assert.deepEqual((result.data as { resynced: string[] }).resynced, ['one', 'two']);
+    assert.equal(readFileSync(join(root, 'M.tla'), 'utf8'), 'GOOD\n', 'the mutation is undone');
+
+    const after = formalCommand(readProject(root), true);
+    assert.equal(after.ok, true, JSON.stringify(after));
+    for (const s of readProject(root).formal ?? []) assert.equal(checkSyncDrift(root, s).stale, false);
+    const again = formalCommand(readProject(root), false, true);
+    assert.equal(again.ok, true);
+    assert.deepEqual((again.data as { resynced: string[] }).resynced, []);
+  });
+
+  it('refuses, leaving vgate.yaml as it was, when a check fails or a mutation is missing or not proven', () => {
+    const cases: [string, string, RegExp][] = [
+      ['no mutation', spec('bare', '    syncHash: sha256:old\n'), /bare: no scratchMutation/],
+      [
+        'vacuous mutation',
+        spec('vacuous', '    syncHash: sha256:old\n') +
+          '    scratchMutation: { file: M.tla, find: GOOD, replace: FINE }\n',
+        /vacuous: the scratch mutation was not proven/,
+      ],
+      [
+        'failing check',
+        spec('failing', '    syncHash: sha256:old\n').replace(
+          "args: ['check.mjs']",
+          "args: ['-e', 'process.exit(1)']",
+        ) + mutation,
+        /failing: the tla\+ check fails/,
+      ],
+    ];
+    for (const [name, specs, reason] of cases) {
+      const { root, text } = project(specs);
+      const result = formalCommand(readProject(root), false, true);
+      assert.equal(result.ok, false, name);
+      assert.match(result.summary, /FORMAL RESYNC REFUSED: 1 of 1 spec\(s\) not proven; vgate\.yaml unchanged/, name);
+      assert.match((result.text ?? []).join('\n'), reason, name);
+      assert.equal(readFileSync(join(root, 'vgate.yaml'), 'utf8'), text, name);
+    }
   });
 });

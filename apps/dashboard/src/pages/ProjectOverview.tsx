@@ -2,13 +2,16 @@ import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { Link } from 'react-router';
 import { api, keys } from '../api/endpoints.ts';
-import type { RunSummary, Stats } from '../api/types.ts';
+import type { Kpis, RunSummary, Stats } from '../api/types.ts';
 import { can, useProjectContext } from '../auth.tsx';
 import { CopyField } from '../components/CopyField.tsx';
 import { DailyChart } from '../components/DailyChart.tsx';
 import { RunRow } from '../components/RunRow.tsx';
 import { EmptyState, ErrorState, PageHeader, Section, Select, Skeleton, SkeletonRows } from '../components/ui.tsx';
 import { useI18n } from '../i18n/index.tsx';
+import { INTL_TAG } from '../i18n/locale.ts';
+import { costView, duration, hasActivity, ratio, usd } from '../lib/kpis.ts';
+import { TrendChart } from '../components/TrendChart.tsx';
 
 const WINDOWS = [7, 30, 90] as const;
 
@@ -22,7 +25,7 @@ function Kpi({
   label: string;
   value: string;
   hint: string;
-  emphasis?: 'manual';
+  emphasis?: 'manual' | 'alert' | 'muted';
   title?: string;
 }) {
   return (
@@ -68,6 +71,98 @@ function KpiTiles({ stats }: { stats: Stats }) {
         hint={stats.signOff.medianHours === null ? t.overview.noValue : t.overview.medianHint}
       />
     </dl>
+  );
+}
+
+/** The five change-level KPIs, each with a sentence a manager can read without knowing vgate. */
+function ChangeKpis({ kpis }: { kpis: Kpis }) {
+  const { t, fmt, locale } = useI18n();
+  const tag = INTL_TAG[locale];
+  const cost = costView(kpis.cost);
+  const reviewKnown = kpis.humanReview.medianHours !== null;
+  return (
+    <dl className="kpis kpis--changes">
+      <Kpi
+        label={t.kpi.accepted}
+        value={fmt.number(kpis.accepted)}
+        hint={t.kpi.acceptedHint(kpis.accepted, kpis.changes, ratio(tag, kpis.acceptanceRate))}
+      />
+      <Kpi
+        label={t.kpi.review}
+        value={duration(tag, kpis.humanReview.medianHours)}
+        hint={reviewKnown ? t.kpi.reviewHint(ratio(tag, kpis.humanReview.unattendedShare)) : t.kpi.reviewNone}
+      />
+      <Kpi label={t.kpi.rework} value={ratio(tag, kpis.reworkRate)} hint={t.kpi.reworkHint} />
+      <Kpi
+        label={t.kpi.reverts}
+        value={t.kpi.revertsValue(kpis.reverts, kpis.escapedDefects)}
+        hint={t.kpi.revertsHint(kpis.reverts, kpis.escapedDefects)}
+        emphasis={kpis.escapedDefects > 0 ? 'alert' : undefined}
+      />
+      <Kpi
+        label={t.kpi.cost}
+        value={cost.kind === 'measured' ? usd(tag, cost.perChangeUsd) : t.kpi.costNotMeasured}
+        hint={
+          cost.kind === 'measured'
+            ? t.kpi.costHint(cost.measured, usd(tag, cost.totalUsd))
+            : cost.kind === 'no-accepted'
+              ? t.kpi.costNoAccepted
+              : t.kpi.costNotMeasuredHint
+        }
+        emphasis={cost.kind === 'measured' ? undefined : 'muted'}
+      />
+    </dl>
+  );
+}
+
+const TREND: Array<{ key: 'accepted' | 'reworked' | 'reverts' | 'escapedDefects'; color: string; dash?: string }> = [
+  { key: 'accepted', color: 'var(--chart-passed)' },
+  { key: 'reworked', color: 'var(--chart-attention)', dash: '6 4' },
+  { key: 'reverts', color: 'var(--accent)', dash: '2 3' },
+  { key: 'escapedDefects', color: 'var(--chart-failed)', dash: '10 3 2 3' },
+];
+
+function ChangeTrends({ kpis }: { kpis: Kpis }) {
+  const { t, fmt, locale } = useI18n();
+  const tag = INTL_TAG[locale];
+  const rows = kpis.weekly.map((w) => ({
+    x: w.weekStart,
+    label: fmt.date(w.weekStart),
+    values: {
+      accepted: w.accepted,
+      reworked: w.reworked,
+      reverts: w.reverts,
+      escapedDefects: w.escapedDefects,
+      costUsd: w.costUsd,
+    },
+  }));
+  const measured = kpis.cost.measuredChanges > 0;
+  return (
+    <>
+      <Section title={t.kpi.trendTitle}>
+        <TrendChart
+          rows={rows}
+          series={TREND.map((s) => ({ ...s, label: t.kpi.series[s.key] }))}
+          title={t.kpi.trendTitle}
+          desc={t.kpi.trendDesc}
+          format={(n) => fmt.number(n)}
+          xHeader={t.kpi.week}
+        />
+      </Section>
+      {measured && (
+        <Section title={t.kpi.costTrendTitle}>
+          <TrendChart
+            kind="bar"
+            rows={rows}
+            series={[{ key: 'costUsd', label: t.kpi.series.costUsd, color: 'var(--chart-neutral)' }]}
+            title={t.kpi.costTrendTitle}
+            desc={t.kpi.costTrendDesc}
+            format={(n) => usd(tag, n)}
+            xHeader={t.kpi.week}
+          />
+        </Section>
+      )}
+    </>
   );
 }
 
@@ -148,6 +243,7 @@ export function ProjectOverview() {
   const { slug, project } = useProjectContext();
   const [days, setDays] = useState<number>(30);
   const stats = useQuery({ queryKey: keys.stats(slug, days), queryFn: () => api.stats(slug, days) });
+  const kpis = useQuery({ queryKey: keys.kpis(slug, days), queryFn: () => api.kpis(slug, days) });
 
   if (project.isError)
     return (
@@ -187,7 +283,29 @@ export function ProjectOverview() {
         <GettingStarted slug={slug} />
       ) : (
         <>
-          <KpiTiles stats={stats.data} />
+          <section className="overview-block" aria-labelledby="kpi-title">
+            <div className="overview-block__head">
+              <h2 id="kpi-title">{t.kpi.title}</h2>
+              <p className="panel__lead">{t.kpi.lead}</p>
+            </div>
+            {kpis.isPending ? (
+              <div className="kpis kpis--loading">
+                <Skeleton lines={2} />
+              </div>
+            ) : kpis.isError ? (
+              <ErrorState error={kpis.error} onRetry={() => void kpis.refetch()} />
+            ) : (
+              <ChangeKpis kpis={kpis.data} />
+            )}
+          </section>
+          {kpis.isSuccess && hasActivity(kpis.data.weekly) && <ChangeTrends kpis={kpis.data} />}
+          <section className="overview-block" aria-labelledby="evidence-title">
+            <div className="overview-block__head">
+              <h2 id="evidence-title">{t.kpi.evidenceTitle}</h2>
+              <p className="panel__lead">{t.kpi.evidenceLead}</p>
+            </div>
+            <KpiTiles stats={stats.data} />
+          </section>
           <Section title={t.overview.chartTitle}>
             <DailyChart daily={stats.data.daily} days={stats.data.days} />
           </Section>

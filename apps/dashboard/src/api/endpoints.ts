@@ -1,6 +1,16 @@
 /** Every endpoint the dashboard uses, typed from the contract (src/api/schema.ts). */
 import { request } from './client.ts';
 import type {
+  ChangeDetail,
+  ChangePage,
+  ChangeState,
+  GithubIntegration,
+  GithubIntegrationInput,
+  Incident,
+  IncidentInput,
+  IncidentPage,
+  IncidentUpdate,
+  Kpis,
   Approval,
   ApprovalRequest,
   AuditHead,
@@ -106,6 +116,20 @@ export const api = {
     request<AuditPage>(`/projects/${seg(slug)}/audit`, { query: { cursor, limit: 50 } }),
   auditHead: () => request<AuditHead>('/audit/head'),
   verifyAudit: (anchor?: AuditVerifyQuery) => request<AuditVerify>('/audit/verify', { query: anchor }),
+  changes: (slug: string, query: { state?: ChangeState; cursor?: string; limit?: number } = {}) =>
+    request<ChangePage>(`/projects/${seg(slug)}/changes`, { query }),
+  change: (slug: string, changeId: string) => request<ChangeDetail>(`/projects/${seg(slug)}/changes/${seg(changeId)}`),
+  kpis: (slug: string, days = 30) => request<Kpis>(`/projects/${seg(slug)}/kpis`, { query: { days } }),
+  incidents: (slug: string, cursor?: string) =>
+    request<IncidentPage>(`/projects/${seg(slug)}/incidents`, { query: { cursor, limit: 50 } }),
+  createIncident: (slug: string, body: IncidentInput) =>
+    request<Incident>(`/projects/${seg(slug)}/incidents`, { method: 'POST', json: body }),
+  updateIncident: (slug: string, incidentId: string, body: IncidentUpdate) =>
+    request<Incident>(`/projects/${seg(slug)}/incidents/${seg(incidentId)}`, { method: 'PATCH', json: body }),
+  github: (slug: string) => request<GithubIntegration>(`/projects/${seg(slug)}/integrations/github`),
+  configureGithub: (slug: string, body: GithubIntegrationInput) =>
+    request<GithubIntegration>(`/projects/${seg(slug)}/integrations/github`, { method: 'PUT', json: body }),
+  removeGithub: (slug: string) => request<void>(`/projects/${seg(slug)}/integrations/github`, { method: 'DELETE' }),
   stats: (slug: string, days = 30) => request<Stats>(`/projects/${seg(slug)}/stats`, { query: { days } }),
 };
 
@@ -127,4 +151,9 @@ export const keys = {
   notifications: (slug: string) => ['project', slug, 'notifications'] as const,
   audit: (slug: string) => ['project', slug, 'audit'] as const,
   stats: (slug: string, days: number) => ['project', slug, 'stats', days] as const,
+  kpis: (slug: string, days: number) => ['project', slug, 'kpis', days] as const,
+  changes: (slug: string, state?: string) => ['project', slug, 'changes', state ?? 'all'] as const,
+  change: (slug: string, changeId: string) => ['project', slug, 'change', changeId] as const,
+  incidents: (slug: string) => ['project', slug, 'incidents'] as const,
+  github: (slug: string) => ['project', slug, 'github'] as const,
 };

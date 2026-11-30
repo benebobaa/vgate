@@ -106,6 +106,141 @@ service, in Bahasa Indonesia or English. Webhooks carry `X-Vgate-Signature: sha2
 rule's secret, shown once when the rule is created. Targets that resolve to private, loopback or link-local addresses
 are refused unless `VGATE_ALLOW_PRIVATE_WEBHOOKS=1`.
 
+## Changes and KPIs
+
+Every run whose manifest names the same change (`change.id`: `pr-123`, `mr-45` or a branch's id, which `vgate push`
+fills in) is one change. Its state is never stored: it is derived by the same rule as the GitHub status (below; one
+piece of SQL serves both and the KPIs), over the change's decisions on its **head**: the newest commit its runner runs
+reported (pull-request head commits when it has any, else the commits CI checked out), the one that first appeared
+last. A late run for an older commit (a slow job, a re-run) never moves the head back, and decisions on other commits
+do not decide the change. The same holds for a force-push back to a commit the change has already seen: it never
+becomes the head again, so push a new commit (an empty one will do) to have it judged.
+
+| State      | When                                                                                                                                             |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `rejected` | a group's latest decision failed (an approval never overrides that), or was rejected, or a rejection holds                                       |
+| `open`     | otherwise, a group needs a person, a group that decided on an earlier commit has not decided on the head yet, or nothing has decided on the head |
+| `accepted` | every group passed, or was approved after it needed a person                                                                                     |
+
+A later pass in one service never hides a failure in another, and a service that has not run on the new commit yet
+keeps the change open. _accepted at_ is when the change last became accepted, replaying its history (every decision
+arrival and every sign-off on the head's decisions, in time order): the arrival of the decision that passed it, or the
+sign-off that cleared it. A later redundant approval, or a later passing re-run of a group that had already cleared,
+never moves it; a rejection that was taken back does.
+
+A change's page shows its head and how each group stands on it (`head` on `GET /projects/{slug}/changes/{changeId}`,
+read from the same rule): _clear_, _waiting_ for a person, _blocked_ (failed, rejected, or a rejection that holds) or
+_missing_ (decided on an earlier commit, not yet on this one), each with a short reason. When only missing groups
+block, the head is _acknowledgeable_: a project admin or QA lead can approve its latest decision with acknowledge
+missing (see the GitHub check below).
+
+A decision that needed a person is one that ended `attention`, or `neutral` (it judged nothing, for example
+`not-applicable`): neither lets a change through without a sign-off.
+
+A change is _reworked_ when, within one group of its gate or decision runs (same kind, service and stage), a run
+failed or needed a person and a later run of that group is on a different commit: the code changed in response. A
+re-run on the same commit (a flaky test), a failure in one service and a pass in another, or a single decision a
+person approved is not rework. _Human review time_ is the time from each run that needed a person (a neutral decision
+included) to its first
+sign-off, summed per change (0 when nobody was needed). _Cost_ is the sum of the `cost.usd` its runs reported (a
+runner's claim; a manual result can never carry one).
+
+A change's title, branch, pull request and revert mark come from runner runs only: a manual upload can add evidence
+to a change but never renames it, points it elsewhere or marks it a revert, and a change with only manual uploads is
+listed but not counted in the KPIs. Runs of a runner that was revoked later still count: they were valid when they
+were made. The change list is an activity feed, newest activity first: a change that becomes active again moves to
+the top.
+
+The KPI page (`GET /api/v1/projects/{slug}/kpis?days=30`) counts the changes whose first run falls in the window:
+
+1. **Accepted changes** and the acceptance rate.
+2. **Human review time** per accepted change: the median, and the share no person had to look at.
+3. **Rework rate**: reworked accepted changes over accepted changes.
+4. **Reverts and escaped defects**: changes marked as reverts (the revert rate is accepted reverts over accepted
+   changes), and incidents detected in the window.
+5. **Cost per accepted change**: over the accepted changes that reported a cost (not measured is never zero).
+
+Every ratio is null when there is nothing to divide by, and a weekly series (Mondays, UTC) shows the trend.
+
+## Incidents
+
+An incident is a bug found after a change shipped (an escaped defect). Engineers, QA leads and admins record one
+under the project's Incidents page or `POST /api/v1/projects/{slug}/incidents`: a title, severity, when it was
+detected, optionally the change that introduced it (`pr-123`), the service and an http(s) link to the ticket or
+postmortem. Resolving it, and naming the regression test that guards it now (`vgate incident add` writes one), is a
+PATCH. Both are on the audit trail. Incidents linked to a change show on that change's page.
+
+## Sign-off as a GitHub check
+
+With this, the approval in vgate is what lets a pull request merge.
+
+1. Set `VGATE_SECRET_KEY` in `.env` (32 random bytes: `openssl rand -base64 32`): the token is stored encrypted with
+   it (AES-256-GCM). Keep it with your other secrets; without it the token cannot be read back.
+2. In GitHub, create a fine-grained personal access token (or a GitHub App installation token) for the one repository,
+   with the permission **Commit statuses: Read and write** and nothing else.
+3. Project settings → Integrations → GitHub (project admin): the repository (`owner/name`) and the token. The token
+   is never shown again, logged or written to the audit trail.
+4. In the repository's branch protection (or ruleset) for the default branch, add the required status check
+   **`vgate/sign-off`**.
+
+From then on every decision run whose pull request names its head commit (`pullRequest.headSha`, which `vgate push`
+fills in; never the commit CI checked out, which on GitHub is a merge ref) sets `vgate/sign-off` on that commit. The
+status is computed when it is sent, from every decision run for that commit, by the same rule as a change's state
+(one piece of SQL serves both):
+
+1. The runs are grouped by service and stage. Each group stands for its latest decision ("latest" is completion
+   order: the run the server finished receiving last, not the time CI started it) and that run's latest sign-off:
+   failed or rejected is `failure`; passed, or approved after it needed a person (`attention`, or `neutral`), is
+   `success`; anything else is waiting for a person, `pending`.
+2. A rejection holds. When a person rejected a decision, the group stays `failure` ("Rejected in vgate by _name_; sign
+   off the new run") until a newer decision of the group is approved, or the rejected run itself is approved again. A
+   newer decision that passes on its own does not lift it, and approving a failed run never does.
+3. Every service and stage that decided on any commit of the same change or pull request is expected on this commit.
+   One that has not decided here yet is `pending` ("Waiting for orders · pr on this commit"), so a service that passes
+   first on a new commit never lets it through before the others report. When a service or stage was removed for
+   good, a project admin or QA lead approves the commit's latest decision with **acknowledge missing** and a comment
+   saying why (`acknowledgeMissing: true` on `POST /runs/{runId}/approvals`; audited): the commit no longer waits for
+   the groups that are missing.
+4. The groups combine: any `failure` fails the commit; otherwise any `pending` keeps it pending; otherwise it is
+   `success`. With more than one group, the description names the blocking group (the most recent, with how many
+   more), and the status links to that group's latest run.
+
+The status is keyed on `pullRequest.headSha`: a decision without it (for example one whose CI did not say the pull
+request's head) counts for its change but sets no status, and two pull requests with the same head commit share one
+status.
+
+A sign-off on any decision of the commit re-sends the status. A status is read, sent and recorded under a per-commit
+lock, so neither a retried delivery nor a second server instance can land an older state after a newer one. It is sent
+on the notification worker's own few database connections (`VGATE_DELIVERY_DB_CONNECTIONS`, 3 by default; that many
+statuses are sent at a time), so a slow GitHub never holds the connections requests need. Deliveries
+are retried with backoff for about a day (a new decision or sign-off for the commit starts the attempts again); a
+repository GitHub reports as moved or renamed (301/307) is given up at once, with "repository moved or renamed" and the
+new location on the integration page, which also shows the last delivery and GitHub's last error (for example "Bad
+credentials" when the token expired). One repository can be connected to one project only (saving it in a second one
+answers 409). Saving the integration (a new token, another repository, or adding it back after removing it) drops the
+statuses still queued for an old repository and re-sends the current status of every commit with a decision in the
+last 30 days, and of every commit whose status had been given up on. GitHub Enterprise Server: set
+`VGATE_GITHUB_API_URL` (e.g. `https://github.example.test/api/v3`); it is an instance setting, never a per-project one.
+
+Signers' names appear in the status descriptions ("Approved in vgate by _name_"), which everyone who can read the
+repository can see: on a public repository, that is everyone.
+
+Known limit: the changes list filtered by state reads every change run of the project to judge each change (about
+0.3 s at 200,000 runs); the unfiltered list and the KPIs read only the changes they show or count.
+
+Limits:
+
+- **Merge queues (`merge_group`).** The status is set on the pull request's head commit only. A merge queue tests a
+  commit of its own, and a run on it carries no pull request, so that commit never gets `vgate/sign-off`: a ruleset
+  that requires the check for the merge queue too keeps the queue waiting.
+- **Events without a pull request.** `vgate push` finds the pull request from a `refs/pull/N/merge` (or `/head`) ref and
+  its head commit from the `pull_request` event. A workflow started by `workflow_run`, `pull_request_target`, `push` or
+  `workflow_dispatch` has neither, so its decision runs set no status: run the decision in the `pull_request`
+  workflow.
+
+To rotate `VGATE_SECRET_KEY`: move the old value to `VGATE_SECRET_KEY_PREVIOUS`, set the new one, restart, save each
+project's GitHub integration again (it is re-encrypted with the new key), then remove `VGATE_SECRET_KEY_PREVIOUS`.
+
 ## Storage in S3
 
 Set `VGATE_STORAGE=s3` and the `VGATE_S3_*` variables in `.env` (any S3-compatible store; `VGATE_S3_FORCE_PATH_STYLE=1`

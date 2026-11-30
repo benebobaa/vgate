@@ -82,6 +82,14 @@ no test compares any more (a viewport dropped from a test's loop, a screenshot r
 are made on Linux: run the gate once with `VGATE_UPDATE_SNAPSHOTS=1` in the CI image (or the CI job) and commit
 `__screenshots__/linux/`.
 
+## Screenshots as evidence
+
+Every browser test leaves a screenshot of its page when it ends, passed or failed (`use: { screenshot: 'on' }` in
+the runtime's playwright.config.ts; API tests have no page and take none): `test-finished-<n>.png` or
+`test-failed-<n>.png` under `<reports>/test-results/<suite>/<test folder>/` (one directory per suite, api and faults). They are the evidence a stakeholder looks at
+instead of screenshots someone takes by hand: `vgate push` sends each one with the gate's verdict, labelled with the
+title of the test that took it, and the dashboard shows them in the run's gallery ([push.md](push.md)).
+
 ## The guard
 
 Visual baselines and the browser rules are expectations, so weakening them needs a human (`vgate guard`):

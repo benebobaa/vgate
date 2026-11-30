@@ -82,7 +82,11 @@ export interface BundleManifest {
   /** One-line summary, as vgate printed it. */
   summary: string;
   commit: { sha: string | null; branch?: string; dirty: boolean };
-  pullRequest?: { number: number; url?: string };
+  /**
+   * The pull or merge request. `headSha` is its head commit, full length: the commit a code host shows on the request
+   * (on GitHub, CI checks out a synthetic merge commit instead), so a status set for sign-off must go there.
+   */
+  pullRequest?: { number: number; url?: string; headSha?: string };
   /** The build under test, when known (an image digest): what M2's stage ladder binds promotions to. */
   build?: { digest: string };
   /**
@@ -90,6 +94,17 @@ export interface BundleManifest {
    * the document judged another commit than the job checked out (a planted or carried-over file, a merge ref).
    */
   ci?: { provider: string; runUrl?: string; job?: string; sha?: string };
+  /**
+   * The change the evidence belongs to, for change-level numbers (accepted changes, rework, reverts): `id` groups every
+   * run of one pull request (`pr-123`), merge request (`mr-45`) or branch (`branch-<slug>-<hash>`, see changeIdOf);
+   * `revert` marks a change that undoes an earlier one.
+   */
+  change?: { id: string; revert?: boolean };
+  /**
+   * What producing this evidence cost, when an agent did the work (a runner's claim, summed per change into cost per
+   * accepted change). Absent: not measured, never zero.
+   */
+  cost?: { usd?: number; inputTokens?: number; outputTokens?: number; agent?: string };
   startedAt: string;
   finishedAt: string;
   /** The vgate version that produced it. */
@@ -108,6 +123,8 @@ export const LIMITS = {
 } as const;
 
 const SHA256 = /^[0-9a-f]{64}$/;
+/** `pr-123`, `mr-45`, `branch-<slug>-<8 hex>`: see changeIdOf. */
+export const CHANGE_ID = /^(pr-[1-9][0-9]{0,9}|mr-[1-9][0-9]{0,9}|branch-[a-z0-9][a-z0-9-]{0,80}-[0-9a-f]{8})$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const STAGE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -167,6 +184,12 @@ export function validateManifest(value: unknown): string[] {
   const pr = m.pullRequest as Record<string, unknown> | undefined;
   if (pr !== undefined && (typeof pr !== 'object' || pr === null || !Number.isInteger(pr.number)))
     add('pullRequest.number must be an integer');
+  else if (
+    pr !== undefined &&
+    pr.headSha !== undefined &&
+    (typeof pr.headSha !== 'string' || !/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(pr.headSha))
+  )
+    add('pullRequest.headSha must be a full commit id (40 or 64 lower-case hex)');
   const build = m.build as Record<string, unknown> | undefined;
   if (build !== undefined && (typeof build !== 'object' || build === null || typeof build.digest !== 'string'))
     add('build.digest must be a string');
@@ -180,6 +203,34 @@ export function validateManifest(value: unknown): string[] {
           add(`ci.${key} must be a string`);
       if (ci.sha !== undefined && (typeof ci.sha !== 'string' || !/^[0-9a-f]{7,64}$/.test(ci.sha)))
         add('ci.sha must be a hex commit id');
+    }
+  }
+
+  const change = m.change as Record<string, unknown> | undefined;
+  if (change !== undefined) {
+    if (typeof change !== 'object' || change === null || typeof change.id !== 'string' || !CHANGE_ID.test(change.id))
+      add('change.id must match pr-<n>, mr-<n> or branch-<slug>-<hash> (see changeIdOf)');
+    else if (change.revert !== undefined && typeof change.revert !== 'boolean') add('change.revert must be a boolean');
+  }
+  const cost = m.cost as Record<string, unknown> | undefined;
+  if (cost !== undefined) {
+    if (typeof cost !== 'object' || cost === null) add('cost must be an object');
+    else {
+      const amount = (key: string, max: number) => {
+        const v = cost[key];
+        if (v !== undefined && (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > max))
+          add(`cost.${key} must be a number from 0 to ${max}`);
+      };
+      amount('usd', 100_000);
+      amount('inputTokens', 1e12);
+      amount('outputTokens', 1e12);
+      if (
+        cost.agent !== undefined &&
+        (typeof cost.agent !== 'string' || cost.agent.length === 0 || cost.agent.length > 100)
+      )
+        add('cost.agent must be a short string');
+      if (cost.usd === undefined && cost.inputTokens === undefined && cost.outputTokens === undefined)
+        add('cost must name usd or tokens');
     }
   }
 
@@ -210,6 +261,17 @@ export function validateManifest(value: unknown): string[] {
         add(`${where}.schema must be a vgate schema name`);
       if (key === 'artifacts' && !ARTIFACT_KINDS.includes(f.kind as ArtifactKind))
         add(`${where}.kind must be one of ${ARTIFACT_KINDS.join(', ')}`);
+      // A test's title is shown to people: printable, short, no direction overrides.
+      if (
+        key === 'artifacts' &&
+        f.test !== undefined &&
+        (typeof f.test !== 'string' ||
+          f.test.length === 0 ||
+          f.test.length > 500 ||
+          // eslint-disable-next-line no-control-regex
+          /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]/.test(f.test))
+      )
+        add(`${where}.test must be a printable string of at most 500 characters`);
     });
   };
   files('documents');
@@ -260,4 +322,33 @@ export function servedAs(mediaType: string): { contentType: string; inline: bool
   if (base === 'text/plain' || base === 'application/json')
     return { contentType: `${base}; charset=utf-8`, inline: true };
   return { contentType: base, inline: true };
+}
+
+/**
+ * The change id of a pull request, a merge request or a branch. A branch's id keeps a readable slug and adds 8 hex of
+ * the SHA-256 of the exact branch name, so `feature/x` and `feature-x` never collide. `sha256Hex` is injected so this
+ * module stays dependency-free and usable in the browser (SubtleCrypto) and in Node/Bun (node:crypto).
+ */
+export function changeIdOf(
+  ref: { pullRequest?: number; mergeRequest?: number; branch?: string },
+  sha256Hex: (text: string) => string,
+): string | undefined {
+  if (ref.pullRequest !== undefined && Number.isInteger(ref.pullRequest) && ref.pullRequest > 0)
+    return `pr-${ref.pullRequest}`;
+  if (ref.mergeRequest !== undefined && Number.isInteger(ref.mergeRequest) && ref.mergeRequest > 0)
+    return `mr-${ref.mergeRequest}`;
+  if (!ref.branch) return undefined;
+  const slug =
+    ref.branch
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 80)
+      .replace(/-+$/, '') || 'branch';
+  return `branch-${slug}-${sha256Hex(ref.branch).slice(0, 8)}`;
+}
+
+/** Whether a commit message undoes an earlier commit (`git revert`'s own wording, as GitHub and GitLab keep it). */
+export function isRevertMessage(message: string): boolean {
+  return /^Revert "/.test(message) || /^This reverts commit [0-9a-f]{7,64}/m.test(message);
 }

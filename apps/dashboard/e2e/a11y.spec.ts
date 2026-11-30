@@ -3,8 +3,12 @@ import { expectAccessible, prefer, test } from './support/test.ts';
 
 const screens = [
   { name: 'projects', path: '/', ready: '.project-list' },
-  { name: 'overview', path: '/p/toko-kopi', ready: '.kpis:not(.kpis--loading)' },
+  { name: 'overview', path: '/p/toko-kopi', ready: '.kpis--changes' },
   { name: 'runs', path: '/p/toko-kopi/runs', ready: '.run-list' },
+  { name: 'changes', path: '/p/toko-kopi/changes', ready: '.change-list' },
+  { name: 'change detail', path: '/p/toko-kopi/changes/pr-318', ready: '.timeline' },
+  { name: 'incidents', path: '/p/toko-kopi/incidents', ready: '.incidents' },
+  { name: 'integrations', path: '/p/toko-kopi/settings/integrations', ready: '.integration-status' },
   { name: 'run detail', path: `/p/toko-kopi/runs/${RUN_IDS.storefront}`, ready: '.doc' },
   { name: 'run evidence', path: `/p/toko-kopi/runs/${RUN_IDS.storefront}?tab=evidence`, ready: '.files' },
   { name: 'run decision', path: `/p/toko-kopi/runs/${RUN_IDS.decision}`, ready: '.doc' },

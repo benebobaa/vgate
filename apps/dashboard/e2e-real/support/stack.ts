@@ -4,7 +4,8 @@
  * real CLI.
  */
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -23,6 +24,61 @@ export interface StackState {
   serverPid: number;
   tmp: string;
   serverLog: string;
+  /** The fake GitHub API the server posts commit statuses to; each request is a JSON line in githubLog. */
+  githubUrl: string;
+  githubLog: string;
+}
+
+export interface GithubRequest {
+  method: string;
+  path: string;
+  authorization: string;
+  apiVersion: string;
+  body: { state?: string; context?: string; description?: string; target_url?: string };
+}
+
+/**
+ * A stand-in for api.github.com: answers POST /repos/<owner>/<repo>/statuses/<sha> with 201 and records the
+ * request. Started by global-setup in the runner's process, so it lives as long as the run.
+ */
+export async function startFakeGithub(log: string): Promise<{ url: string; close: () => Promise<void> }> {
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      let body: GithubRequest['body'] = {};
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as GithubRequest['body'];
+      } catch {
+        // not JSON: recorded with an empty body
+      }
+      const entry: GithubRequest = {
+        method: req.method ?? '',
+        path: req.url ?? '',
+        authorization: String(req.headers.authorization ?? ''),
+        apiVersion: String(req.headers['x-github-api-version'] ?? ''),
+        body,
+      };
+      appendFileSync(log, `${JSON.stringify(entry)}\n`);
+      res.writeHead(201, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 1, state: body.state }));
+    });
+  });
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('no port');
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    close: () => new Promise<void>((done) => server.close(() => done())),
+  };
+}
+
+/** What the fake GitHub received so far. */
+export function githubRequests(state: StackState): GithubRequest[] {
+  if (!existsSync(state.githubLog)) return [];
+  return readFileSync(state.githubLog, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as GithubRequest);
 }
 
 export function readState(): StackState {
@@ -66,7 +122,7 @@ export function serverCommand(): [string, string[]] {
   return [join(SERVER, 'node_modules/.bin/tsx'), [join(SERVER, 'src/main.ts')]];
 }
 
-export async function startStack(): Promise<StackState> {
+export async function startStack(github: { url: string; log: string }): Promise<StackState> {
   const tmp = mkdtempSync(join(tmpdir(), 'vgate-e2e-real-'));
   mkdirSync(join(tmp, 'blobs'));
 
@@ -78,6 +134,9 @@ export async function startStack(): Promise<StackState> {
       '--rm',
       '--label',
       'vgate-e2e-real=1',
+      // Data in memory: no anonymous volume is left behind.
+      '--tmpfs',
+      '/var/lib/postgresql/data',
       '-e',
       'POSTGRES_USER=vgate',
       '-e',
@@ -120,6 +179,9 @@ export async function startStack(): Promise<StackState> {
       VGATE_STORAGE_DIR: join(tmp, 'blobs'),
       VGATE_DASHBOARD_DIR: join(DASHBOARD, 'dist'),
       VGATE_ALLOW_PRIVATE_WEBHOOKS: '1',
+      VGATE_GITHUB_API_URL: github.url,
+      // A throwaway key: GitHub tokens are stored encrypted with it.
+      VGATE_SECRET_KEY: randomBytes(32).toString('hex'),
       VGATE_WORKER_INTERVAL_MS: '300',
       VGATE_LOG_LEVEL: 'info',
     },
@@ -134,7 +196,17 @@ export async function startStack(): Promise<StackState> {
       throw new Error(`${error.message}\n${readFileSync(serverLog, 'utf8').slice(-4000)}`);
     },
   );
-  return { url, port, container, databaseUrl, serverPid: child.pid ?? 0, tmp, serverLog };
+  return {
+    url,
+    port,
+    container,
+    databaseUrl,
+    serverPid: child.pid ?? 0,
+    tmp,
+    serverLog,
+    githubUrl: github.url,
+    githubLog: github.log,
+  };
 }
 
 export function stopStack(state: StackState): void {
@@ -148,7 +220,7 @@ export function stopStack(state: StackState): void {
     }
   }
   try {
-    execFileSync('docker', ['rm', '-f', state.container], { stdio: 'ignore' });
+    execFileSync('docker', ['rm', '-fv', state.container], { stdio: 'ignore' });
   } catch {
     // already gone
   }

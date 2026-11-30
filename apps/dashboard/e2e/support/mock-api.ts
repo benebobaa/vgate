@@ -10,6 +10,12 @@ import type {
   Approval,
   AuditEntry,
   BundleManifest,
+  ChangeDetail,
+  ChangeSummary,
+  GithubIntegration,
+  Incident,
+  IncidentInput,
+  Kpis,
   EnrollmentToken,
   Me,
   Member,
@@ -22,6 +28,8 @@ import type {
 } from '../../src/api/types.ts';
 import {
   auditEntries as AUDIT,
+  INCIDENTS,
+  kpisFixture,
   BLOBS,
   MEMBERS,
   NOTIFICATIONS,
@@ -42,6 +50,87 @@ interface Pending {
   uploader: User;
   missing: Set<string>;
   runId: string | null;
+}
+
+type HeadGroup = NonNullable<ChangeDetail['head']>['groups'][number];
+
+/**
+ * The server's one decision rule (apps/server/src/decisions.ts, docs/platform.md), for a change's runs.
+ *
+ * - The head is the newest commit the change's runner runs reported (pull-request head commits when it has any, else
+ *   the commits they checked out), the one that first appeared last: a late run for an older commit never moves it.
+ * - Every (service, stage) that decided on any commit of the change is expected on the head.
+ * - A group on the head stands for its latest decision and that run's latest sign-off: failed or rejected is blocked;
+ *   passed, or approved after it needed a person (attention, or neutral: nothing judged), is clear; else waiting.
+ * - A rejection holds the group blocked until a newer decision of the group is approved without having failed, or
+ *   the rejected run itself is approved again (a pass on its own never lifts it).
+ * - An expected group with no decision on the head is missing, unless a qa_lead or admin acknowledged it on the
+ *   head's latest decision (an approval with acknowledgesMissing).
+ * - Blocked anywhere rejects; else waiting or missing keeps it open; else accepted, when its last group cleared.
+ */
+export function decisionState(runs: RunDetail[]): {
+  state: ChangeSummary['state'];
+  acceptedAt: string | null;
+  head: ChangeDetail['head'];
+} {
+  const runner = runs
+    .filter((r) => r.origin.type === 'runner')
+    .sort((a, b) => a.receivedAt.localeCompare(b.receivedAt));
+  const decisions = runs.filter((r) => r.kind === 'decision').sort((a, b) => a.receivedAt.localeCompare(b.receivedAt));
+  if (decisions.length === 0) return { state: 'open', acceptedAt: null, head: null };
+  const usesHeads = runner.some((r) => r.pullRequest?.headSha);
+  const code = (r: RunDetail) => (usesHeads ? r.pullRequest?.headSha : r.commit.sha) ?? r.commit.sha ?? '';
+  const firstSeen = new Map<string, string>();
+  for (const r of runner) if (code(r) && !firstSeen.has(code(r))) firstSeen.set(code(r), r.receivedAt);
+  const headSha =
+    [...firstSeen.entries()].sort((a, b) => a[1].localeCompare(b[1])).at(-1)?.[0] ??
+    code(decisions.at(-1) as RunDetail);
+  const key = (r: { service?: string | null; stage: string }) => `${r.service ?? ''}|${r.stage}`;
+  const expected = new Map<string, { service: string | null; stage: string }>();
+  for (const r of decisions) expected.set(key(r), { service: r.service ?? null, stage: r.stage });
+  const onHead = decisions.filter((r) => code(r) === headSha);
+  const latestOnHead = onHead.at(-1);
+  const acknowledged = !!latestOnHead?.approvals.some((a) => a.acknowledgesMissing);
+  const lastSignOff = (r: RunDetail | undefined) => r?.approvals.at(-1)?.at ?? '';
+  const groups: HeadGroup[] = [];
+  let clearedAt = '';
+  for (const [k, g] of expected) {
+    const group = onHead.filter((r) => key(r) === k);
+    const latest = group.at(-1);
+    const where = `${g.service ?? 'project'} · ${g.stage}`;
+    if (!latest) {
+      // Acknowledged missing groups drop off the head; the approval carries the trail.
+      if (!acknowledged)
+        groups.push({ ...g, state: 'missing', runId: null, reason: `Waiting for ${where} on this commit` });
+      continue;
+    }
+    const rejectedAt = group
+      .map((r, i) => (r.approval === 'rejected' ? i : -1))
+      .filter((i) => i >= 0)
+      .at(-1);
+    const held =
+      rejectedAt !== undefined &&
+      !group.slice(rejectedAt + 1).some((r) => r.approval === 'approved' && r.outcome !== 'failed');
+    let state: HeadGroup['state'];
+    let reason: string;
+    if (latest.outcome === 'failed') [state, reason] = ['blocked', `The latest decision for ${where} failed`];
+    else if (held) [state, reason] = ['blocked', `Rejected in vgate; sign off the new run of ${where}`];
+    else if (latest.outcome === 'passed' || latest.approval === 'approved') {
+      state = 'clear';
+      reason = `${where} passed or was approved`;
+      const cleared = latest.outcome === 'passed' ? latest.receivedAt : lastSignOff(latest);
+      if (cleared > clearedAt) clearedAt = cleared;
+    } else [state, reason] = ['waiting', `${where} needs a person`];
+    groups.push({ ...g, state, runId: latest.id, reason });
+  }
+  const blocked = groups.some((x) => x.state === 'blocked');
+  const waiting = groups.some((x) => x.state === 'waiting');
+  const missing = groups.some((x) => x.state === 'missing');
+  const head = { sha: headSha, groups, acknowledgeable: missing && !blocked && !waiting };
+  if (blocked) return { state: 'rejected', acceptedAt: null, head };
+  if (waiting || missing || onHead.length === 0) return { state: 'open', acceptedAt: null, head };
+  if (acknowledged && lastSignOff(latestOnHead) > clearedAt) clearedAt = lastSignOff(latestOnHead);
+  return { state: 'accepted', acceptedAt: clearedAt || (latestOnHead as RunDetail).receivedAt, head };
 }
 
 export class MockApi {
@@ -74,6 +163,21 @@ export class MockApi {
   /** Requests that changed state without the CSRF header (should stay empty). */
   csrfMisses: string[] = [];
   latencyMs = 0;
+  /** Forces small /changes pages (the feed's paging and de-duplication). */
+  changePageSize: number | null = null;
+  incidents: Incident[] = structuredClone(INCIDENTS);
+  /** A fixed answer for GET /kpis; null derives the fixture for the window. */
+  kpis: Kpis | null = null;
+  github: GithubIntegration = {
+    configured: false,
+    repo: null,
+    statusContext: 'vgate/sign-off',
+    lastDeliveredAt: null,
+    lastError: null,
+  };
+  githubToken: string | null = null;
+  /** The server was started without VGATE_SECRET_KEY: configuring GitHub answers 503. */
+  secretKeyMissing = false;
   /** Statuses the next blob uploads answer with before succeeding. */
   blobFailures: number[] = [];
 
@@ -411,6 +515,95 @@ export class MockApi {
         if (!(manage || role === 'qa_lead')) return error(403, 'forbidden', 'Admins and QA leads only.');
         return json(200, { items: this.audit, nextCursor: null });
       }
+      if (rest === '/changes' && method === 'GET') {
+        const state = url.searchParams.get('state');
+        let items = this.changes();
+        if (state) items = items.filter((c) => c.state === state);
+        const limit = this.changePageSize ?? Number(url.searchParams.get('limit') ?? 50);
+        const offset = Number(url.searchParams.get('cursor') ?? 0);
+        return json(200, {
+          items: items.slice(offset, offset + limit),
+          nextCursor: offset + limit < items.length ? String(offset + limit) : null,
+        });
+      }
+      const cm = /^\/changes\/([^/]+)$/.exec(rest);
+      if (cm && method === 'GET') {
+        const id = decodeURIComponent(cm[1] ?? '');
+        const change = this.changes().find((c) => c.id === id);
+        if (!change) return error(404, 'not_found', 'No such change.');
+        const timeline = this.runs
+          .filter((r) => r.change?.id === id)
+          .map((r) => this.summary(r))
+          .sort((a, b) => a.receivedAt.localeCompare(b.receivedAt));
+        const { head } = decisionState(this.runs.filter((r) => r.change?.id === id));
+        return json(200, { ...change, timeline, head, incidents: this.incidents.filter((i) => i.changeId === id) });
+      }
+      if (rest === '/kpis' && method === 'GET')
+        return json(200, this.kpis ?? kpisFixture(Number(url.searchParams.get('days') ?? 30)));
+      if (rest === '/incidents' && method === 'GET') return json(200, { items: this.incidents, nextCursor: null });
+      const writeIncidents = role === 'engineer' || role === 'qa_lead' || manage;
+      if (rest === '/incidents' && method === 'POST') {
+        if (!writeIncidents) return error(403, 'forbidden', 'Engineers, QA leads and admins record incidents.');
+        const b = body() as unknown as IncidentInput;
+        if (b.link && !/^https?:\/\//.test(b.link)) return error(400, 'bad_request', 'link must be http(s).');
+        const incident: Incident = {
+          ...b,
+          id: randomUUID(),
+          status: 'open',
+          regressionTest: null,
+          reportedBy: { id: me.id, name: me.name },
+          createdAt: new Date().toISOString(),
+          resolvedAt: null,
+        };
+        this.incidents.unshift(incident);
+        return json(201, incident);
+      }
+      const im = /^\/incidents\/([^/]+)$/.exec(rest);
+      if (im && method === 'PATCH') {
+        if (!writeIncidents) return error(403, 'forbidden', 'Engineers, QA leads and admins update incidents.');
+        const incident = this.incidents.find((i) => i.id === im[1]);
+        if (!incident) return error(404, 'not_found', 'No such incident.');
+        const b = body() as { status?: 'open' | 'resolved'; regressionTest?: string | null; changeId?: string | null };
+        if (b.status) {
+          incident.status = b.status;
+          incident.resolvedAt = b.status === 'resolved' ? new Date().toISOString() : null;
+        }
+        if (b.regressionTest !== undefined) incident.regressionTest = b.regressionTest;
+        if (b.changeId !== undefined) incident.changeId = b.changeId ?? undefined;
+        return json(200, incident);
+      }
+      if (rest === '/integrations/github') {
+        if (!(manage || role === 'qa_lead')) return error(403, 'forbidden', 'Admins and QA leads only.');
+        if (method === 'GET') return json(200, this.github);
+        if (!manage) return error(403, 'forbidden', 'Project admins only.');
+        if (method === 'PUT') {
+          if (this.secretKeyMissing)
+            return error(503, 'unavailable', 'The server has no VGATE_SECRET_KEY: it cannot store the token.');
+          const b = body() as { repo?: string; token?: string };
+          if (!b.repo || !/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/.test(b.repo) || (b.token ?? '').length < 20)
+            return error(400, 'bad_request', 'repo must be owner/name and token at least 20 characters.');
+          this.githubToken = b.token ?? null;
+          this.github = {
+            configured: true,
+            repo: b.repo,
+            statusContext: 'vgate/sign-off',
+            lastDeliveredAt: null,
+            lastError: null,
+          };
+          return json(200, this.github);
+        }
+        if (method === 'DELETE') {
+          this.githubToken = null;
+          this.github = {
+            configured: false,
+            repo: null,
+            statusContext: 'vgate/sign-off',
+            lastDeliveredAt: null,
+            lastError: null,
+          };
+          return json(204);
+        }
+      }
       if (rest === '/stats' && method === 'GET')
         return json(
           200,
@@ -518,6 +711,23 @@ export class MockApi {
         if (run.origin.type === 'manual' && run.origin.userId === me.id)
           return error(403, 'forbidden', 'The uploader of a manual run cannot sign it off.');
         const b = body();
+        const acknowledge = b.acknowledgeMissing === true;
+        if (acknowledge) {
+          if (!(role === 'qa_lead' || role === 'admin'))
+            return error(403, 'forbidden', 'QA leads and admins acknowledge.');
+          if (b.decision !== 'approve' || typeof b.comment !== 'string' || !b.comment.trim())
+            return error(400, 'bad_request', 'Acknowledging needs an approval with a comment.');
+          const commit = run.pullRequest?.headSha ?? run.commit.sha;
+          const newer = this.runs.some(
+            (r) =>
+              r.kind === 'decision' &&
+              r.change?.id === run.change?.id &&
+              (r.pullRequest?.headSha ?? r.commit.sha) === commit &&
+              r.receivedAt > run.receivedAt,
+          );
+          if (run.kind !== 'decision' || newer)
+            return error(409, 'conflict', 'Acknowledge on the latest decision for its commit.');
+        }
         const approval: Approval = {
           id: randomUUID(),
           decision: b.decision as Approval['decision'],
@@ -525,6 +735,7 @@ export class MockApi {
           user: { id: me.id, name: me.name, email: me.email },
           role,
           at: new Date().toISOString(),
+          ...(acknowledge ? { acknowledgesMissing: true } : {}),
         };
         run.approvals.push(approval);
         run.approval = approval.decision === 'approve' ? 'approved' : 'rejected';
@@ -544,6 +755,63 @@ export class MockApi {
       return json(200, { ok: anchorOk !== false, entries: 1284, brokenAt: null, anchorOk });
     }
     return error(404, 'not_found', `No mock for ${method} ${path}`);
+  }
+
+  /** Changes derived from the runs, by the contract's rules (state from the latest decision run and its sign-off). */
+  changes(): ChangeSummary[] {
+    const groups = new Map<string, RunDetail[]>();
+    for (const run of this.runs) {
+      const id = run.change?.id;
+      if (!id) continue;
+      groups.set(id, [...(groups.get(id) ?? []), run]);
+    }
+    const out: ChangeSummary[] = [];
+    for (const [id, all] of groups) {
+      const runs = [...all].sort((a, b) => a.receivedAt.localeCompare(b.receivedAt));
+      const last = runs.at(-1) as RunDetail;
+      const { state, acceptedAt } = decisionState(runs);
+      // Reworked: within one group of gate or decision runs (same kind, service and stage), a run failed or needed a
+      // person and a later run of that group is on a different commit: the code changed in response.
+      const judged = runs.filter((r) => r.kind === 'gate' || r.kind === 'decision');
+      const redone = judged.some(
+        (r, i) =>
+          (r.outcome === 'failed' || r.outcome === 'attention' || (r.kind === 'decision' && r.outcome === 'neutral')) &&
+          judged
+            .slice(i + 1)
+            .some(
+              (later) =>
+                later.kind === r.kind &&
+                later.service === r.service &&
+                later.stage === r.stage &&
+                later.commit.sha !== r.commit.sha,
+            ),
+      );
+      const needed = runs.filter(
+        (r) => r.outcome === 'attention' || (r.kind === 'decision' && r.outcome === 'neutral'),
+      );
+      const review = needed.reduce((sum, r) => {
+        const first = r.approvals[0];
+        return first ? sum + (new Date(first.at).getTime() - new Date(r.receivedAt).getTime()) / 3_600_000 : sum;
+      }, 0);
+      const costs = runs.map((r) => r.cost?.usd).filter((v): v is number => typeof v === 'number');
+      out.push({
+        id,
+        title: last.title,
+        pullRequest: last.pullRequest ?? null,
+        branch: last.commit.branch ?? null,
+        state,
+        firstRunAt: runs[0]?.receivedAt ?? last.receivedAt,
+        lastRunAt: last.receivedAt,
+        acceptedAt,
+        runs: runs.length,
+        reworked: redone,
+        manualOnly: runs.every((r) => r.origin.type === 'manual'),
+        revert: runs.some((r) => r.change?.revert === true),
+        humanReviewHours: state === 'open' ? null : Math.round(review * 10) / 10,
+        costUsd: costs.length ? Math.round(costs.reduce((a, b) => a + b, 0) * 100) / 100 : null,
+      });
+    }
+    return out.sort((a, b) => b.lastRunAt.localeCompare(a.lastRunAt));
   }
 
   private listRuns(params: URLSearchParams) {

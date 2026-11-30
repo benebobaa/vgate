@@ -8,6 +8,7 @@ import type { AppEnv, Deps } from './http.ts';
 import { log } from './log.ts';
 import { authRoutes } from './routes/auth.ts';
 import { bundleRoutes } from './routes/bundles.ts';
+import { changeRoutes } from './routes/changes.ts';
 import { notificationRoutes } from './routes/notifications.ts';
 import { projectRoutes } from './routes/projects.ts';
 import { runRoutes } from './routes/runs.ts';
@@ -106,6 +107,7 @@ export function createApp(deps: Deps): Hono<AppEnv> {
   runRoutes(api, deps);
   notificationRoutes(api, deps);
   statsAndAuditRoutes(api, deps);
+  changeRoutes(api, deps);
   api.all('*', (c) => c.json({ error: 'not_found', message: 'No such endpoint.' }, 404));
   app.route('/api/v1', api);
   app.all('/api/*', (c) => c.json({ error: 'not_found', message: 'No such endpoint.' }, 404));

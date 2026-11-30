@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterAll as after, beforeAll as before, describe, test } from 'bun:test';
-import { addressBucket, RATE } from '../src/ratelimit.ts';
+import { addressBucket, RATE, refund, reserve } from '../src/ratelimit.ts';
 import { assertStatus, Client, PASSWORD, startTestServer, world, type TestServer, type World } from './helpers.ts';
 
 describe('setup', () => {
@@ -146,6 +146,37 @@ describe('sessions', () => {
       {},
     );
     assert.deepEqual(counts, { 401: 10, 429: 20 });
+    await w.server.sql.query('DELETE FROM rate_counters');
+  });
+
+  test('a refund goes back to the window the attempt was counted in, not the one it ends in', async () => {
+    // formal/LoginRateLimit.tla: a sign-in reserved just before a window boundary and refunded after it must not hand
+    // a slot to whoever is guessing in the next window.
+    await w.server.sql.query('DELETE FROM rate_counters');
+    const r = await reserve(w.server.sql, 'straddle@example.test', '203.0.113.77');
+    const earlier = new Date(r.windowStart.getTime() - RATE.windowMinutes * 60_000);
+    // As if reserved in the previous window, while the current one already holds three failed guesses.
+    await w.server.sql.query('UPDATE rate_counters SET window_start = $2 WHERE key = ANY($1::text[])', [
+      r.keys,
+      earlier,
+    ]);
+    await w.server.sql.query(
+      'INSERT INTO rate_counters (key, window_start, n) SELECT unnest($1::text[]), $2::timestamptz, 3',
+      [r.keys, r.windowStart],
+    );
+    await refund(w.server.sql, { ...r, windowStart: earlier });
+    const { rows } = await w.server.sql.query(
+      'SELECT (window_start = $2::timestamptz) AS current, n FROM rate_counters WHERE key = ANY($1::text[])',
+      [r.keys, r.windowStart],
+    );
+    assert.deepEqual(
+      rows.filter((row) => row.current).map((row) => row.n),
+      [3, 3, 3],
+    );
+    assert.deepEqual(
+      rows.filter((row) => !row.current).map((row) => row.n),
+      [0, 0, 0],
+    );
     await w.server.sql.query('DELETE FROM rate_counters');
   });
 

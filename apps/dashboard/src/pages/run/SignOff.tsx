@@ -146,6 +146,11 @@ export function SignOff({ run, me, role }: { run: RunDetail; me: Me; role: Proje
                   <p className="history__who">
                     {a.decision === 'approve' ? t.signoff.approvedBy(a.user.name) : t.signoff.rejectedBy(a.user.name)}
                     {a.role && <span className="history__role">{t.roles[a.role]}</span>}
+                    {a.acknowledgesMissing && (
+                      <span className="history__role history__role--ack" title={t.signoff.acknowledgedMissingHint}>
+                        {t.signoff.acknowledgedMissing}
+                      </span>
+                    )}
                   </p>
                   <p className="history__when">
                     <RelativeTime iso={a.at} />

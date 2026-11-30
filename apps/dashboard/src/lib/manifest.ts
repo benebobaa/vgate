@@ -128,6 +128,8 @@ export interface ManualForm {
   summary: string;
   commitSha?: string;
   branch?: string;
+  /** The change the result belongs to (`pr-12`, ...): it then joins that change's story. A manual result never names a cost. */
+  changeId?: string;
 }
 
 export interface BuildOptions {
@@ -169,6 +171,7 @@ export function buildManualManifest(form: ManualForm, files: ManualFile[], optio
     verdict: form.outcome,
     summary: form.summary.trim(),
     commit: { sha, ...(branch ? { branch } : {}), dirty: false },
+    ...(form.changeId ? { change: { id: form.changeId } } : {}),
     startedAt: now,
     finishedAt: now,
     vgateVersion: options.vgateVersion ?? 'dashboard',

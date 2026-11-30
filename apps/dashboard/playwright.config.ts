@@ -7,6 +7,8 @@ const external = process.env.VGATE_E2E_SERVER;
 // With VGATE_E2E_SERVER the same tests run against a real vgate server that serves the dashboard itself.
 export default defineConfig({
   testDir: 'e2e',
+  // Only Playwright specs: e2e/support/*.test.ts are vitest unit tests of the mock.
+  testMatch: /\.spec\.ts$/,
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 1 : 0,

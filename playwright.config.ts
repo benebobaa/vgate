@@ -10,7 +10,9 @@ const suite = process.env.PW_SUITE ?? 'all';
 
 export default defineConfig({
   testDir: `${svc.dir}/tests`,
-  outputDir: join(reportsDir, 'test-results'),
+  // One output directory per suite: Playwright empties its outputDir when a run starts, so the faults invocation would
+  // otherwise delete the api suite's screenshots, videos and traces (the evidence `vgate push` sends).
+  outputDir: join(reportsDir, 'test-results', suite),
   globalSetup: './framework/global-setup.ts',
   // A gate that retries hides flakiness; a focused test hides everything else.
   retries: 0,
@@ -40,7 +42,9 @@ export default defineConfig({
       },
     ],
   ],
-  use: { trace: 'retain-on-failure' },
+  // A screenshot of every browser test, passed or failed: it is the evidence a stakeholder looks at (vgate push sends it
+  // to the dashboard), instead of screenshots someone takes by hand. API tests have no page and take none.
+  use: { trace: 'retain-on-failure', screenshot: 'on' },
   projects: [
     { name: 'api', testIgnore: '**/faults/**' },
     // Dependency faults pause shared containers, so they must never run beside other tests. A plain

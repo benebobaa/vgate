@@ -1329,6 +1329,7 @@ export interface paths {
          * Step 1 for a manual run (member with any role but stakeholder); then the same blob and complete steps
          * @description The body is an unsigned `vgate.bundle/1` manifest with `kind: manual`; the server records the uploader as its
          *     origin. Blob uploads and completion for a manual bundle require the uploader's session.
+         *     It may name its `change`, never a `cost` (422): agent cost is a runner's measurement.
          */
         post: {
             parameters: {
@@ -1614,6 +1615,7 @@ export interface paths {
                 400: components["responses"]["Error"];
                 403: components["responses"]["Error"];
                 404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
             };
         };
         delete?: never;
@@ -1873,6 +1875,396 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/projects/{slug}/changes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The project's changes (pull requests, merge requests, branches), most recently active first
+         * @description An activity feed: a change groups every run whose manifest names the same `change.id`, and changes are ordered
+         *     by their latest run, newest first, with a keyset cursor on that run. A change that becomes active again moves to
+         *     the top, so a client paging through may meet it twice and should de-duplicate by `id`.
+         *
+         *     A change's state is derived, never stored, by the same rule as the GitHub status (see GithubIntegration), over
+         *     the change's decisions on its head: the newest commit its runner runs reported (pull-request head commits
+         *     when it has any, else checked-out commits), the one that first appeared last; a late run for an older commit
+         *     never moves the head back. Any group failed, rejected or held by a rejection: `rejected`; else any group
+         *     waiting for a person, or a group that decided on an earlier commit but not yet on the head (unless
+         *     acknowledged): `open`; else `accepted`. Nothing decided on the head: `open`. Known limit: filtering by state
+         *     reads every change run of the project (about 0.3 s at 200,000 runs). Its title, branch, pull request and revert mark come from runner runs
+         *     only (a manual upload never renames a change, points it elsewhere or marks it a revert); a change with only
+         *     manual runs is listed here but not counted in the KPIs. Runs of a runner revoked later still count: they were
+         *     valid when they were made.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    state?: "open" | "accepted" | "rejected";
+                    cursor?: components["parameters"]["Cursor"];
+                    limit?: components["parameters"]["Limit"];
+                };
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description changes */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ChangePage"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/changes/{changeId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+                changeId: components["parameters"]["ChangeId"];
+            };
+            cookie?: never;
+        };
+        /** One change with all its runs, oldest first (each run's latest sign-off is its `approval`), and the incidents linked to it */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                    changeId: components["parameters"]["ChangeId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description the change */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ChangeDetail"];
+                    };
+                };
+                404: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/kpis": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Change-level quality numbers over a window (the five KPIs of docs/architecture-platform.md)
+         * @description Counted over changes whose first run falls in the window. A change is accepted by the rule on GET
+         *     /projects/{slug}/changes (the one the GitHub status follows). Accepted, rework, revert and cost are per change;
+         *     human review time is the time from a run that needed a person to its first sign-off, summed per accepted
+         *     change (zero for a change that needed nobody). Escaped defects are incidents detected in the window. Every
+         *     ratio is null when its denominator is zero.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    days?: number;
+                };
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description KPIs */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Kpis"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/incidents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        /** Escaped defects (bugs found after a change shipped), newest first */
+        get: {
+            parameters: {
+                query?: {
+                    cursor?: components["parameters"]["Cursor"];
+                    limit?: components["parameters"]["Limit"];
+                };
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description incidents */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["IncidentPage"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        /** Record an escaped defect (engineer, qa_lead or admin). Audited. */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["IncidentInput"];
+                };
+            };
+            responses: {
+                /** @description recorded */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Incident"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/incidents/{incidentId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+                incidentId: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update an incident (engineer, qa_lead or admin) - resolve it, or name the regression test that now guards it. Audited. */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                    incidentId: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        /** @enum {string} */
+                        status?: "open" | "resolved";
+                        /** @description the test that guards it now, e.g. [INC-3] ... */
+                        regressionTest?: string | null;
+                        /** @description the change that introduced it */
+                        changeId?: string | null;
+                    };
+                };
+            };
+            responses: {
+                /** @description updated */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Incident"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        trace?: never;
+    };
+    "/projects/{slug}/integrations/github": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        /** The project's GitHub sign-off status integration (project admin or qa_lead; the token is never returned) */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description integration */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["GithubIntegration"];
+                    };
+                };
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        /**
+         * Configure it (project admin). Needs VGATE_SECRET_KEY on the server; the token is stored encrypted. Audited.
+         * @description With it, every completed decision run whose pull request names its head commit (`pullRequest.headSha`, full
+         *     length; never `commit.sha`, which may be a merge ref) sets the commit status `vgate/sign-off` on that commit;
+         *     how the state is computed is on the GithubIntegration schema. One repository belongs to one project: saving
+         *     a repository another project uses answers 409. Saving drops statuses queued for an old repository and
+         *     re-sends the current status of every commit with a decision in the last 30 days and of every commit whose
+         *     status had been given up on. Make `vgate/sign-off` a required check and the approval in vgate is what lets the
+         *     pull request merge.
+         */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["GithubIntegrationInput"];
+                };
+            };
+            responses: {
+                /** @description configured */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["GithubIntegration"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+                503: components["responses"]["Error"];
+            };
+        };
+        post?: never;
+        /** Remove it and its token (project admin). Audited. */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description removed */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/projects/{slug}/stats": {
         parameters: {
             query?: never;
@@ -2069,6 +2461,8 @@ export interface components {
             pullRequest?: {
                 number: number;
                 url?: string;
+                /** @description the request head commit (full); where the vgate/sign-off status goes */
+                headSha?: string;
             };
             build?: {
                 digest: string;
@@ -2080,6 +2474,8 @@ export interface components {
                 /** @description the commit CI checked out (GITHUB_SHA, CI_COMMIT_SHA); compare with commit.sha */
                 sha?: string;
             };
+            change?: components["schemas"]["ChangeRef"];
+            cost?: components["schemas"]["Cost"];
             /** Format: date-time */
             startedAt: string;
             /** Format: date-time */
@@ -2153,6 +2549,8 @@ export interface components {
             pullRequest?: {
                 number?: number;
                 url?: string;
+                /** @description the pull request's head commit (runner runs only) */
+                headSha?: string;
             } | null;
             ci?: {
                 provider?: string;
@@ -2173,6 +2571,8 @@ export interface components {
             approval: "none" | "approved" | "rejected";
             /** @description how many screenshot artifacts */
             screenshots?: number;
+            change?: components["schemas"]["ChangeRef"] | null;
+            cost?: components["schemas"]["Cost"] | null;
         };
         RunPage: {
             items: components["schemas"]["RunSummary"][];
@@ -2237,6 +2637,8 @@ export interface components {
             /** @enum {string} */
             decision: "approve" | "reject";
             comment?: string;
+            /** @description qa_lead or admin only, with decision approve, a comment saying why, on the latest decision for its commit (else 409): the services and stages that decided on an earlier commit of the change but will not decide on this one (removed for good) no longer hold it. Audited. */
+            acknowledgeMissing?: boolean;
         };
         Approval: {
             /** Format: uuid */
@@ -2253,6 +2655,8 @@ export interface components {
             role?: components["schemas"]["ProjectRole"];
             /** Format: date-time */
             at: string;
+            /** @description the approval acknowledged missing decisions (ApprovalRequest.acknowledgeMissing) */
+            acknowledgesMissing?: boolean;
         };
         /** @enum {string} */
         NotificationEvent: "run.failed" | "run.attention" | "run.passed" | "approval.recorded";
@@ -2299,6 +2703,199 @@ export interface components {
         AuditPage: {
             items: components["schemas"]["AuditEntry"][];
             nextCursor: string | null;
+        };
+        ChangeRef: {
+            /** @description pr-<n>, mr-<n> or branch-<slug>-<8 hex> (packages/schema/bundle.ts changeIdOf) */
+            id: string;
+            /** @description the change undoes an earlier one */
+            revert?: boolean;
+        };
+        /** @description what producing the evidence cost, when an agent did the work; at least one of usd or tokens */
+        Cost: {
+            usd?: number;
+            inputTokens?: number;
+            outputTokens?: number;
+            agent?: string;
+        };
+        ChangeSummary: {
+            id: string;
+            /** @description the latest run's title */
+            title: string;
+            pullRequest?: {
+                number?: number;
+                url?: string;
+                headSha?: string;
+            } | null;
+            branch?: string | null;
+            /**
+             * @description the rule on GET /projects/{slug}/changes
+             * @enum {string}
+             */
+            state: "open" | "accepted" | "rejected";
+            /** Format: date-time */
+            firstRunAt: string;
+            /** Format: date-time */
+            lastRunAt: string;
+            /**
+             * Format: date-time
+             * @description when the change last became accepted, replaying its history (every decision arrival and every sign-off on its head's decisions, in time order): the arrival of the decision that passed it, or the sign-off that cleared it. A later redundant approval or a later passing re-run never moves it. Null unless accepted
+             */
+            acceptedAt?: string | null;
+            runs: number;
+            /** @description within one group of gate or decision runs (same kind, service and stage), a run failed or needed a person and a later run of that group is on a different commit (the code changed in response). A re-run on the same commit, a problem in one service and a pass in another, or one approved decision is not rework */
+            reworked: boolean;
+            revert: boolean;
+            /** @description every run of the change is a manual result; such a change is listed but not counted in the KPIs */
+            manualOnly: boolean;
+            /** @description summed time from a run needing a person to its first sign-off; 0 when nobody was needed; null while open */
+            humanReviewHours?: number | null;
+            /** @description summed cost.usd of its runs; null when none reported one */
+            costUsd?: number | null;
+        };
+        ChangePage: {
+            items: components["schemas"]["ChangeSummary"][];
+            nextCursor: string | null;
+        };
+        ChangeDetail: components["schemas"]["ChangeSummary"] & {
+            /** @description every run of the change */
+            timeline: components["schemas"]["RunSummary"][];
+            incidents?: components["schemas"]["Incident"][];
+            /** @description the change's current head and how each expected decision group stands on it (the shared rule of decisions.ts); null when the change has no decision yet */
+            head?: {
+                sha: string;
+                groups: {
+                    service: string | null;
+                    stage: string;
+                    /**
+                     * @description missing: decided on an earlier commit of the change but not yet on this head
+                     * @enum {string}
+                     */
+                    state: "clear" | "waiting" | "blocked" | "missing";
+                    /**
+                     * Format: uuid
+                     * @description the group's latest decision on the head
+                     */
+                    runId?: string | null;
+                    /** @description one plain sentence */
+                    reason?: string;
+                }[];
+                /** @description true when only missing groups block and the head's latest decision can take an acknowledgeMissing approval */
+                acknowledgeable?: boolean;
+            } | null;
+        };
+        Kpis: {
+            days: number;
+            /** @description changes whose first run is in the window */
+            changes: number;
+            /** @description KPI 1: accepted changes */
+            accepted: number;
+            acceptanceRate: number | null;
+            /** @description KPI 2: human review time per accepted change */
+            humanReview: {
+                medianHours: number | null;
+                /** @description share of accepted changes no person had to look at */
+                unattendedShare: number | null;
+            };
+            /** @description KPI 3: share of accepted changes that were reworked */
+            reworkRate: number | null;
+            /** @description KPI 4a: reverting changes in the window */
+            reverts: number;
+            /** @description accepted reverts / accepted changes (at most 1) */
+            revertRate: number | null;
+            /** @description KPI 4b: incidents detected in the window */
+            escapedDefects: number;
+            /** @description KPI 5: compute and token cost per accepted change */
+            cost: {
+                /** @description summed costUsd of the window's changes */
+                totalUsd: number;
+                /** @description over accepted changes that reported a cost */
+                perAcceptedChangeUsd: number | null;
+                /** @description changes with at least one run reporting cost.usd */
+                measuredChanges: number;
+            };
+            weekly: {
+                /**
+                 * Format: date
+                 * @description Monday (UTC)
+                 */
+                weekStart: string;
+                changes: number;
+                accepted: number;
+                /** @description accepted changes that were reworked (the numerator of reworkRate) */
+                reworked: number;
+                reverts: number;
+                escapedDefects: number;
+                costUsd: number;
+            }[];
+        };
+        IncidentInput: {
+            title: string;
+            /** @enum {string} */
+            severity: "critical" | "high" | "medium" | "low";
+            /** Format: date-time */
+            detectedAt: string;
+            description?: string;
+            /**
+             * Format: uri
+             * @description http(s) only: the ticket or postmortem
+             */
+            link?: string;
+            /** @description the change that introduced it */
+            changeId?: string;
+            service?: string;
+        };
+        Incident: components["schemas"]["IncidentInput"] & {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            status: "open" | "resolved";
+            regressionTest?: string | null;
+            reportedBy: {
+                /** Format: uuid */
+                id: string;
+                name: string;
+            };
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            resolvedAt?: string | null;
+        };
+        IncidentPage: {
+            items: components["schemas"]["Incident"][];
+            nextCursor: string | null;
+        };
+        GithubIntegrationInput: {
+            /** @description owner/name */
+            repo: string;
+            /** @description a fine-grained token with "Commit statuses: write" on that repository only */
+            token: string;
+        };
+        /**
+         * @description The commit status `vgate/sign-off` on a pull request's head commit (keyed on `pullRequest.headSha`: a decision
+         *     without it counts for its change but sets no status; two pull requests with the same head share one status)
+         *     is computed when it is sent, from every decision run for that commit, by the rule a change's state follows.
+         *     Runs are grouped by (service, stage); each group stands for its latest decision in completion order (seq) and
+         *     that run's latest sign-off: failed or rejected is `failure`; passed, or approved after it needed a person
+         *     (`attention` or `neutral`), is `success`; else `pending`. A rejection holds the group at `failure` ("Rejected in
+         *     vgate by <name>; sign off the new run") until a newer decision of the group is approved or the rejected run
+         *     itself is approved again; a pass on its own does not lift it, and approving a failed run never does. Every
+         *     (service, stage) that decided on any commit of the same change or pull request is expected: one that has not
+         *     decided on this commit is `pending` ("Waiting for <group> on this commit") unless a qa_lead or admin
+         *     acknowledged it (ApprovalRequest.acknowledgeMissing). Groups combine: any `failure` fails; else any `pending`
+         *     is pending; else `success`; the description names the blocking group. Signers' names appear in descriptions,
+         *     visible to everyone who can read the repository. Deliveries run under a per-commit lock, are retried with
+         *     backoff for about a day (a new event restarts the attempts), and are given up at once when GitHub reports the
+         *     repository moved (301/307).
+         */
+        GithubIntegration: {
+            configured: boolean;
+            repo?: string | null;
+            /** @description always vgate/sign-off */
+            statusContext: string;
+            /** Format: date-time */
+            lastDeliveredAt?: string | null;
+            /** @description the last delivery failure, as GitHub answered (no token), or "repository moved or renamed: <location>" */
+            lastError?: string | null;
         };
         Stats: {
             days: number;
@@ -2356,6 +2953,7 @@ export interface components {
         RunId: string;
         BundleId: string;
         Sha256: string;
+        ChangeId: string;
         Cursor: string;
         Limit: number;
     };

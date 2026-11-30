@@ -38,8 +38,15 @@ function wrap(runner: { unsafe(text: string, params?: unknown[]): Promise<unknow
   };
 }
 
-export function createPool(url: string, max = 20): Db {
-  const sql = new SQL({ url, max, idleTimeout: 30 });
+export function createPool(url: string, max = 20, applicationName = 'vgate-server'): Db {
+  // No JIT: these are short OLTP queries, and the planner's (over)estimate for the change aggregates would otherwise
+  // spend seconds compiling a query that runs in milliseconds. The application name tells pools apart in pg_stat_activity.
+  const sql = new SQL({
+    url,
+    max,
+    idleTimeout: 30,
+    connection: { jit: 'off', application_name: applicationName },
+  });
   return { sql, query: wrap(sql), end: () => sql.close() };
 }
 
@@ -54,7 +61,14 @@ export function isUniqueViolation(error: unknown): boolean {
 }
 
 /** Advisory lock keys: one place, so two features never share one by accident. */
-export const LOCKS = { migrations: 7_461_001, audit: 7_461_002, blobGc: 7_461_003, setup: 7_461_004 } as const;
+export const LOCKS = {
+  migrations: 7_461_001,
+  audit: 7_461_002,
+  blobGc: 7_461_003,
+  setup: 7_461_004,
+  /** With hashtext(project || ':' || sha) as the second key: one GitHub status delivery per commit at a time. */
+  githubStatus: 7_461_005,
+} as const;
 
 export async function migrationFiles(dir: string): Promise<string[]> {
   return (await readdir(dir)).filter((name) => /^\d{4}_[a-z0-9_]+\.sql$/.test(name)).sort();

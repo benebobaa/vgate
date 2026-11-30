@@ -4,7 +4,7 @@ import { connect, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { afterAll as after, beforeAll as before, describe, test } from 'bun:test';
 import { SQL } from 'bun';
-import { collectGarbage } from '../src/bundles.ts';
+import { collectGarbage, receiveBlob } from '../src/bundles.ts';
 import { loadConfig } from '../src/config.ts';
 import { hashPassword, needsRehash, PASSWORD_SLOTS } from '../src/crypto.ts';
 import { AsyncSemaphore } from '../src/limits.ts';
@@ -39,9 +39,15 @@ async function slowBody(
   await new Promise((resolve) => socket.once('connect', resolve));
   let data = '';
   const reply = new Promise<string>((resolve) => {
-    socket.on('data', (chunk) => (data += chunk.toString()));
+    socket.on('data', (chunk) => {
+      data += chunk.toString();
+      // A complete response (headers and its JSON body) is enough: keep-alive may leave the socket open.
+      if (/^HTTP\/1\.1 \d{3}[\s\S]*\r\n\r\n[\s\S]*\}$/.test(data)) resolve(data);
+    });
     socket.on('close', () => resolve(data));
     socket.on('error', () => resolve(data));
+    // Never hang the suite: whatever arrived by then is the answer (and an empty one fails the assertions).
+    setTimeout(() => resolve(data), 15_000);
   });
   socket.write(
     `POST ${path} HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: ${forwardedFor}\r\nContent-Type: application/json\r\n` +
@@ -220,6 +226,77 @@ describe('3: garbage collection never leaves a row without its object', () => {
     assert.equal((await w.server.sql.query('SELECT 1 FROM blob_tombstones WHERE sha256 = $1', [sha])).rows.length, 0);
     await collectGarbage(w.server.deps.storage, w.server.dbUrl);
     assert.equal(await w.server.deps.storage.exists(blobKey(sha)), true);
+    assertStatus(await anon.post(`/bundles/${m.id}/complete`), 200);
+  });
+
+  test('a receipt whose blob the collector removed counts as missing: re-sent, uploaded again, completed', async () => {
+    // formal/BundleProtocol.tla, NoStuckReceipt: the collector's marking snapshot can predate a bundle, so an upload
+    // receipts a blob whose row the collector then deletes. Before, that bundle was stuck (422) until it expired.
+    const bytes = Buffer.from(`stale receipt ${Math.random()}`);
+    const sha = sha256(bytes);
+    const m = manifest('shop', [artifact('s.txt', bytes, 'text/plain', 'log')]);
+    const anon = new Client(w.server.url);
+    const envelope = signManifest(m, runner);
+    assertStatus(await anon.pushBundle(envelope, runner), 201);
+    assertStatus(await anon.request('PUT', `/bundles/${m.id}/blobs/${sha}`, { body: bytes }), 204);
+    // What the collector's pass did after the receipt: row and object gone.
+    await w.server.sql.query('DELETE FROM blobs WHERE sha256 = $1', [sha]);
+    await w.server.deps.storage.delete(blobKey(sha));
+    assertStatus(await anon.post(`/bundles/${m.id}/complete`), 409);
+    const resent = await anon.pushBundle(envelope, runner);
+    assertStatus(resent, 200);
+    assert.deepEqual(resent.body.missing, [sha]);
+    const receipt = await w.server.sql.query('SELECT received_at FROM bundle_blobs WHERE bundle_id = $1', [m.id]);
+    assert.equal(receipt.rows[0].received_at, null);
+    assertStatus(await anon.request('PUT', `/bundles/${m.id}/blobs/${sha}`, { body: bytes }), 204);
+    assertStatus(await anon.post(`/bundles/${m.id}/complete`), 200);
+  });
+
+  test('a receipt lands only on a bundle of the project the upload started for', async () => {
+    // A bundle expires while an upload to it is in flight, and another project creates a bundle with the same id:
+    // the finishing upload must not prove the hash for that project.
+    const bytes = Buffer.from(`reused id ${Math.random()}`);
+    const sha = sha256(bytes);
+    const files = [artifact('r.txt', bytes, 'text/plain', 'log')];
+    const m = manifest('shop', files);
+    const anon = new Client(w.server.url);
+    assertStatus(await anon.pushBundle(signManifest(m, runner), runner), 201);
+    const shop = (await w.server.sql.query(`SELECT id FROM projects WHERE slug = 'shop'`)).rows[0].id as string;
+    await w.server.sql.query('DELETE FROM bundles WHERE id = $1', [m.id]); // expired by the collector
+    assertStatus(await w.admin.post('/projects', { slug: 'reuse', name: 'Reuse' }), 201);
+    const other = await enrollRunner(w, 'reuse', 'other-runner');
+    const theirs = manifest('reuse', files, { id: m.id });
+    assertStatus(await anon.pushBundle(signManifest(theirs, other), other), 201);
+    // The shop upload that started before the expiry finishes now.
+    await receiveBlob(w.server.deps.db, w.server.deps.storage, m.id, shop, sha, bytes.length, new Response(bytes).body);
+    const receipt = await w.server.sql.query('SELECT received_at FROM bundle_blobs WHERE bundle_id = $1', [m.id]);
+    assert.equal(receipt.rows[0].received_at, null);
+    const complete = await anon.post(`/bundles/${m.id}/complete`);
+    assertStatus(complete, 409);
+  });
+
+  test('an object gone by the time its row is written is never recorded: 503, then a retry stores it', async () => {
+    // formal/BundleProtocol.tla: the pin is one row per hash, so another upload's second transaction can end it and the
+    // collector can delete the object between putFile and the row. Simulated: the object vanishes right after putFile.
+    const bytes = Buffer.from(`vanishing ${Math.random()}`);
+    const sha = sha256(bytes);
+    const m = manifest('shop', [artifact('v.txt', bytes, 'text/plain', 'log')]);
+    const anon = new Client(w.server.url);
+    assertStatus(await anon.pushBundle(signManifest(m, runner), runner), 201);
+    const storage = w.server.deps.storage;
+    const realPut = storage.putFile.bind(storage);
+    storage.putFile = async (key, temp, size) => {
+      await realPut(key, temp, size);
+      await storage.delete(key);
+    };
+    try {
+      assertStatus(await anon.request('PUT', `/bundles/${m.id}/blobs/${sha}`, { body: bytes }), 503);
+    } finally {
+      storage.putFile = realPut;
+    }
+    assert.equal((await w.server.sql.query('SELECT 1 FROM blobs WHERE sha256 = $1', [sha])).rows.length, 0);
+    assertStatus(await anon.request('PUT', `/bundles/${m.id}/blobs/${sha}`, { body: bytes }), 204);
+    assert.equal(await storage.exists(blobKey(sha)), true);
     assertStatus(await anon.post(`/bundles/${m.id}/complete`), 200);
   });
 

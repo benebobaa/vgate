@@ -9,10 +9,18 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
-import type { Me, RunDetail, SetupState } from '../src/api/types.ts';
+import type { ChangeDetail, GithubIntegration, Kpis, Me, RunDetail, SetupState, Stats } from '../src/api/types.ts';
 import { shopScreenshot } from '../e2e/support/png.ts';
-import { gateEvidence, SCREENSHOTS } from './support/evidence.ts';
-import { readState, vgate, webhookReceiver, type Delivery } from './support/stack.ts';
+import {
+  decisionEvidence,
+  FIX_SHA,
+  fixedGateEvidence,
+  gateEvidence,
+  MERGE_SHA,
+  pullRequestEnv,
+  SCREENSHOTS,
+} from './support/evidence.ts';
+import { githubRequests, readState, vgate, webhookReceiver, type Delivery } from './support/stack.ts';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -21,6 +29,7 @@ const ADMIN = { name: 'Rina Wijaya', email: 'rina@tokokopi.example' };
 const STAKEHOLDER = { name: 'Budi Santoso', email: 'budi@tokokopi.example' };
 const ENGINEER = { name: 'Agus Pratama', email: 'agus@tokokopi.example' };
 const SLUG = 'toko-kopi';
+const GITHUB_TOKEN = 'github_pat_11E2EFAKE0123456789abcdefghij';
 
 const state = readState();
 const home = join(state.tmp, 'runner-home');
@@ -156,6 +165,19 @@ test('a webhook rule points at a local receiver; its secret is shown once', asyn
   await expect(admin.locator('.rule', { hasText: receiver.url })).toContainText('Signed');
 });
 
+test('GitHub sign-off status is connected with a write-only token', async () => {
+  await admin.goto(`/p/${SLUG}/settings/integrations`);
+  await expect(admin.getByText('Not connected')).toBeVisible();
+  await admin.getByLabel('Repository').fill('toko-kopi/shop');
+  await admin.getByLabel('Fine-grained token').fill(GITHUB_TOKEN);
+  await admin.getByRole('button', { name: 'Connect' }).click();
+  await expect(admin.getByText('Connected to toko-kopi/shop')).toBeVisible();
+  await expect(admin.getByLabel('Fine-grained token')).toHaveValue('');
+  const github = await get<GithubIntegration>(admin, `/api/v1/projects/${SLUG}/integrations/github`);
+  expect(github).toMatchObject({ configured: true, repo: 'toko-kopi/shop', statusContext: 'vgate/sign-off' });
+  expect(JSON.stringify(github)).not.toContain(GITHUB_TOKEN);
+});
+
 test('a runner is enrolled with the real CLI using a token issued in the UI', async () => {
   await admin.goto(`/p/${SLUG}/settings/runners`);
   await admin.getByRole('button', { name: 'Issue an enrolment token' }).click();
@@ -201,7 +223,29 @@ test('the real CLI pushes signed gate evidence; the run shows its screenshots an
   const project = join(state.tmp, 'project');
   const { sha } = gateEvidence(project);
   gateSha = sha;
-  const pushed = vgate(['push', '--root', project, '--project', SLUG, '--stage', 'uat'], home);
+  void sha;
+  // Pushed from pull request #77's CI job, with what the agent's work cost.
+  const pushed = vgate(
+    [
+      'push',
+      '--root',
+      project,
+      '--project',
+      SLUG,
+      '--stage',
+      'uat',
+      '--cost-usd',
+      '0.42',
+      '--cost-input-tokens',
+      '120000',
+      '--cost-output-tokens',
+      '9000',
+      '--cost-agent',
+      'claude-code',
+    ],
+    home,
+    pullRequestEnv(gateSha, state.tmp),
+  );
   expect(pushed.code, `${pushed.stdout}\n${pushed.stderr}`).toBe(0);
   expect(pushed.json?.ok).toBe(true);
 
@@ -314,20 +358,126 @@ test('the engineer uploads a manual result and cannot approve it; the stakeholde
   expect(run.signature.verified).toBe(false);
 });
 
+test('the change: fixed with new code, a merge decision needs a person; its approval accepts it and tells GitHub', async () => {
+  // The fix lands as a new commit on pull request #77: the same gate passes there, then the merge decision.
+  const fixed = join(state.tmp, 'project-fixed');
+  fixedGateEvidence(fixed);
+  const regate = vgate(
+    ['push', '--root', fixed, '--project', SLUG, '--stage', 'uat'],
+    home,
+    pullRequestEnv(FIX_SHA, state.tmp),
+  );
+  expect(regate.code, `${regate.stdout}\n${regate.stderr}`).toBe(0);
+  const project = join(state.tmp, 'project-decision');
+  decisionEvidence(project, FIX_SHA);
+  const pushed = vgate(
+    ['push', '--root', project, '--project', SLUG, '--stage', 'uat'],
+    home,
+    pullRequestEnv(FIX_SHA, state.tmp),
+  );
+  expect(pushed.code, `${pushed.stdout}\n${pushed.stderr}`).toBe(0);
+
+  // GitHub hears "pending" for the head commit while a person must look.
+  // Statuses go to the pull request's head commit (from the event file), never to the synthetic merge commit.
+  const statuses = () => githubRequests(state).filter((r) => r.path === `/repos/toko-kopi/shop/statuses/${FIX_SHA}`);
+  await expect.poll(() => statuses().map((r) => r.body.state), { timeout: 20_000 }).toContain('pending');
+  const pending = statuses().find((r) => r.body.state === 'pending');
+  expect(pending).toMatchObject({ method: 'POST', authorization: `Bearer ${GITHUB_TOKEN}` });
+  expect(pending?.body.context).toBe('vgate/sign-off');
+
+  // The change page tells the whole story: the failed gate, then the decision, oldest first.
+  await stakeholder.goto(`/p/${SLUG}/changes`);
+  const row = stakeholder.locator('.change', { hasText: 'PR #77' });
+  await expect(row).toContainText('Open');
+  await expect(row).toContainText('3 runs');
+  await expect(row).toContainText('$0.42');
+  await row.locator('.change__title').click();
+  await expect(stakeholder).toHaveURL(/\/changes\/pr-77$/);
+  const items = stakeholder.locator('.timeline__item');
+  await expect(items).toHaveCount(3);
+  await expect(items.nth(0)).toContainText('gate storefront/uat');
+  await expect(items.nth(0)).toContainText('Failed');
+  await expect(items.nth(1)).toContainText('Passed');
+  await expect(items.nth(1)).toContainText(FIX_SHA.slice(0, 7));
+  await expect(items.nth(2)).toContainText('Needs a person');
+  await expectAccessible(stakeholder);
+
+  // The stakeholder approves the decision: the change is accepted, reworked (its gate failed first), and GitHub hears success.
+  await items.nth(2).locator('.timeline__title').click();
+  await stakeholder.getByRole('radio', { name: 'Approve' }).click();
+  await stakeholder.getByLabel(/Comment/).fill('Retry policy reviewed with the payments team.');
+  await stakeholder.getByRole('button', { name: 'Approve this run' }).click();
+  await expect(stakeholder.locator('.history')).toContainText(`${STAKEHOLDER.name} approved`);
+  await expect.poll(() => statuses().map((r) => r.body.state), { timeout: 20_000 }).toContain('success');
+  const change = await get<ChangeDetail>(stakeholder, `/api/v1/projects/${SLUG}/changes/pr-77`);
+  // Reworked: the gate failed, and the same gate ran again on a different commit.
+  expect(change).toMatchObject({
+    state: 'accepted',
+    reworked: true,
+    revert: false,
+    runs: 3,
+    costUsd: 0.42,
+    manualOnly: false,
+  });
+  expect(change.timeline.map((r) => r.kind)).toEqual(['gate', 'gate', 'decision']);
+  await expect
+    .poll(
+      async () => (await get<GithubIntegration>(admin, `/api/v1/projects/${SLUG}/integrations/github`)).lastDeliveredAt,
+    )
+    .toBeTruthy();
+  expect(githubRequests(state).filter((r) => r.path.includes(MERGE_SHA))).toEqual([]);
+  expect(githubRequests(state).every((r) => r.path === `/repos/toko-kopi/shop/statuses/${FIX_SHA}`)).toBe(true);
+  // The run records the head commit it was about.
+  const decision = change.timeline.find((r) => r.kind === 'decision');
+  expect(decision?.pullRequest?.headSha).toBe(FIX_SHA);
+});
+
+test('an escaped defect is recorded against the change and shows on it', async () => {
+  await engineer.goto(`/p/${SLUG}/incidents`);
+  await engineer.getByRole('button', { name: 'Record an escaped defect' }).first().click();
+  const dialog = engineer.getByRole('dialog', { name: 'Record an escaped defect' });
+  await dialog.getByLabel('What went wrong').fill('Saved card charged twice on retry');
+  await dialog.getByLabel('Severity').selectOption('critical');
+  await dialog.getByLabel(/Change that introduced it/).selectOption({ label: '#77 decision vs origin/main' });
+  await dialog.getByLabel(/Service/).fill('storefront');
+  await dialog.getByLabel(/Ticket or postmortem/).fill('https://tickets.tokokopi.example/SHOP-611');
+  await dialog.getByRole('button', { name: 'Record an escaped defect' }).click();
+  const item = engineer.locator('.incident', { hasText: 'Saved card charged twice on retry' });
+  await expect(item).toContainText('Critical');
+  await expect(item).toContainText('tickets.tokokopi.example');
+  await item.getByLabel(/Regression test/).fill('[INC-1] a retried saved-card payment charges once');
+  await item.getByRole('button', { name: 'Save test' }).click();
+  await expect(engineer.getByText('Regression test saved.')).toBeVisible();
+  await expectAccessible(engineer);
+  await engineer.goto(`/p/${SLUG}/changes/pr-77`);
+  await expect(engineer.getByText('Saved card charged twice on retry')).toBeVisible();
+});
+
 test('the overview counts it all; the runs filter finds the manual result', async () => {
   await admin.goto(`/p/${SLUG}`);
   const kpi = (label: string) =>
     admin.locator('.kpi').filter({ has: admin.locator('.kpi__label', { hasText: new RegExp(`^${label}$`) }) });
-  await expect(kpi('Runs').locator('.kpi__value')).toHaveText('2');
-  await expect(kpi('Awaiting sign-off').locator('.kpi__value')).toHaveText('0');
-  await expect(admin.locator('.kpi--manual .kpi__value')).toHaveText('50%');
+  // Runs: the failed gate, the fixed gate, the decision and the manual result.
+  await expect(kpi('Runs').locator('.kpi__value')).toHaveText('4');
+  const stats = await get<Stats>(admin, `/api/v1/projects/${SLUG}/stats?days=30`);
+  await expect(kpi('Awaiting sign-off').locator('.kpi__value')).toHaveText(String(stats.signOff.pending));
+  await expect(admin.locator('.kpi--manual .kpi__value')).toHaveText('25%');
+  // The five change KPIs, from the server's own counting.
+  await expect(kpi('Accepted changes').locator('.kpi__value')).toHaveText('1');
+  await expect(kpi('Rework rate').locator('.kpi__value')).toHaveText('100%');
+  await expect(kpi('Reverts and escaped defects').locator('.kpi__value')).toHaveText('0 / 1');
+  await expect(kpi('Cost per accepted change').locator('.kpi__value')).toHaveText('$0.42');
+  const kpis = await get<Kpis>(admin, `/api/v1/projects/${SLUG}/kpis?days=30`);
+  expect(kpis).toMatchObject({ accepted: 1, reworkRate: 1, reverts: 0, escapedDefects: 1 });
+  expect(kpis.cost).toMatchObject({ measuredChanges: 1, perAcceptedChangeUsd: 0.42 });
+  await expect(admin.getByRole('heading', { name: 'Changes per week' })).toBeVisible();
   await expectAccessible(admin);
   await admin.screenshot({ path: test.info().outputPath('real-overview.png'), fullPage: true });
   await admin.goto(`/p/${SLUG}/runs?origin=manual`);
   await expect(admin.locator('.run-row')).toHaveCount(1);
   await expect(admin.locator('.run-row')).toContainText('Checkout with QRIS on Android');
   await admin.goto(`/p/${SLUG}/runs?approval=approved`);
-  await expect(admin.locator('.run-row')).toHaveCount(2);
+  await expect(admin.locator('.run-row')).toHaveCount(3);
   await admin.goto(`/p/${SLUG}/runs`);
   await admin.getByLabel('Commit').fill(gateSha.slice(0, 7));
   await expect(admin).toHaveURL(new RegExp(`commit=${gateSha.slice(0, 7)}`));
@@ -410,6 +560,66 @@ test("the admin resets the engineer's password: their session ends and they choo
   await engineer.getByLabel('Repeat the new password').fill('agus-new-own-password-1');
   await engineer.getByRole('button', { name: 'Save and continue' }).click();
   await expect(engineer).toHaveURL(new RegExp(`/p/${SLUG}$`));
+});
+
+test('a two-service change waits for the service missing on its new head until a QA lead acknowledges it', async () => {
+  const OLD = '88aa'.repeat(10);
+  const NEW = '88bb'.repeat(10);
+  const pr = { number: 88, branch: 'feat/split-refunds' };
+  const push = (name: string, sha: string, service: string) => {
+    const dir = join(state.tmp, name);
+    decisionEvidence(dir, sha, { service, decision: 'merge' });
+    const result = vgate(
+      ['push', '--root', dir, '--project', SLUG, '--stage', 'pr'],
+      home,
+      pullRequestEnv(sha, state.tmp, pr),
+    );
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+  };
+  // Both services decided on the first commit; after a new commit only payments decided again.
+  push('pr88-orders-old', OLD, 'orders');
+  push('pr88-payments-old', OLD, 'payments');
+  push('pr88-payments-new', NEW, 'payments');
+
+  const onNew = () => githubRequests(state).filter((r) => r.path === `/repos/toko-kopi/shop/statuses/${NEW}`);
+  await expect.poll(() => onNew().at(-1)?.body.state, { timeout: 20_000 }).toBe('pending');
+  expect(onNew().at(-1)?.body.description).toMatch(/orders/);
+
+  // The engineer becomes the project's QA lead.
+  await admin.goto(`/p/${SLUG}/settings/members`);
+  await admin.getByLabel(`Role: ${ENGINEER.name}`).selectOption('qa_lead');
+  await expect(admin.getByText('Role changed.')).toBeVisible();
+
+  await engineer.goto(`/p/${SLUG}/changes/pr-88`);
+  await expect(engineer.locator('.change-head')).toContainText('Open');
+  const head = engineer.locator('section', {
+    has: engineer.getByRole('heading', { name: 'Decisions on the current commit' }),
+  });
+  await expect(head).toContainText(NEW.slice(0, 7));
+  await expect(head.locator('.head-group', { hasText: 'orders' })).toContainText('Missing on this commit');
+  await expect(head.locator('.head-group', { hasText: 'payments' })).toContainText('Clear');
+  await expectAccessible(engineer);
+  await head.getByRole('button', { name: 'Acknowledge missing services' }).click();
+  const dialog = engineer.getByRole('dialog', { name: 'Acknowledge missing services' });
+  await dialog
+    .getByLabel(/Why they will not decide again/)
+    .fill('Refunds moved into payments; orders no longer decides on this pull request.');
+  await dialog.getByRole('button', { name: 'Acknowledge and approve' }).click();
+  await expect(engineer.getByText('Missing services acknowledged.')).toBeVisible();
+  await expect(engineer.locator('.change-head')).toContainText('Accepted');
+  await expect(head.locator('.head-group', { hasText: 'orders' })).toHaveCount(0);
+
+  await expect.poll(() => onNew().at(-1)?.body.state, { timeout: 20_000 }).toBe('success');
+  const change = await get<ChangeDetail>(engineer, `/api/v1/projects/${SLUG}/changes/pr-88`);
+  expect(change.state).toBe('accepted');
+
+  // The trail: the approval on the head's latest decision says it acknowledged the missing services, and why.
+  await head
+    .locator('.head-group', { hasText: 'payments' })
+    .getByRole('link', { name: /Open the decision/ })
+    .click();
+  await expect(engineer.locator('.history')).toContainText('Acknowledged missing services');
+  await expect(engineer.locator('.history')).toContainText('Refunds moved into payments');
 });
 
 test('the server log has no errors', () => {

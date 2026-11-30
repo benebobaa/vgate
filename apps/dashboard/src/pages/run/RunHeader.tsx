@@ -2,7 +2,10 @@ import type { RunDetail } from '../../api/types.ts';
 import { Chip, OriginBadge, ToneBadge } from '../../components/Badges.tsx';
 import { Icon } from '../../components/Icon.tsx';
 import { Mono, RelativeTime } from '../../components/ui.tsx';
+import { Link } from 'react-router';
 import { useI18n } from '../../i18n/index.tsx';
+import { INTL_TAG } from '../../i18n/locale.ts';
+import { usd } from '../../lib/kpis.ts';
 import { shortSha } from '../../lib/format.ts';
 import { TONE_ICON } from '../../lib/outcome.ts';
 
@@ -23,7 +26,7 @@ export function commitMismatch(run: Pick<RunDetail, 'commit' | 'ci'>): { evidenc
 /** Verdict words the outcome badge already says. */
 const PLAIN_VERDICTS = ['pass', 'passed', 'fail', 'failed'];
 
-function safeHttpUrl(url: string | undefined | null): string | undefined {
+export function safeHttpUrl(url: string | undefined | null): string | undefined {
   if (!url) return undefined;
   try {
     const parsed = new URL(url);
@@ -37,7 +40,7 @@ function safeHttpUrl(url: string | undefined | null): string | undefined {
  * A link taken from the manifest (pull request, CI run). Whoever pushed the evidence chose it, so the destination's
  * host is always shown next to the text: a person sees where it goes before following it.
  */
-function ExternalLink({ href, children }: { href: string | undefined; children: React.ReactNode }) {
+export function ExternalLink({ href, children }: { href: string | undefined; children: React.ReactNode }) {
   const { t } = useI18n();
   if (!href) return <>{children}</>;
   return (
@@ -62,7 +65,7 @@ function ExternalLink({ href, children }: { href: string | undefined; children: 
  * (a signing runner, a revoked one, or a person by hand).
  */
 export function RunHeader({ run }: { run: RunDetail }) {
-  const { t, fmt } = useI18n();
+  const { t, fmt, locale } = useI18n();
   const mismatch = commitMismatch(run);
   const tone = run.outcome;
   const duration = new Date(run.finishedAt).getTime() - new Date(run.startedAt).getTime();
@@ -170,6 +173,31 @@ export function RunHeader({ run }: { run: RunDetail }) {
           <div>
             <dt>{t.run.duration}</dt>
             <dd>{fmt.duration(duration)}</dd>
+          </div>
+        )}
+        {run.change?.id && (
+          <div>
+            <dt>{t.run.change}</dt>
+            <dd className="facts__wrap">
+              <Link className="link" to={`/p/${run.project}/changes/${encodeURIComponent(run.change.id)}`}>
+                {run.change.id}
+              </Link>
+              {run.change.revert && <span className="muted"> ({t.changes.revert})</span>}
+            </dd>
+          </div>
+        )}
+        {run.cost && (run.cost.usd !== undefined || run.cost.inputTokens !== undefined) && (
+          <div>
+            <dt>{t.run.cost}</dt>
+            <dd className="facts__wrap">
+              {run.cost.usd !== undefined && usd(INTL_TAG[locale], run.cost.usd)}
+              {run.cost.inputTokens !== undefined && (
+                <span className="facts__sub">
+                  {t.run.tokens(fmt.number(run.cost.inputTokens), fmt.number(run.cost.outputTokens ?? 0))}
+                </span>
+              )}
+              {run.cost.agent && <span className="facts__sub">{t.run.costBy(run.cost.agent)}</span>}
+            </dd>
           </div>
         )}
         {run.build?.digest && (

@@ -7,7 +7,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
-import type { ProjectConfig } from '../framework/project.ts';
+import { PROJECT_FILE, type ProjectConfig } from '../framework/project.ts';
 import { VgateMcpServer, createDefaultTools, runAgent } from '../packages/adapters/index.ts';
 import {
   GUARDRAILS_FILE,
@@ -37,11 +37,13 @@ import { runBlindedEval, type EvalSpec } from '../packages/playbooks/index.ts';
 import {
   checkRebaseCeiling,
   computeSemanticPatchId,
+  coveredContent,
   maintainFeatureMap,
   parseTlaStates,
   planContiguousLanding,
   renderStatechart,
   runAlternatingBenchmark,
+  rewriteSyncHashes,
   runFormalChecks,
   writeSignedOrPlainJson,
   type StackedPr,
@@ -311,7 +313,7 @@ export function maintainCommand(project: ProjectConfig, serviceFlag: string | un
   };
 }
 
-export function formalCommand(project: ProjectConfig, verifyMutation: boolean): Result {
+export function formalCommand(project: ProjectConfig, verifyMutation: boolean, resync = false): Result {
   const specs = project.formal ?? [];
   if (specs.length === 0) {
     return {
@@ -323,9 +325,10 @@ export function formalCommand(project: ProjectConfig, verifyMutation: boolean): 
       next: [],
     };
   }
-  const report = runFormalChecks(project.root, specs, { verifyMutation });
+  const report = runFormalChecks(project.root, specs, { verifyMutation: verifyMutation || resync });
   mkdirSync(project.reportsDir, { recursive: true });
   writeFileSync(join(project.reportsDir, 'formal.json'), `${JSON.stringify(report, null, 2)}\n`);
+  if (resync) return resyncFormal(project, specs, report);
   return {
     command: 'formal',
     ok: report.ok,
@@ -339,6 +342,66 @@ export function formalCommand(project: ProjectConfig, verifyMutation: boolean): 
       (r) =>
         `${r.ok ? 'PASS' : 'FAIL'}  ${r.id} (${r.engine})  stale=${String(r.stale)}${r.mutationProven !== undefined ? `  mutationProven=${String(r.mutationProven)}` : ''}  ${r.detail}`,
     ),
+  };
+}
+
+/**
+ * `formal --resync`: records that each model was re-read against its covered files as they are now, by writing their
+ * content hash as `syncHash`. Refused unless every engine check passes and every spec's scratch mutation is proven
+ * (a spec without one cannot show its check is not vacuous). Only the `syncHash` values in vgate.yaml change.
+ */
+function resyncFormal(
+  project: ProjectConfig,
+  specs: NonNullable<ProjectConfig['formal']>,
+  report: ReturnType<typeof runFormalChecks>,
+): Result {
+  const refused = report.results
+    .map((r) => {
+      const spec = specs.find((s) => s.id === r.id);
+      if (!r.engineOk) return `${r.id}: the ${r.engine} check fails (${r.detail})`;
+      if (!spec?.scratchMutation) return `${r.id}: no scratchMutation, so nothing shows the check can fail`;
+      if (r.mutationProven !== true) return `${r.id}: the scratch mutation was not proven (${r.detail})`;
+      return null;
+    })
+    .filter((reason): reason is string => reason !== null);
+  if (refused.length > 0)
+    return {
+      command: 'formal',
+      ok: false,
+      exitCode: EXIT.failed,
+      summary: `FORMAL RESYNC REFUSED: ${refused.length} of ${specs.length} spec(s) not proven; vgate.yaml unchanged`,
+      data: { ...report, resynced: [] },
+      next: ['fix the model or the code until every check passes and every mutation is proven'],
+      text: refused,
+    };
+  const hashes: Record<string, string> = {};
+  for (const spec of specs) {
+    const now = coveredContent(project.root, spec.coveredFiles);
+    if (now.unmatched.length > 0 || now.unreadable.length > 0)
+      throw new UsageError(
+        `formal spec "${spec.id}": coveredFiles ${[...now.unmatched, ...now.unreadable].join(', ')} match or read no file`,
+      );
+    if (spec.syncHash !== now.hash) hashes[spec.id] = now.hash;
+  }
+  const resynced = Object.keys(hashes);
+  if (resynced.length > 0) {
+    const file = join(project.root, PROJECT_FILE);
+    writeFileSync(file, rewriteSyncHashes(readFileSync(file, 'utf8'), hashes));
+  }
+  return {
+    command: 'formal',
+    ok: true,
+    exitCode: EXIT.ok,
+    summary:
+      resynced.length > 0
+        ? `FORMAL RESYNCED: ${resynced.length} spec(s) bound to their covered files as they are now (${resynced.join(', ')})`
+        : `FORMAL RESYNC: all ${specs.length} spec(s) already match their covered files`,
+    data: { ...report, resynced },
+    next:
+      resynced.length > 0
+        ? ['vgate.yaml is a judge file: commit it so a person reviews the re-sync with the change it covers']
+        : [],
+    text: resynced.map((id) => `RESYNCED  ${id}  ${hashes[id]}`),
   };
 }
 

@@ -2,3 +2,115 @@
 # version follows package.json (a selftest checks it), so a binary built from this tree runs here.
 version: 0.1.1
 servicesDir: services
+
+# Tier-2 formal checks (docs/formal.md): TLA+ models of the platform server's concurrency, checked by TLC in CI with
+# `vgate formal --verify-mutation` (`args` are extra TLC options; entries with the same model and args share one TLC
+# run, and TLC's scratch state goes under reports/). Each scratch mutation puts a historical or found bug back into the
+# model and must make TLC fail. syncHash binds an entry to the contents of its covered files: when they change, the
+# entry is stale until someone re-reads the model against the change and runs `vgate formal --resync`. `vgate guard`
+# treats removing a spec, a covered file, an invariant or a mutation as weakening, and the model files as judge files.
+formal:
+  - id: bundle-proof-per-project
+    syncHash: sha256:c205823700bdf9bf7e9e70736b2c1b3356b0a7e5721072e32b0522bd9c16c2b0
+    engine: tla+
+    specFile: formal/BundleProtocol.tla
+    configFile: formal/BundleProtocol.cfg
+    args: &bundleTlc ['-workers', 'auto', '-metadir', 'reports/tlc/BundleProtocol']
+    coveredFiles: &bundleFiles
+      - apps/server/src/bundles.ts
+      - apps/server/src/routes/bundles.ts
+      - apps/server/src/storage.ts
+      - apps/server/migrations/*.sql
+    invariant: NoCrossProjectProof
+    # Dedup counting global presence in storage as proof of possession (cross-project blob access).
+    scratchMutation:
+      file: formal/BundleProtocol.tla
+      find: 'Proven(b, x) == Received(b, x) \/ x \in RunFiles(owner[b])'
+      replace: 'Proven(b, x) == Received(b, x) \/ x \in RunFiles(owner[b]) \/ x \in blobRows'
+    timeoutMs: 300000
+  - id: bundle-receipt-per-project
+    syncHash: sha256:c205823700bdf9bf7e9e70736b2c1b3356b0a7e5721072e32b0522bd9c16c2b0
+    engine: tla+
+    specFile: formal/BundleProtocol.tla
+    configFile: formal/BundleProtocol.cfg
+    args: *bundleTlc
+    coveredFiles: *bundleFiles
+    invariant: NoCrossProjectProof
+    # A receipt landing on whatever bundle row has the id now: one another project created after the original expired.
+    scratchMutation:
+      file: formal/BundleProtocol.tla
+      find: 'Receipt(b, x, p) == IF x \in Listed(b) /\ owner[b] = p THEN'
+      replace: 'Receipt(b, x, p) == IF x \in Listed(b) THEN'
+    timeoutMs: 300000
+  - id: bundle-gc-commit-order
+    syncHash: sha256:c205823700bdf9bf7e9e70736b2c1b3356b0a7e5721072e32b0522bd9c16c2b0
+    engine: tla+
+    specFile: formal/BundleProtocol.tla
+    configFile: formal/BundleProtocol.cfg
+    args: *bundleTlc
+    coveredFiles: *bundleFiles
+    invariant: NoRowWithoutObject
+    # The collector deleting objects before its row deletion committed (evidence loss on a rollback or a crash).
+    scratchMutation:
+      file: formal/BundleProtocol.tla
+      find: '/\ objects'' = objects \* no object is touched before this transaction commits'
+      replace: '/\ objects'' = objects \ victims'
+    timeoutMs: 300000
+  - id: bundle-upload-object-recheck
+    syncHash: sha256:c205823700bdf9bf7e9e70736b2c1b3356b0a7e5721072e32b0522bd9c16c2b0
+    engine: tla+
+    specFile: formal/BundleProtocol.tla
+    configFile: formal/BundleProtocol.cfg
+    args: *bundleTlc
+    coveredFiles: *bundleFiles
+    invariant: RunsResolvable
+    # receiveBlob's second transaction trusting the shared pin instead of checking the object is still stored.
+    scratchMutation:
+      file: formal/BundleProtocol.tla
+      find: '/\ IF x \in objects \* storage.exists under the lock'
+      replace: '/\ IF TRUE'
+    timeoutMs: 300000
+  - id: bundle-stale-receipt
+    syncHash: sha256:c205823700bdf9bf7e9e70736b2c1b3356b0a7e5721072e32b0522bd9c16c2b0
+    engine: tla+
+    specFile: formal/BundleProtocol.tla
+    configFile: formal/BundleProtocol.cfg
+    args: *bundleTlc
+    coveredFiles: *bundleFiles
+    invariant: NoStuckReceipt
+    # A receipt still counting after the collector removed its blob (the bundle stuck until it expires).
+    scratchMutation:
+      file: formal/BundleProtocol.tla
+      find: 'Received(b, x) == x \in received[b] /\ x \in blobRows'
+      replace: 'Received(b, x) == x \in received[b]'
+    timeoutMs: 300000
+  - id: login-rate-limit-atomic
+    syncHash: sha256:0f0ca76046aaf97fe39032d40a07cfdc6e92266e51bca22c334f7009ba4fc3d9
+    engine: tla+
+    specFile: formal/LoginRateLimit.tla
+    configFile: formal/LoginRateLimit.cfg
+    args: &loginTlc ['-metadir', 'reports/tlc/LoginRateLimit']
+    coveredFiles: &loginFiles
+      - apps/server/src/ratelimit.ts
+      - apps/server/src/routes/auth.ts
+    invariant: FailedChecksBounded
+    # Check-then-act: the count an attempt is judged by was read before parallel attempts incremented it.
+    scratchMutation:
+      file: formal/LoginRateLimit.tla
+      find: '\E n \in {count[window] + 1} :'
+      replace: '\E n \in 1..(count[window] + 1) :'
+    timeoutMs: 120000
+  - id: login-rate-limit-refund-window
+    syncHash: sha256:0f0ca76046aaf97fe39032d40a07cfdc6e92266e51bca22c334f7009ba4fc3d9
+    engine: tla+
+    specFile: formal/LoginRateLimit.tla
+    configFile: formal/LoginRateLimit.cfg
+    args: *loginTlc
+    coveredFiles: *loginFiles
+    invariant: FailedChecksBounded
+    # A refund given to the window current when the sign-in ends, not the one it was counted in.
+    scratchMutation:
+      file: formal/LoginRateLimit.tla
+      find: 'LET w == resWin[a] IN'
+      replace: 'LET w == window IN'
+    timeoutMs: 120000

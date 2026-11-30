@@ -70,6 +70,7 @@ const BOOLEANS = [
   'update-ratchet',
   'skip-native',
   'verify-mutation',
+  'resync',
   'production-tuned',
   'allow-unverified',
   'print-env',
@@ -249,9 +250,9 @@ const CATALOGUE = {
     },
     {
       name: 'formal',
-      usage: `${CLI} formal [--verify-mutation]`,
+      usage: `${CLI} formal [--verify-mutation] [--resync]`,
       about:
-        'Run Tier-2 formal verification specs (TLA+, Lean, Bombadil) with sync-commit drift tracking and mutation proof.',
+        'Run Tier-2 formal verification specs (TLA+, Lean, Bombadil): stale when the covered files changed since syncHash, non-vacuous by scratch mutation. --resync (after re-reading the models against the changed code) checks everything and, only if all pass with every mutation proven, writes the new syncHash values to vgate.yaml.',
     },
     {
       name: 'statechart',
@@ -310,9 +311,9 @@ const CATALOGUE = {
     },
     {
       name: 'push',
-      usage: `${CLI} push [--server <url>] [--project <slug>] [--stage <name>] [--kind <kind>] [--service <name>] [--build-digest <digest>] [--dry-run] [--allow-insecure-http]`,
+      usage: `${CLI} push [--reports <dir>] [--server <url>] [--project <slug>] [--stage <name>] [--kind <kind>] [--service <name>] [--build-digest <digest>] [--change <id>] [--cost-usd <n>] [--cost-input-tokens <n>] [--cost-output-tokens <n>] [--cost-agent <name>] [--dry-run] [--allow-insecure-http]`,
       about:
-        "Send the evidence vgate wrote to the reports directory to a vgate server: one bundle per document (verdict, guard, decision, resources, mutation, migrations, smoke, canary) with its screenshots, videos, traces, logs and JUnit, signed with the runner key; only the blobs the server lacks are uploaded, and pushing the same document again keeps one run. Reads only the files vgate writes, never a symlink or a file git tracks. Push from a separate job that never runs the pull request's code (docs/push.md). --dry-run prints the manifests and sends nothing. Exit 1 when a bundle was refused, 3 without credentials or a reachable server.",
+        "Send the evidence vgate wrote to the reports directory to a vgate server: one bundle per document (verdict, guard, decision, resources, mutation, migrations, smoke, canary) with its screenshots, videos, traces, logs and JUnit, signed with the runner key; only the blobs the server lacks are uploaded, and pushing the same document again keeps one run. Reads only the files vgate writes, never a symlink or a file git tracks. Each bundle names its change (pr-<n>, mr-<n> or the branch; --change overrides) and whether it is a revert; --cost-* (or VGATE_AGENT_COST_USD, _INPUT_TOKENS, _OUTPUT_TOKENS, VGATE_AGENT_NAME) records what the agent's work cost, on one bundle of the push. --reports pushes a downloaded artifact and needs no project. Push from a separate job that never runs the pull request's code (docs/push.md). --dry-run prints the manifests and sends nothing. Exit 1 when a bundle was refused, 3 without credentials or a reachable server.",
     },
     { name: 'help', usage: `${CLI} help`, about: 'This catalogue.' },
     { name: 'version', usage: `${CLI} version`, about: 'The version of this build.' },
@@ -437,6 +438,50 @@ async function run(argv: string[]): Promise<Result> {
       });
     if (rest[0] === 'status') return runnerStatus({ server: str(args.server), allowInsecureHttp });
     throw new UsageError(`Usage: ${CLI} runner enroll|status (see ${CLI} help)`);
+  }
+
+  // Pushing judges nothing: it sends evidence already written, whichever vgate wrote it. With --reports (a downloaded
+  // CI artifact) it needs no project.
+  if (command === 'push') {
+    for (const flag of [
+      'server',
+      'project',
+      'stage',
+      'kind',
+      'service',
+      'build-digest',
+      'change',
+      'reports',
+      'cost-usd',
+      'cost-input-tokens',
+      'cost-output-tokens',
+      'cost-agent',
+    ] as const)
+      if (args[flag] === true) throw new UsageError(`--${flag} needs a value`);
+    let pushProject: ProjectConfig | undefined;
+    try {
+      pushProject = requireProject(str(args.root));
+    } catch (error) {
+      if (str(args.reports) === undefined) throw error;
+    }
+    return push(pushProject, {
+      server: str(args.server),
+      project: str(args.project),
+      stage: str(args.stage),
+      kind: str(args.kind),
+      service: str(args.service),
+      buildDigest: str(args['build-digest']),
+      change: str(args.change),
+      reports: str(args.reports),
+      cost: {
+        usd: str(args['cost-usd']),
+        inputTokens: str(args['cost-input-tokens']),
+        outputTokens: str(args['cost-output-tokens']),
+        agent: str(args['cost-agent']),
+      },
+      dryRun: args['dry-run'] === true,
+      allowInsecureHttp: args['allow-insecure-http'] === true,
+    });
   }
 
   const runtime = currentRuntime();
@@ -573,22 +618,6 @@ async function run(argv: string[]): Promise<Result> {
     return doctor(project, runtime, { service, env: envName, fix: args.fix === true });
   }
 
-  // Pushing judges nothing: it sends evidence already written, whichever vgate wrote it.
-  if (command === 'push') {
-    for (const flag of ['server', 'project', 'stage', 'kind', 'service', 'build-digest'] as const)
-      if (args[flag] === true) throw new UsageError(`--${flag} needs a value`);
-    return push(project, {
-      server: str(args.server),
-      project: str(args.project),
-      stage: str(args.stage),
-      kind: str(args.kind),
-      service: serviceFlag,
-      buildDigest: str(args['build-digest']),
-      dryRun: args['dry-run'] === true,
-      allowInsecureHttp: args['allow-insecure-http'] === true,
-    });
-  }
-
   // Every command that judges or runs the project needs the version it is pinned to.
   const pinned = pinMismatch(command, project);
   if (pinned) return pinned;
@@ -615,7 +644,7 @@ async function run(argv: string[]): Promise<Result> {
     });
   }
   if (command === 'eval') return evalCommand(project, str(args.spec));
-  if (command === 'formal') return formalCommand(project, args['verify-mutation'] === true);
+  if (command === 'formal') return formalCommand(project, args['verify-mutation'] === true, args.resync === true);
   if (command === 'benchmark') {
     const runs = str(args.runs);
     return benchmarkCommand(project, {
