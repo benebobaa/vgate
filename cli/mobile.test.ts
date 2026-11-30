@@ -1,15 +1,25 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { loadService } from '../framework/config.ts';
 import { FakeWorld, node, type FakeFlow, FAKE_MAESTRO_ZIP_SHA256 } from '../framework/mobile/fake-world.ts';
-import { readMobileState } from '../framework/mobile/lifecycle.ts';
+import { mobileUp, readMobileState } from '../framework/mobile/lifecycle.ts';
 import type { MobileFinding } from '../framework/mobile/types.ts';
 import { readProject } from '../framework/project.ts';
 import { doctor, type Check } from './doctor.ts';
 import { gate, gateComplete, STEPS, type Verdict } from './gate.ts';
-import { selectedPlatforms, type MobileHooks } from './mobile.ts';
+import { mobileKit, runFactsPath, selectedPlatforms, type MobileHooks } from './mobile.ts';
 import { EXIT } from './output.ts';
 import { collect, mobileTestOf } from './push.ts';
 import { currentRuntime } from './runtime.ts';
@@ -119,6 +129,7 @@ environments:
   world.flows = { login: flowOk(), order: flowOk() };
   const diagnostics = join(root, 'DiagnosticReports');
   mkdirSync(diagnostics);
+  let clock = Date.now();
   const hooks: MobileHooks = {
     exec: world.exec,
     // The AVDs live in the scenario (never the real ~/.android); XDG too, for the test of an avdmanager that writes there.
@@ -126,11 +137,16 @@ environments:
     driver: {
       platform,
       arch,
-      sleep: () => Promise.resolve(),
+      sleep: (ms) => {
+        clock += ms;
+        return Promise.resolve();
+      },
+      now: () => clock,
       pollMs: 1,
       bootTimeoutMs: 20,
       diagnosticsDir: diagnostics,
       alive: world.alive,
+      kill: world.kill,
     },
     maestro: options.findMaestro ? undefined : { path: 'maestro', source: 'path', version: '2.12.1' },
     maestroHome: join(root, 'maestro-cache'),
@@ -385,18 +401,18 @@ describe('mobile: vgate gate', () => {
     assert.equal(maestro.length, 2);
     assert.ok(maestro[0].includes('login.yaml'));
     assert.ok(
-      maestro[0].includes(`--format junit --output ${join(reports, 'junit', 'maestro-android-pixel-34-login.xml')}`),
+      maestro[0].includes(`--format junit --output ${join(reports, 'junit', 'maestro-android__pixel-34__login.xml')}`),
     );
     assert.ok(
       maestro[0].includes(`--test-output-dir ${join(reports, 'test-results', 'mobile', 'android-pixel-34', 'login')}`),
     );
     assert.ok(maestro[0].includes('-e VGATE_BASE_URL=http://10.0.2.2:8090'), 'localhost is the host for the emulator');
-    assert.ok(existsSync(join(reports, 'junit', 'maestro-android-pixel-34-order.xml')));
+    assert.ok(existsSync(join(reports, 'junit', 'maestro-android__pixel-34__order.xml')));
     assert.ok(existsSync(join(reports, 'test-results', 'mobile', 'android-pixel-34', 'login', 'shot-0.png')));
     assert.equal(verdict.tests?.total, 2);
     assert.deepEqual(verdict.evidence.junit, [
-      'reports/junit/maestro-android-pixel-34-login.xml',
-      'reports/junit/maestro-android-pixel-34-order.xml',
+      'reports/junit/maestro-android__pixel-34__login.xml',
+      'reports/junit/maestro-android__pixel-34__order.xml',
     ]);
     assert.deepEqual(findings(s), []);
     assert.equal(verdict.coverage?.covered, 2);
@@ -526,14 +542,55 @@ describe('mobile: vgate gate', () => {
     );
   });
 
-  it('notes a screen whose hierarchy could not be read instead of passing it silently', async () => {
+  it('F4: fails closed (flow error + failing verdict) when hierarchy cannot be read with a11y enabled', async () => {
     const s = scenario({ ios: false });
     delete s.world.flows.order.hierarchy;
     const { verdict } = await upThenGate(s);
-    assert.equal(verdict.verdict, 'pass');
+    assert.equal(verdict.verdict, 'fail');
+    assert.equal(verdict.mobile!.flows.find((f) => f.flow === 'order')?.result, 'error');
     assert.match(
       verdict.mobile!.notes?.[0] ?? '',
       /android pixel-34 order: no view hierarchy, accessibility of its last screen was not checked/,
+    );
+  });
+
+  it('F4: fails closed when adb logcat fails in clearLogs or crashes', async () => {
+    for (const which of ['clear', 'crash', 'system'] as const) {
+      const s = scenario({ ios: false });
+      await stackAction(s, 'up');
+      s.world.failLogcat = which;
+      const { data } = await gateRun(s);
+      const verdict = data as Verdict;
+      assert.equal(verdict.verdict, 'fail', `logcat failure in ${which} must fail verdict`);
+      assert.ok(
+        verdict.mobile!.flows.every((f) => f.result === 'error'),
+        `all flows error when ${which} logcat fails`,
+      );
+      assert.ok((verdict.mobile!.notes ?? []).length > 0);
+    }
+  });
+
+  it('F2: rejects a flow whose header appId does not match the platform appId (never runs Maestro) and accepts ${VGATE_APP_ID}', async () => {
+    const s = scenario({ ios: false });
+    writeFileSync(
+      join(s.root, 'services', 'cups', 'flows', 'login.yaml'),
+      'appId: com.android.settings\n---\n- launchApp\n',
+    );
+    writeFileSync(
+      join(s.root, 'services', 'cups', 'flows', 'order.yaml'),
+      'appId: ${VGATE_APP_ID}\n---\n- launchApp\n',
+    );
+    const { verdict } = await upThenGate(s);
+    assert.equal(verdict.verdict, 'fail');
+    assert.equal(verdict.mobile!.flows.find((f) => f.flow === 'login')?.result, 'error');
+    assert.equal(verdict.mobile!.flows.find((f) => f.flow === 'order')?.result, 'pass');
+    assert.ok(
+      !s.world.calls.some((c) => c.includes('login.yaml')),
+      'Maestro must never be invoked for a flow targeting another appId',
+    );
+    assert.ok(
+      s.world.calls.some((c) => c.includes('order.yaml')),
+      '${VGATE_APP_ID} flow runs normally',
     );
   });
 
@@ -564,8 +621,59 @@ describe('mobile: vgate gate', () => {
     assert.equal(verdict.verdict, 'fail');
     assert.ok(verdict.mobile!.devices.every((d) => d.ran));
     assert.ok(existsSync(join(s.root, 'reports', 'test-results', 'mobile', 'ios-iphone-15', 'login', 'shot-0.png')));
-    assert.ok(existsSync(join(s.root, 'reports', 'junit', 'maestro-ios-iphone-15-login.xml')));
+    assert.ok(existsSync(join(s.root, 'reports', 'junit', 'maestro-ios__iphone-15__login.xml')));
     assert.equal(gateComplete(STEPS, true, verdict.mobile), true, 'every declared platform ran');
+  });
+
+  it('F15: iOS re-checks DiagnosticReports once after 3s settle and catches asynchronously written crash reports', async () => {
+    const s = scenario({ platform: 'darwin', arch: 'arm64' });
+    s.hooks.env = { ...s.hooks.env, VGATE_MOBILE_PLATFORMS: 'ios' };
+    let settledMs = 0;
+    let dropped = false;
+    let clock = Date.now();
+    s.hooks.driver = {
+      ...s.hooks.driver,
+      now: () => clock,
+      sleep: (ms) => {
+        clock += ms;
+        if (ms === 3_000 && !dropped) {
+          settledMs = ms;
+          dropped = true;
+          const file = join(s.diagnostics, 'Cups-async-late.ips');
+          writeFileSync(file, '{"bundleID":"com.example.cups"}\n{"exception":{"type":"EXC_CRASH","signal":"SIGABRT"}}');
+          const at = Date.now() / 1000;
+          utimesSync(file, at, at);
+        }
+        return Promise.resolve();
+      },
+    };
+    const { verdict } = await upThenGate(s);
+    assert.equal(settledMs, 3_000);
+    assert.equal(verdict.verdict, 'fail');
+    assert.equal(verdict.mobile!.crashes, 1);
+    assert.match(findings(s)[0].message, /Cups-async-late\.ips: EXC_CRASH/);
+  });
+
+  it('F15: Android unknown density fails touchTargets with error (no 160 dpi default) and uses one density for minSize and units', async () => {
+    const unknown = scenario({ ios: false });
+    unknown.world.densityOutput = '';
+    const bad = await upThenGate(unknown);
+    assert.equal(bad.verdict.verdict, 'fail');
+    assert.ok(bad.verdict.mobile!.flows.every((f) => f.result === 'error'));
+    assert.ok((bad.verdict.mobile!.notes ?? []).some((n) => /density of pixel-34 is unknown/.test(n)));
+
+    // Density missing during `up` but returned (420 dpi) during `gate`: both minSize (126 px) and perUnit (420/160) use 420 dpi.
+    const late = scenario({ ios: false });
+    late.world.densityOutput = '';
+    await stackAction(late, 'up');
+    late.world.densityOutput = 'Physical density: 420\n';
+    late.world.flows.order = flowOk({
+      hierarchy: screen(node({ clickable: 'true', text: 'Tiny', bounds: '[0,0][100,100]' })),
+    });
+    const out = await gateRun(late);
+    const verdict = out.data as Verdict;
+    assert.equal(verdict.verdict, 'fail');
+    assert.match(verdict.mobile!.findings[0].message, /is 38x38 dp, below the 48 dp touch target/);
   });
 
   it('is not ready, and verifies nothing, before vgate up and without the pinned Maestro', async () => {
@@ -597,6 +705,217 @@ describe('mobile: vgate gate', () => {
     assert.match(verdict.mobile!.devices[0].reason ?? '', /did not finish booting/);
     assert.equal(verdict.mobile!.flows.length, 0);
     assert.equal(verdict.complete, false);
+  });
+
+  it('F7: a runnable device that failed to boot or install fails the verdict even when another device passed', async () => {
+    const s = scenario({ ios: false });
+    writeFileSync(
+      join(s.root, 'services', 'cups', 'service.yaml'),
+      `name: cups
+mobile:
+  android:
+    appId: com.example.cups
+    app: app/app-debug.apk
+    devices:
+      - { name: pixel-34, api: 34 }
+      - { name: tablet-34, api: 34 }
+environments:
+  local:
+    baseUrl: http://localhost:8090
+    users: {}
+`,
+    );
+    s.world.failInstallOn.add('vgate-cups-tablet-34');
+    const up = await stackAction(s, 'up');
+    assert.equal(up.ok, false);
+    const res = await gateRun(s);
+    const verdict = res.data as Verdict;
+    assert.equal(res.exitCode, EXIT.failed);
+    assert.equal(verdict.verdict, 'fail');
+    assert.equal(verdict.mobile!.devices.find((d) => d.name === 'pixel-34')?.ran, true);
+    const tablet = verdict.mobile!.devices.find((d) => d.name === 'tablet-34')!;
+    assert.equal(tablet.ran, false);
+    assert.equal(tablet.skipped, undefined);
+    assert.match(tablet.reason ?? '', /adb install/);
+    assert.ok(verdict.mobile!.flows.every((f) => f.device === 'pixel-34' && f.result === 'pass'));
+  });
+
+  it('F8: persists avdDir for down, refuses to kill a foreign emulator, cleans up on Android/iOS boot timeout, and falls back to pid on hung down', async () => {
+    // 1. Persisted avdDir used by a fresh `down` process.
+    const moved = scenario({ ios: false });
+    moved.world.avdmanagerWritesTo = join(moved.root, 'xdg', '.android', 'avd');
+    assert.equal((await stackAction(moved, 'up')).ok, true);
+    const savedState = readMobileState(join(moved.root, 'reports'), 'cups')!;
+    assert.equal(savedState.devices[0].avdDir, moved.world.avdmanagerWritesTo);
+    const downMoved = await stackAction(moved, 'down');
+    assert.equal(downMoved.ok, true, downMoved.summary);
+    assert.equal(moved.world.lastAvdDeleteHome, moved.world.avdmanagerWritesTo);
+    assert.equal(moved.world.avds.size, 0);
+
+    // 2. Foreign emulator took the same serial: `down` checks `emu avd name`, refuses `emu kill` and reports.
+    const foreign = scenario({ ios: false });
+    assert.equal((await stackAction(foreign, 'up')).ok, true);
+    const foreignEmu = foreign.world.addExternalEmulator('emulator-5554', 'dev-personal-pixel');
+    foreign.world.emulators.set('emulator-5554', foreignEmu);
+    const downForeign = await stackAction(foreign, 'down');
+    assert.equal(downForeign.ok, false);
+    assert.match(downForeign.summary, /refused to kill emulator-5554.*dev-personal-pixel/);
+    assert.ok(!foreign.world.calls.some((c) => c.includes('emu kill')), 'must not send emu kill to foreign emulator');
+    assert.ok(foreign.world.emulators.has('emulator-5554'), 'foreign emulator remains untouched');
+
+    // 3. Android boot timeout in `up`: terminates started pid (SIGTERM -> SIGKILL) and deletes created AVD.
+    const timeout = scenario({ ios: false });
+    timeout.world.bootAfter = 10_000;
+    timeout.world.ignoreSigterm = true;
+    const upTimeout = await stackAction(timeout, 'up');
+    assert.equal(upTimeout.ok, false);
+    assert.deepEqual(
+      timeout.world.killed.map((k) => k.signal),
+      ['SIGTERM', 'SIGKILL'],
+    );
+    assert.equal(timeout.world.avds.size, 0, 'created AVD deleted on boot timeout');
+
+    // 4. Hung `down` where `emu kill` fails: falls back to terminating recorded pid and deletes AVD.
+    const hung = scenario({ ios: false });
+    assert.equal((await stackAction(hung, 'up')).ok, true);
+    hung.world.failEmuKill = true;
+    const downHung = await stackAction(hung, 'down');
+    assert.equal(downHung.ok, true, downHung.summary);
+    assert.ok(hung.world.killed.some((k) => k.signal === 'SIGTERM'));
+    assert.equal(hung.world.avds.size, 0);
+
+    // 5. iOS bootstatus timeout: shuts down and deletes the simulator it created.
+    const iosTimeout = scenario({ platform: 'darwin', arch: 'arm64' });
+    iosTimeout.hooks.env = { ...iosTimeout.hooks.env, VGATE_MOBILE_PLATFORMS: 'ios' };
+    iosTimeout.world.failBootstatus = true;
+    const upIos = await stackAction(iosTimeout, 'up');
+    assert.equal(upIos.ok, false);
+    assert.match(upIos.summary, /did not finish booting/);
+    assert.equal(iosTimeout.world.simulators.length, 0, 'created simulator deleted on bootstatus timeout');
+  });
+
+  it('F10: buildIfMissing returns errors cleanly (no uncaught throw) for broken or build-created symlinks', async () => {
+    // 1. Broken symlink created AFTER config load: buildIfMissing checks lstat before exists and returns an error cleanly.
+    const broken = scenario({ ios: false, apk: false });
+    const svc = loadService(broken.service, 'local', broken.root);
+    symlinkSync(join(broken.root, 'does-not-exist.apk'), join(broken.root, 'services', 'cups', 'app', 'app-debug.apk'));
+    const kit = mobileKit(broken.hooks);
+    const upBroken = await mobileUp({
+      svc,
+      reportsDir: join(broken.root, 'reports'),
+      driver: kit.driver,
+      exec: kit.exec,
+      env: kit.env,
+      log: () => {},
+    });
+    assert.equal(upBroken.ok, false);
+    assert.ok(upBroken.errors.some((e) => /goes through a link/.test(e)));
+    const state1 = readMobileState(join(broken.root, 'reports'), 'cups')!;
+    assert.equal(state1.failed.length, 1);
+
+    // 2. Build command creates a symlink at cfg.app: caught cleanly and recorded in state.failed.
+    const buildLink = scenario({ ios: false, apk: false });
+    const outside = join(buildLink.root, 'outside.apk');
+    writeFileSync(outside, 'apk');
+    writeFileSync(
+      join(buildLink.root, 'services', 'cups', 'service.yaml'),
+      `name: cups
+mobile:
+  android:
+    appId: com.example.cups
+    app: app/app-debug.apk
+    build: ln -s "${outside}" app/app-debug.apk
+    devices:
+      - { name: pixel-34, api: 34 }
+environments:
+  local:
+    baseUrl: http://localhost:8090
+    users: {}
+`,
+    );
+    const upLink = await stackAction(buildLink, 'up');
+    assert.equal(upLink.ok, false);
+    assert.match(upLink.summary, /goes through a link/);
+    const state2 = readMobileState(join(buildLink.root, 'reports'), 'cups')!;
+    assert.equal(state2.failed.length, 1);
+  });
+
+  it('F11: separates hyphenated device/flow JUnit names with __ and deletes stale JUnit before each flow', async () => {
+    const s = scenario({ ios: false });
+    const dir = join(s.root, 'services', 'cups');
+    rmSync(join(dir, 'flows'), { recursive: true });
+    mkdirSync(join(dir, 'flows'), { recursive: true });
+    writeFileSync(join(dir, 'flows', 'login.yaml'), 'appId: com.example.cups\n---\n- launchApp\n');
+    writeFileSync(join(dir, 'flows', '34-login.yaml'), 'appId: com.example.cups\n---\n- launchApp\n');
+    writeFileSync(
+      join(dir, 'service.yaml'),
+      `name: cups
+mobile:
+  android:
+    appId: com.example.cups
+    app: app/app-debug.apk
+    devices:
+      - { name: pixel, api: 34 }
+      - { name: pixel-34, api: 34 }
+environments:
+  local:
+    baseUrl: http://localhost:8090
+    users: {}
+`,
+    );
+    s.world.flows = { login: flowOk(), '34-login': flowOk() };
+    const { verdict } = await upThenGate(s);
+    assert.equal(verdict.verdict, 'pass');
+    assert.deepEqual(verdict.evidence.junit, [
+      'reports/junit/maestro-android__pixel-34__34-login.xml',
+      'reports/junit/maestro-android__pixel-34__login.xml',
+      'reports/junit/maestro-android__pixel__34-login.xml',
+      'reports/junit/maestro-android__pixel__login.xml',
+    ]);
+
+    // If Maestro exits 0 without writing JUnit, a stale JUnit file at the target path is removed first -> 'error'.
+    s.world.flows.login = flowOk({ skipJunit: true });
+    const stale = await gateRun(s);
+    const staleVerdict = stale.data as Verdict;
+    assert.equal(staleVerdict.verdict, 'fail');
+    assert.ok(staleVerdict.mobile!.flows.filter((f) => f.flow === 'login').every((f) => f.result === 'error'));
+  });
+
+  it('F12: deletes mobile-run.json on test start, never reuses stale disk facts in same gate, and catches coverage crashes', async () => {
+    const s = scenario({ ios: false });
+    const first = await upThenGate(s);
+    assert.equal(first.verdict.verdict, 'pass');
+    const factsFile = runFactsPath(join(s.root, 'reports'), 'cups');
+    assert.ok(existsSync(factsFile), 'first run wrote mobile-run.json');
+
+    // Add an invalid flow filename so listFlows throws in both test and coverage.
+    writeFileSync(
+      join(s.root, 'services', 'cups', 'flows', '-bad.yaml'),
+      'appId: com.example.cups\n---\n- launchApp\n',
+    );
+    const second = await gateRun(s);
+    const verdict = second.data as Verdict;
+    assert.equal(verdict.verdict, 'fail');
+    assert.equal(verdict.steps[0].status, 'fail', 'test failed cleanly');
+    assert.equal(verdict.steps[1].status, 'fail', 'coverage failed instead of reusing stale facts or crashing');
+    assert.ok(!existsSync(factsFile), 'stale mobile-run.json was deleted at the start of test');
+    assert.ok(existsSync(join(s.root, 'reports', 'verdict.json')), 'verdict.json written despite listFlows throw');
+  });
+
+  it('F16: mobilePreflight threads hooks.maestroHome into findMaestro', async () => {
+    const s = scenario({ ios: false, findMaestro: true });
+    s.world.maestroOnPath = undefined;
+    // Install Maestro into hooks.maestroHome via doctor --fix (while process.env.VGATE_HOME points elsewhere).
+    const fixed = await doctor(readProject(s.root), currentRuntime(), {
+      service: s.service,
+      env: 'local',
+      fix: true,
+      mobile: s.hooks,
+    });
+    assert.equal(fixed.ok, true, fixed.summary);
+    const { result, verdict } = await upThenGate(s);
+    assert.equal(result.exitCode, EXIT.ok, result.summary);
+    assert.equal(verdict.verdict, 'pass');
   });
 
   it('coverage fails a flow that took no screenshot', async () => {
@@ -660,12 +979,12 @@ describe('mobile: vgate gate', () => {
     await stackAction(s, 'up');
     const reports = join(s.root, 'reports');
     mkdirSync(join(reports, 'junit'), { recursive: true });
-    writeFileSync(join(reports, 'junit', 'maestro-android-pixel-34-gone.xml'), '<testsuites/>');
+    writeFileSync(join(reports, 'junit', 'maestro-android__pixel-34__gone.xml'), '<testsuites/>');
     mkdirSync(join(reports, 'mobile'), { recursive: true });
     writeFileSync(join(reports, 'mobile', 'findings.jsonl'), '{"kind":"crash"}\n');
     const result = await gateRun(s);
     assert.equal((result.data as Verdict).tests?.total, 2);
-    assert.ok(!existsSync(join(reports, 'junit', 'maestro-android-pixel-34-gone.xml')));
+    assert.ok(!existsSync(join(reports, 'junit', 'maestro-android__pixel-34__gone.xml')));
     assert.deepEqual(findings(s), []);
   });
 });
@@ -757,6 +1076,38 @@ describe('mobile: vgate doctor', () => {
     s.world.iosRuntimes = [];
     assert.match((await run(s)).find((c) => c.id.endsWith(':ios'))!.detail, /no iOS runtime is installed/);
   });
+
+  it('F6: doctor and --fix honour VGATE_MOBILE_PLATFORMS (unselected platforms are skipped and never fixed)', async () => {
+    const s = scenario({ platform: 'darwin', arch: 'arm64', env: { VGATE_MOBILE_PLATFORMS: 'ios' } });
+    // Remove Android system images and unset ANDROID_HOME: ios-only doctor must still pass and never invoke sdkmanager.
+    s.hooks.env = { VGATE_MOBILE_PLATFORMS: 'ios' };
+    const checks = await run(s, true);
+    assert.equal(status(checks, 'android'), 'skipped');
+    assert.equal(status(checks, 'ios'), 'ok');
+    assert.equal(status(checks, 'android-sdk'), undefined);
+    assert.equal(status(checks, 'android-images'), undefined);
+    assert.ok(!s.world.calls.some((c) => c.includes('sdkmanager')), '--fix installs nothing for unselected Android');
+
+    // Selecting android only skips iOS even on macOS.
+    const androidOnly = scenario({ platform: 'darwin', arch: 'arm64', env: { VGATE_MOBILE_PLATFORMS: 'android' } });
+    androidOnly.world.iosRuntimes = [];
+    const androidChecks = await run(androidOnly);
+    assert.equal(status(androidChecks, 'ios'), 'skipped');
+    assert.equal(status(androidChecks, 'android-sdk'), 'ok');
+  });
+
+  it('F17: doctor runs mobileChecks for a mobile service even when openapi.yaml is present', async () => {
+    const s = scenario();
+    writeFileSync(
+      join(s.root, 'services', 'cups', 'openapi.yaml'),
+      'openapi: 3.1.0\ninfo:\n  title: x\n  version: "1"\npaths: {}\n',
+    );
+    const checks = await run(s);
+    assert.equal(status(checks, 'flows'), 'ok');
+    assert.equal(status(checks, 'java'), 'ok');
+    assert.equal(status(checks, 'maestro'), 'ok');
+    assert.equal(status(checks, 'android-sdk'), 'ok');
+  });
 });
 
 describe('mobile: vgate push labels the screenshots', () => {
@@ -786,7 +1137,7 @@ describe('mobile: vgate push labels the screenshots', () => {
     write('test-results/mobile/ios-iphone-15/login/shot-0.png', 'png');
     write('mobile/findings.jsonl', '{"kind":"crash"}\n');
     write(
-      'junit/maestro-android-pixel-34-login.xml',
+      'junit/maestro-android__pixel-34__login.xml',
       '<testsuites><testsuite><testcase name="login"/></testsuite></testsuites>',
     );
     const { candidates } = collect(reports);
@@ -801,6 +1152,6 @@ describe('mobile: vgate push labels the screenshots', () => {
       'login [ios iphone-15]',
     ]);
     assert.deepEqual(artifacts['mobile/findings.jsonl'], ['report', undefined]);
-    assert.deepEqual(artifacts['junit/maestro-android-pixel-34-login.xml'], ['junit', undefined]);
+    assert.deepEqual(artifacts['junit/maestro-android__pixel-34__login.xml'], ['junit', undefined]);
   });
 });

@@ -191,12 +191,19 @@ describe('the verdict mobile facts', () => {
     const quiet = { flows: [], crashes: 0, anrs: 0, a11y: 0 };
     expect(mobileTone(facts, 'fail')).toBe('failed');
     expect(mobileTone({ ...facts, ...quiet, anrs: 1 }, 'fail')).toBe('failed');
-    // failOn: [] (the verdict passed): the crash is recorded, not a failure.
-    expect(mobileTone({ ...facts, ...quiet, crashes: 1 }, 'pass')).toBe('attention');
+
     // Accessibility findings of enabled rules always fail the verdict.
     expect(mobileTone({ ...facts, ...quiet, a11y: 1 }, 'fail')).toBe('failed');
-    // A device that did not run: the gate is not complete.
-    expect(mobileTone({ ...facts, ...quiet }, 'pass')).toBe('attention');
+    // A device that failed to boot or install fails the verdict; one skipped (unsupported/unselected) is attention.
+    expect(mobileTone({ ...facts, ...quiet }, 'fail')).toBe('failed');
+    const skipped = {
+      ...facts,
+      ...quiet,
+      devices: (facts.devices ?? []).map((d) => (d.ran ? d : { ...d, skipped: true })),
+    };
+    expect(mobileTone(skipped, 'pass')).toBe('attention');
+    // failOn: [] (the verdict passed): the crash is recorded, not a failure.
+    expect(mobileTone({ ...skipped, crashes: 1 }, 'pass')).toBe('attention');
     expect(mobileTone({ devices: [{ ran: true }], flows: [{ result: 'pass' }], crashes: 0, anrs: 0, a11y: 0 })).toBe(
       undefined,
     );

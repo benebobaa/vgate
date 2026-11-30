@@ -3,7 +3,7 @@
  * framework/mobile. The executor and the driver options are injectable, so the tests drive the whole path with fake
  * adb, simctl and Maestro and need no device.
  */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { ServiceConfig } from '../framework/config.ts';
 import { driverFor, readMobileState } from '../framework/mobile/lifecycle.ts';
@@ -110,7 +110,7 @@ export async function mobilePreflight(
   hooks: MobileHooks,
 ): Promise<Preflight> {
   const mobile = svc.mobile!;
-  const maestro = hooks.maestro ?? (await findMaestro(kit.exec));
+  const maestro = hooks.maestro ?? (await findMaestro(kit.exec, MAESTRO_VERSION, hooks.maestroHome));
   if (!maestro)
     return {
       problem: `Maestro ${MAESTRO_VERSION} is not installed (vgate runs flows with that version only)`,
@@ -152,6 +152,7 @@ export async function mobileTestStep(
   write: (line: string) => void,
 ): Promise<MobileStepResult> {
   const started = Date.now();
+  rmSync(runFactsPath(reportsDir, svc.name), { force: true });
   const lines: string[] = [];
   const log = (line: string) => {
     lines.push(line);
@@ -189,24 +190,33 @@ export function mobileCoverageStep(
   reportsDir: string,
   facts: MobileFacts | undefined,
   write: (line: string) => void,
+  allowDisk = true,
 ): MobileStepResult {
   const started = Date.now();
-  const found = facts ?? readRunFacts(reportsDir, svc.name);
-  if (!found) {
-    const output = 'No mobile run in this gate or before it: run the test step first.';
+  try {
+    const found = facts ?? (allowDisk ? readRunFacts(reportsDir, svc.name) : undefined);
+    if (!found) {
+      const output = allowDisk
+        ? 'No mobile run in this gate or before it: run the test step first.'
+        : 'No mobile run facts from the test step in this gate.';
+      write(output);
+      return { code: 1, output, durationMs: Date.now() - started };
+    }
+    const coverage = mobileCoverage(listFlows(svc.mobile!.flows), found);
+    writeMobileCoverage(reportsDir, svc.name, coverage);
+    const lines = [
+      `Coverage ${svc.name} (mobile): ${coverage.covered}/${coverage.demanded} flow runs ran and took a screenshot`,
+      ...coverage.untested.map((u) => `  UNTESTED   ${u}`),
+    ];
+    for (const line of lines) write(line);
+    return {
+      code: coverage.untested.length > 0 || coverage.demanded === 0 ? 1 : 0,
+      output: lines.join('\n'),
+      durationMs: Date.now() - started,
+    };
+  } catch (error) {
+    const output = `FAIL ${(error as Error).message}`;
     write(output);
     return { code: 1, output, durationMs: Date.now() - started };
   }
-  const coverage = mobileCoverage(listFlows(svc.mobile!.flows), found);
-  writeMobileCoverage(reportsDir, svc.name, coverage);
-  const lines = [
-    `Coverage ${svc.name} (mobile): ${coverage.covered}/${coverage.demanded} flow runs ran and took a screenshot`,
-    ...coverage.untested.map((u) => `  UNTESTED   ${u}`),
-  ];
-  for (const line of lines) write(line);
-  return {
-    code: coverage.untested.length > 0 || coverage.demanded === 0 ? 1 : 0,
-    output: lines.join('\n'),
-    durationMs: Date.now() - started,
-  };
 }

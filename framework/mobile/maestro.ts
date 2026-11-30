@@ -4,8 +4,8 @@
  * the pinned version. Each call runs ONE flow on ONE device, so every flow is judged on its own.
  */
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { vgateHome } from '../../cli/runtime.ts';
 import { firstLine, outputOf, type ExecResult, type Executor } from './exec.ts';
 
@@ -35,9 +35,16 @@ export interface MaestroInstall {
   version: string;
 }
 
-/** The version a Maestro launcher prints (`1.40.0`, maybe among other lines). */
+/** The version a Maestro launcher prints: the last standalone `x.y.z` line of stdout. */
 export function parseMaestroVersion(output: string): string | undefined {
-  return /(?<![\w.])(\d+\.\d+\.\d+)(?![\w.])/.exec(output)?.[1];
+  const lines = output
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (/^\d+\.\d+\.\d+$/.test(lines[i])) return lines[i];
+  }
+  return undefined;
 }
 
 const maestroEnv = (): NodeJS.ProcessEnv => ({
@@ -57,11 +64,11 @@ export async function findMaestro(
   const cached = maestroBinary(version, home);
   if (existsSync(cached)) {
     const ran = await exec.run(cached, ['--version'], { env: maestroEnv(), timeoutMs: 60_000 });
-    if (ran.code === 0 && parseMaestroVersion(outputOf(ran)) === version)
+    if (ran.code === 0 && parseMaestroVersion(ran.stdout) === version)
       return { path: cached, source: 'cache', version };
   }
   const onPath = await exec.run('maestro', ['--version'], { env: maestroEnv(), timeoutMs: 60_000 });
-  if (onPath.code === 0 && parseMaestroVersion(outputOf(onPath)) === version)
+  if (onPath.code === 0 && parseMaestroVersion(onPath.stdout) === version)
     return { path: 'maestro', source: 'path', version };
   return undefined;
 }
@@ -70,15 +77,17 @@ export async function findMaestro(
 export async function maestroOnPathVersion(exec: Executor): Promise<{ missing: boolean; version?: string }> {
   const run = await exec.run('maestro', ['--version'], { env: maestroEnv(), timeoutMs: 60_000 });
   if (run.missing) return { missing: true };
-  return { missing: false, version: run.code === 0 ? parseMaestroVersion(outputOf(run)) : undefined };
+  return { missing: false, version: run.code === 0 ? parseMaestroVersion(run.stdout) : undefined };
 }
 
 export interface InstallResult {
   ok: boolean;
   error?: string;
-  /** The download was not checked against a hash (MAESTRO_ZIP_SHA256 is empty). */
+  /** Always false: unverified downloads are refused. */
   unverified?: boolean;
 }
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 /** Downloads the pinned release and unpacks it into the cache, atomically: a failed install leaves nothing behind. */
 export async function installMaestro(
@@ -87,10 +96,14 @@ export async function installMaestro(
   home = vgateHome(),
   sha256 = MAESTRO_ZIP_SHA256,
 ): Promise<InstallResult> {
+  if (!SHA256_HEX.test(sha256))
+    return {
+      ok: false,
+      error: `Maestro ${version}: invalid sha256 "${sha256}" (must be 64 lowercase hex characters)`,
+    };
   const target = maestroDir(version, home);
-  const partial = `${target}.partial`;
-  rmSync(partial, { recursive: true, force: true });
-  mkdirSync(partial, { recursive: true });
+  mkdirSync(dirname(target), { recursive: true });
+  const partial = mkdtempSync(`${target}.partial-`);
   const fail = (error: string): InstallResult => {
     rmSync(partial, { recursive: true, force: true });
     return { ok: false, error };
@@ -100,10 +113,8 @@ export async function installMaestro(
     timeoutMs: 600_000,
   });
   if (download.code !== 0) return fail(`downloading Maestro ${version} failed: ${firstLine(outputOf(download))}`);
-  if (sha256) {
-    const actual = createHash('sha256').update(readFileSync(zip)).digest('hex');
-    if (actual !== sha256) return fail(`Maestro ${version}: the download's sha256 is ${actual}, expected ${sha256}`);
-  }
+  const actual = createHash('sha256').update(readFileSync(zip)).digest('hex');
+  if (actual !== sha256) return fail(`Maestro ${version}: the download's sha256 is ${actual}, expected ${sha256}`);
   const unzip = await exec.run('unzip', ['-q', '-o', zip, '-d', partial], { timeoutMs: 300_000 });
   if (unzip.code !== 0) return fail(`unzipping Maestro ${version} failed: ${firstLine(outputOf(unzip))}`);
   rmSync(zip, { force: true });
@@ -112,7 +123,7 @@ export async function installMaestro(
   chmodSync(launcher, 0o755);
   rmSync(target, { recursive: true, force: true });
   renameSync(partial, target);
-  return { ok: true, unverified: sha256 === '' };
+  return { ok: true, unverified: false };
 }
 
 export interface FlowRunOptions {

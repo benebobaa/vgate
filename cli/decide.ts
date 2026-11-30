@@ -67,7 +67,7 @@ import { changeSet, computeAffected, serviceMigrationDirs } from './affected.ts'
 import { staleTree, treeState, type TreeState } from './commit.ts';
 import { compatFor, serviceSources, type CompatResult } from './compat.ts';
 import { configFor, describeMissing, type ConfigResult } from './config-check.ts';
-import type { Verdict } from './gate.ts';
+import { STEPS, type Verdict } from './gate.ts';
 import { git, type Finding, type GuardReport } from './guard.ts';
 import type { KnownFailureHit, TestFailure } from './junit.ts';
 import type { MigrationsReport } from './migrations.ts';
@@ -227,8 +227,10 @@ export interface Decision {
   evidence: { read: string[]; ignored: string[] };
 }
 
+type VerdictEntry = Verdict & { file: string; patchId?: string | null };
+
 interface Evidence {
-  verdicts: Map<string, Verdict & { file: string; patchId?: string | null }>;
+  verdicts: Map<string, VerdictEntry>;
   /** The worst migrations / mutation / resources report per service, current or not (for a quick look). */
   migrations: Map<string, MigrationsReport & { file: string }>;
   mutation: Map<string, MutationReport & { file: string }>;
@@ -239,6 +241,7 @@ interface Evidence {
    * is current would let a stale file hide a current one.
    */
   all: {
+    verdicts: Map<string, VerdictEntry[]>;
     migrations: Map<string, Array<MigrationsReport & { file: string }>>;
     mutation: Map<string, Array<MutationReport & { file: string }>>;
     resources: Map<string, Array<ResourcesReport & { file: string }>>;
@@ -322,7 +325,7 @@ export function readEvidence(dir: string, cwd: string): Evidence {
     migrations: new Map(),
     mutation: new Map(),
     resources: new Map(),
-    all: { migrations: new Map(), mutation: new Map(), resources: new Map() },
+    all: { verdicts: new Map(), migrations: new Map(), mutation: new Map(), resources: new Map() },
     signatureErrors: [],
     read: [],
     ignored: [],
@@ -380,6 +383,7 @@ export function readEvidence(dir: string, cwd: string): Evidence {
         (passed(previous) === passed(verdict) && String(verdict.startedAt) > String(previous.startedAt))
       )
         evidence.verdicts.set(verdict.service, verdict);
+      collect(evidence.all.verdicts, verdict);
       evidence.read.push(shown);
     } else if (data.schema === 'vgate.guard/1') {
       const report = { ...(data as unknown as GuardReport), file };
@@ -656,15 +660,14 @@ function staleExpectation(verdict: Verdict, root: string): string | undefined {
   return undefined;
 }
 
-function judgeGate(
-  verdict: (Verdict & { file: string; patchId?: string | null }) | undefined,
+function verdictStaleReason(
+  verdict: VerdictEntry,
   root: string,
   now: TreeState,
   currentPatchId?: string | null,
-): Pick<ServiceDecision, 'gate' | 'gateDetail'> {
-  if (!verdict) return { gate: 'missing', gateDetail: 'no gate verdict in the evidence' };
+): string | undefined {
   const stale = staleExpectation(verdict, root);
-  if (stale) return { gate: 'missing', gateDetail: `the verdict is stale: ${stale}` };
+  if (stale) return stale;
   // A verdict from another commit (an earlier push, another branch) or a tree edited since says nothing about this one,
   // unless BOTH trees are clean (no uncommitted edits) and the semantic Patch-ID matches across a clean rebase.
   const otherTree = staleTree(verdict.commit, now);
@@ -676,8 +679,20 @@ function judgeGate(
           { patchId: currentPatchId },
         )
       : { carry: false, reason: 'uncommitted changes prevent patch-id carry' };
-    if (!carry.carry) return { gate: 'missing', gateDetail: `the verdict is stale: ${otherTree}` };
+    if (!carry.carry) return otherTree;
   }
+  return undefined;
+}
+
+function judgeGate(
+  verdict: VerdictEntry | undefined,
+  root: string,
+  now: TreeState,
+  currentPatchId?: string | null,
+): Pick<ServiceDecision, 'gate' | 'gateDetail'> {
+  if (!verdict) return { gate: 'missing', gateDetail: 'no gate verdict in the evidence' };
+  const stale = verdictStaleReason(verdict, root, now, currentPatchId);
+  if (stale) return { gate: 'missing', gateDetail: `the verdict is stale: ${stale}` };
   if (!verdict.complete)
     return { gate: 'missing', gateDetail: `partial run (${verdict.steps.map((s) => s.name).join(', ')} only)` };
   if (verdict.verdict !== 'pass') {
@@ -690,6 +705,152 @@ function judgeGate(
       gateDetail: 'not bound to a commit (the gate ran outside git): checked by the expectation hashes only',
     };
   return { gate: 'pass' };
+}
+
+function declaredMobileDevices(project: ProjectConfig, service: string): string[] {
+  const file = join(project.servicesDir, service, 'service.yaml');
+  if (!existsSync(file)) return [];
+  try {
+    const parsed = parseYaml(readFileSync(file, 'utf8')) as Record<string, unknown> | null;
+    const mobile =
+      parsed && typeof parsed === 'object' ? (parsed.mobile as Record<string, unknown> | undefined) : undefined;
+    if (!mobile || typeof mobile !== 'object') return [];
+    const keys: string[] = [];
+    for (const platform of ['android', 'ios'] as const) {
+      const p = mobile[platform] as Record<string, unknown> | undefined;
+      if (!p || typeof p !== 'object' || !Array.isArray(p.devices)) continue;
+      for (const d of p.devices) {
+        if (d && typeof d === 'object') {
+          const deviceName = (d as Record<string, unknown>).name;
+          if (typeof deviceName === 'string') keys.push(`${platform} ${deviceName}`);
+        }
+      }
+    }
+    return keys;
+  } catch {
+    return [];
+  }
+}
+
+interface MergedGateOutcome {
+  gate: ServiceDecision['gate'];
+  gateDetail?: string;
+  tests?: ServiceDecision['tests'];
+  coverage?: ServiceDecision['coverage'];
+  failures: TestFailure[];
+  knownFailures: KnownFailureHit[];
+}
+
+/**
+ * For a mobile service, merges current per-platform verdicts (same commit/tree, e.g. VGATE_MOBILE_PLATFORMS=android
+ * and =ios): complete when the union of devices that ran covers every declared device and every merged verdict passed
+ * with all steps. Returns undefined when single-verdict judgeGate applies instead.
+ */
+function judgeMobileGate(
+  all: VerdictEntry[] | undefined,
+  project: ProjectConfig,
+  service: string,
+  now: TreeState,
+  currentPatchId?: string | null,
+): MergedGateOutcome | undefined {
+  if (!all || all.length === 0) return undefined;
+  const current = all.filter((v) => verdictStaleReason(v, project.root, now, currentPatchId) === undefined);
+  if (current.length === 0 || !current.every((v) => v.mobile !== undefined)) return undefined;
+  if (current.length === 1 && current[0].complete) return undefined;
+
+  const combine = (verdicts: VerdictEntry[]) => {
+    const withTests = verdicts.filter((v) => v.tests !== undefined);
+    const withCoverage = verdicts.filter((v) => v.coverage !== undefined);
+    return {
+      tests:
+        withTests.length > 0
+          ? {
+              total: withTests.reduce((sum, v) => sum + (v.tests?.total ?? 0), 0),
+              failed: withTests.reduce((sum, v) => sum + (v.tests?.failed ?? 0), 0),
+              knownFailures: withTests.reduce((sum, v) => sum + (v.tests?.knownFailures?.length ?? 0), 0),
+            }
+          : undefined,
+      coverage:
+        withCoverage.length > 0
+          ? {
+              covered: withCoverage.reduce((sum, v) => sum + (v.coverage?.covered ?? 0), 0),
+              demanded: withCoverage.reduce((sum, v) => sum + (v.coverage?.demanded ?? 0), 0),
+            }
+          : undefined,
+      failures: verdicts.flatMap((v) => v.tests?.failures ?? []),
+      knownFailures: verdicts.flatMap((v) => v.tests?.knownFailures ?? []),
+    };
+  };
+
+  const failing = current.filter((v) => v.verdict !== 'pass');
+  if (failing.length > 0) {
+    const failedSteps = [
+      ...new Set(failing.flatMap((v) => v.steps.filter((s) => s.status === 'fail').map((s) => s.name))),
+    ];
+    return {
+      gate: 'fail',
+      gateDetail: `failed: ${failedSteps.join(', ') || 'see the verdict'}`,
+      ...combine(failing),
+    };
+  }
+
+  const failedDevices = current.flatMap((v) =>
+    v.mobile!.devices.filter((d) => !d.ran && !d.skipped).map((d) => `${d.platform} ${d.name}`),
+  );
+  if (failedDevices.length > 0) {
+    return {
+      gate: 'fail',
+      gateDetail: `failed devices: ${[...new Set(failedDevices)].join(', ')}`,
+      ...combine(current),
+    };
+  }
+
+  const allStepsRan = (v: Verdict) =>
+    STEPS.every((step) => v.steps.some((s) => s.name === step && s.status === 'pass'));
+  if (!current.every(allStepsRan)) {
+    const missingSteps = [
+      ...new Set(
+        current.flatMap((v) => STEPS.filter((step) => !v.steps.some((s) => s.name === step && s.status === 'pass'))),
+      ),
+    ];
+    return {
+      gate: 'missing',
+      gateDetail: `partial run (missing steps: ${missingSteps.join(', ')})`,
+      failures: [],
+      knownFailures: [],
+    };
+  }
+
+  const declared = new Set<string>(declaredMobileDevices(project, service));
+  const ran = new Set<string>();
+  for (const v of current) {
+    for (const d of v.mobile!.devices) {
+      const key = `${d.platform} ${d.name}`;
+      declared.add(key);
+      if (d.ran) ran.add(key);
+    }
+  }
+  const missingDevices = [...declared].filter((key) => !ran.has(key)).sort();
+  if (declared.size === 0 || missingDevices.length > 0) {
+    return {
+      gate: 'missing',
+      gateDetail:
+        missingDevices.length > 0
+          ? `partial run (missing devices: ${missingDevices.join(', ')})`
+          : 'partial run (no declared devices ran)',
+      failures: [],
+      knownFailures: [],
+    };
+  }
+
+  const unbound = current.some((v) => !v.commit || v.commit.sha === null);
+  return {
+    gate: 'pass',
+    ...(unbound
+      ? { gateDetail: 'not bound to a commit (the gate ran outside git): checked by the expectation hashes only' }
+      : {}),
+    ...combine(current),
+  };
 }
 
 function commitOf(top: string, ref: string): string | undefined {
@@ -1326,6 +1487,23 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
     ...affected.services.map(({ name }) => ({ name, change: 'affected' as const })),
     ...affected.deleted.map((name) => ({ name, change: 'deleted' as const })),
   ].map(({ name, change: kind }) => {
+    const mergedMobile =
+      kind === 'deleted'
+        ? undefined
+        : judgeMobileGate(evidence.all.verdicts.get(name), project, name, now, semanticPatch.patchId);
+    if (mergedMobile) {
+      return {
+        name,
+        change: kind,
+        gate: mergedMobile.gate,
+        ...(mergedMobile.gateDetail ? { gateDetail: mergedMobile.gateDetail } : {}),
+        ...judgeGuard(evidence.guards.get(name), change.top, change.base, now),
+        tests: mergedMobile.tests,
+        coverage: mergedMobile.coverage,
+        failures: mergedMobile.failures,
+        knownFailures: mergedMobile.knownFailures,
+      };
+    }
     const verdict = evidence.verdicts.get(name);
     const gate =
       kind === 'deleted'

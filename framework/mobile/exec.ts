@@ -42,12 +42,24 @@ export interface Executor {
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
+/** Grace period between SIGTERM and SIGKILL when stopping a timed-out process group. */
+const KILL_GRACE_MS = 5_000;
 /** A program that prints more than this is cut: the driver reads lines, never whole logs. */
 const MAX_OUTPUT = 16 * 1024 * 1024;
+const POSIX = process.platform !== 'win32';
 
 /** The environment a mobile command runs with. Exported so the tests can pin it. */
 export function commandEnv(extra?: NodeJS.ProcessEnv, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return withoutJudgeSecrets({ ...base, ...extra });
+}
+
+function groupAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }
 
 export const defaultExecutor: Executor = {
@@ -58,20 +70,50 @@ export const defaultExecutor: Executor = {
       let timedOut = false;
       let missing = false;
       let settled = false;
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      const destroyStdio = () => {
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      };
+      const killGroup = (signal: NodeJS.Signals) => {
+        if (child.pid === undefined) return;
+        if (POSIX) {
+          try {
+            process.kill(-child.pid, signal);
+            return;
+          } catch {
+            // ESRCH: group already gone; fall through to direct child kill just in case.
+          }
+        }
+        try {
+          child.kill(signal);
+        } catch {
+          // already gone
+        }
+      };
       const finish = (code: number | null) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (!timedOut && killTimer) clearTimeout(killTimer);
         done({ code, stdout, stderr, missing, timedOut });
       };
       const child = spawn(command, args, {
         cwd: options.cwd,
         env: commandEnv(options.env),
+        detached: POSIX,
         stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       });
       const timer = setTimeout(() => {
         timedOut = true;
-        child.kill('SIGKILL');
+        killGroup('SIGTERM');
+        destroyStdio();
+        killTimer = setTimeout(() => {
+          killGroup('SIGKILL');
+          finish(null);
+        }, KILL_GRACE_MS);
+        killTimer.unref();
       }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
       child.stdout?.on('data', (chunk: Buffer) => {
         if (stdout.length < MAX_OUTPUT) stdout += chunk.toString('utf8');
@@ -82,9 +124,20 @@ export const defaultExecutor: Executor = {
       child.on('error', (error) => {
         missing = 'code' in error && error.code === 'ENOENT';
         stderr += `${command}: ${error.message}\n`;
+        if (killTimer) clearTimeout(killTimer);
         finish(null);
       });
-      child.on('close', (code) => finish(timedOut ? null : code));
+      child.on('exit', () => {
+        if (!timedOut) return;
+        destroyStdio();
+        if (killTimer && (child.pid === undefined || !POSIX || !groupAlive(child.pid))) clearTimeout(killTimer);
+        finish(null);
+      });
+      child.on('close', (code) => {
+        if (timedOut && killTimer && (child.pid === undefined || !POSIX || !groupAlive(child.pid)))
+          clearTimeout(killTimer);
+        finish(timedOut ? null : code);
+      });
       if (options.input !== undefined && child.stdin) {
         child.stdin.on('error', () => {});
         child.stdin.end(options.input);

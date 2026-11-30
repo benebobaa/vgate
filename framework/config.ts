@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parse } from 'yaml';
+import { JUDGE_SECRET, withoutJudgeSecrets } from '../packages/verification/secrets.ts';
 import { parseDependencies, type DependencyConfig } from './deps/config.ts';
 import { parseEnvironment, type EnvironmentDecl } from './env/declare.ts';
 import { readState } from './env/lifecycle.ts';
@@ -373,17 +374,23 @@ function withoutSandboxes(rawEnv: unknown): unknown {
 
 const VAR = /\$\{([A-Z0-9_]+)(?::-([^}]*))?\}/g;
 
-function interpolate(value: unknown, where: string): unknown {
+function interpolate(
+  value: unknown,
+  where: string,
+  env: NodeJS.ProcessEnv = withoutJudgeSecrets(process.env),
+): unknown {
   if (typeof value === 'string') {
     return value.replace(VAR, (_match, name: string, fallback: string | undefined) => {
-      const found = process.env[name] ?? fallback;
+      if (JUDGE_SECRET.test(name))
+        throw new Error(`${where}: environment variable ${name} is a judge secret and cannot be used in service.yaml`);
+      const found = env[name] ?? fallback;
       if (found === undefined) throw new Error(`${where}: environment variable ${name} is required`);
       return found;
     });
   }
-  if (Array.isArray(value)) return value.map((item) => interpolate(item, where));
+  if (Array.isArray(value)) return value.map((item) => interpolate(item, where, env));
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, interpolate(item, where)]));
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, interpolate(item, where, env)]));
   }
   return value;
 }

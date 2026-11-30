@@ -80,18 +80,22 @@ running, for example ones a CI action booted, instead of creating them. vgate st
 applies the settings.
 
 `VGATE_MOBILE_PLATFORMS` (comma-separated, e.g. `ios`) runs only those platforms on this machine, for `up`, `gate`,
-`down` and `doctor`. A declared platform left out is recorded as not run, with the reason, so the verdict is partial
-and never `complete`. CI runs each platform in its own job this way.
+`down` and `doctor` (unselected platforms are skipped and `--fix` installs nothing for them). A declared platform left
+out is recorded as skipped (`not run`), so a single-platform verdict is partial and never `complete`. CI runs each
+platform in its own job this way, and `vgate decide` merges the current per-platform verdicts for the same commit/tree:
+the merged gate is complete when the union of devices that ran covers every declared device and every merged verdict
+passed with all steps.
 
 `vgate down` uninstalls the app, then shuts down and deletes only the devices `vgate up` created.
 
 ### `vgate gate`
 
 The `test` step of a mobile service runs Maestro instead of Playwright, and runs each flow on its own so every flow is
-judged separately:
+judged separately. Each flow's header `appId` must match the platform's `appId` or `${VGATE_APP_ID}`; otherwise the flow
+fails as an error before Maestro runs:
 
 ```
-maestro --device <id> test <flow> --format junit --output reports/junit/maestro-<platform>-<device>-<flow>.xml \
+maestro --device <id> test <flow> --format junit --output reports/junit/maestro-<platform>__<device>__<flow>.xml \
   --test-output-dir reports/test-results/mobile/<platform>-<device>/<flow>/
 ```
 
@@ -106,26 +110,43 @@ After each flow, vgate collects:
 - **Accessibility of the screen the flow ended on.** The view hierarchy from `maestro hierarchy` is checked against
   the `a11y` rules. v1 checks only that last screen; see Limits.
 
+Checks fail closed: if crash/ANR logs cannot be cleared or collected, or an enabled accessibility check cannot read the
+view hierarchy (or Android screen density for `touchTargets`), that flow's result is `error` and fails the verdict.
+
 The findings go to `reports/mobile/findings.jsonl`, one JSON object per line:
 `{ platform, device, flow, kind: crash|anr|a11y, rule?, message, element? }`.
 
 The verdict's `mobile` facts hold:
 
-- `devices`: each device's platform, name, model, OS version and whether it ran;
+- `devices`: each device's platform, name, model, OS version, whether it ran, and `skipped: true` for unsupported or
+  unselected platforms;
 - `flows`: per device, each flow and its result;
 - `crashes`, `anrs` and `a11y`: counts, plus the first findings.
 
 The verdict passes only when:
 
+- every runnable (supported and selected) device booted and installed the app (only unsupported or unselected platforms
+  are skipped without failing);
 - every flow passed on every device that ran;
 - no finding of a kind in `failOn` was recorded;
 - no `a11y` finding of an enabled rule was recorded;
 - nothing else in the gate failed.
 
-`complete` additionally needs every declared platform to have run.
+`complete` additionally needs every declared platform to have run (or, in `vgate decide`, merged current per-platform
+verdicts whose union covers every declared device and all steps passed).
 
 `coverage` for a mobile service checks two things: every flow under `flows/` ran on every device, and every flow
 takes at least one screenshot.
+
+### Guard
+
+`vgate guard` treats mobile configuration and flows as expectations:
+
+- Any change to `appId`, `app`, `build`, `locale`, `timezone`, or per-device `api`/`profile`/`type`/`runtime` — as well
+  as removing platforms/devices, moving `flows`, or loosening `failOn`/`a11y` — requires a human.
+- Every YAML file under `mobile.flows` recursively (`*.yaml`/`*.yml`, case-insensitive, including `config.yaml`/
+  `config.yml` and subflows) is guarded like visual baselines: modifying or deleting an existing file requires a human,
+  while adding a new file is additive (`info`).
 
 ### Evidence
 

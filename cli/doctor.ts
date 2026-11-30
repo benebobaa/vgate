@@ -321,7 +321,6 @@ async function serviceChecks(
   if (svc.mobile && !existsSync(svc.specPath)) {
     // A mobile service may have no contract of its own: its flows on devices verify it (docs/mobile.md).
     checks.push({ id: id('contract'), status: 'ok', detail: 'mobile service without a contract: verified on devices' });
-    checks.push(...(await mobileChecks(svc, mobile)));
   } else if (svc.ui && !existsSync(svc.specPath)) {
     // A UI service may have no contract of its own: the browser verifies it (docs/frontend.md).
     checks.push({ id: id('contract'), status: 'ok', detail: 'UI service without a contract: verified in the browser' });
@@ -349,6 +348,7 @@ async function serviceChecks(
         : { id: id('types'), status: 'ok', detail: 'contract types are current' },
     );
   }
+  if (svc.mobile) checks.push(...(await mobileChecks(svc, mobile)));
 
   const up = await stackUp(svc);
   if (up === undefined) {

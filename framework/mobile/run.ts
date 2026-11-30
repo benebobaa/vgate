@@ -6,6 +6,7 @@
  */
 import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { parseAllDocuments } from 'yaml';
 import { parseTestcases } from '../../cli/junit.ts';
 import type { ServiceConfig } from '../config.ts';
 import type { DeviceDriver } from './driver.ts';
@@ -40,7 +41,27 @@ export interface RunResult {
 }
 
 export const junitName = (platform: string, device: string, flow: string): string =>
-  `maestro-${platform}-${device}-${flow}.xml`;
+  `maestro-${platform}__${device}__${flow}.xml`;
+
+/** Reads the `appId` from a Maestro flow's YAML header document (the document before `---`). */
+export function flowHeaderAppId(file: string): { appId?: string; error?: string } {
+  let text: string;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    return { error: `could not read flow file: ${(error as Error).message}` };
+  }
+  const docs = parseAllDocuments(text);
+  if (docs.length === 0) return { error: 'flow file is empty' };
+  const first = docs[0];
+  if (first.errors.length > 0) return { error: `invalid YAML in flow header: ${first.errors[0].message}` };
+  const header = first.toJS() as unknown;
+  if (!header || typeof header !== 'object' || Array.isArray(header))
+    return { error: 'flow has no YAML header with appId' };
+  const appId = (header as Record<string, unknown>).appId;
+  if (typeof appId !== 'string' || appId.trim() === '') return { error: 'flow header is missing appId' };
+  return { appId: appId.trim() };
+}
 
 /** An Android emulator reaches the host at 10.0.2.2: `localhost` is the emulator itself. */
 export function appBaseUrl(platform: MobilePlatform, baseUrl: string): string {
@@ -65,7 +86,7 @@ export function countScreenshots(dir: string): number {
   let count = 0;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.isDirectory()) count += countScreenshots(join(dir, entry.name));
-    else if (IMAGE.test(entry.name)) count++;
+    else if (entry.isFile() && IMAGE.test(entry.name)) count++;
   }
   return count;
 }
@@ -99,7 +120,15 @@ export function deviceFacts(
       const up = state?.devices.find((d) => d.platform === platform && d.name === declared.name);
       const failed = state?.failed.find((d) => d.platform === platform && d.name === declared.name);
       if (unsupported)
-        facts.push({ platform, name: declared.name, model: '', os: '', ran: false, reason: unsupported });
+        facts.push({
+          platform,
+          name: declared.name,
+          model: '',
+          os: '',
+          ran: false,
+          skipped: true,
+          reason: unsupported,
+        });
       else if (!up || failed)
         facts.push({
           platform,
@@ -150,16 +179,36 @@ export async function runMobile(o: RunOptions): Promise<RunResult> {
       mkdirSync(outputDir, { recursive: true });
       const label = `${device.platform} ${device.name} ${flow.name}`;
 
+      const header = flowHeaderAppId(flow.file);
+      if (header.error || (header.appId !== cfg.appId && header.appId !== '${VGATE_APP_ID}')) {
+        const why =
+          header.error ??
+          `flow appId "${header.appId}" does not match platform appId "${cfg.appId}" (or "\${VGATE_APP_ID}")`;
+        notes.push(`${label}: ${why}`);
+        flowFacts.push({
+          platform: device.platform,
+          device: device.name,
+          flow: flow.name,
+          result: 'error',
+          screenshots: 0,
+        });
+        log(`${label}: error (${why})`);
+        continue;
+      }
+
+      let collectionFailed = false;
       const collect = async <T>(what: string, run: () => Promise<T>): Promise<T | undefined> => {
         try {
           return await run();
         } catch (error) {
+          collectionFailed = true;
           notes.push(`${label}: ${what} could not be read: ${(error as Error).message.split('\n')[0].slice(0, 200)}`);
           return undefined;
         }
       };
 
       await collect('the device log', () => driver.clearLogs(device));
+      rmSync(junitFile, { force: true });
       const started = Date.now();
       const ran1 = await runFlow(o.exec, o.maestro, {
         device: device.id,
@@ -171,7 +220,7 @@ export async function runMobile(o: RunOptions): Promise<RunResult> {
         cwd: o.svc.dir,
       });
       junit.push(junitFile);
-      const result = flowResult(ran1.code, junitFile);
+      let result = flowResult(ran1.code, junitFile);
 
       const report = await collect('the crash log', () => driver.crashes(device, cfg.appId, cfg.app, started));
       if (report) findings.push(...crashFindings(ctx, report));
@@ -179,21 +228,38 @@ export async function runMobile(o: RunOptions): Promise<RunResult> {
       if (rules.labels || rules.touchTargets) {
         const view = await viewHierarchy(o.exec, o.maestro, device.id);
         const tree = view.code === 0 ? parseHierarchy(view.stdout) : undefined;
-        if (!tree) notes.push(`${label}: no view hierarchy, accessibility of its last screen was not checked`);
-        else {
-          const min = await collect('the touch target size', () => driver.minTouchTarget(device));
-          const android = device.platform === 'android';
-          const checked = a11yFindings(ctx, tree, {
-            rules,
-            minSize: min ?? (android ? 48 : 44),
-            perUnit: android ? (device.density ?? 160) / 160 : 1,
-            unit: android ? 'dp' : 'pt',
-          });
-          findings.push(...checked.findings);
-          if (checked.capped)
-            notes.push(`${label}: more accessibility findings than are listed (the first 50 per rule)`);
+        if (!tree) {
+          collectionFailed = true;
+          notes.push(`${label}: no view hierarchy, accessibility of its last screen was not checked`);
+        } else {
+          const touch = rules.touchTargets
+            ? await collect('the touch target size', () => driver.minTouchTarget(device))
+            : { minSize: 0, perUnit: 1, unit: device.platform === 'android' ? ('dp' as const) : ('pt' as const) };
+          if (touch) {
+            const checked = a11yFindings(ctx, tree, {
+              rules,
+              minSize: touch.minSize,
+              perUnit: touch.perUnit,
+              unit: touch.unit,
+            });
+            findings.push(...checked.findings);
+            if (checked.capped)
+              notes.push(`${label}: more accessibility findings than are listed (the first 50 per rule)`);
+          } else if (rules.labels) {
+            const checked = a11yFindings(ctx, tree, {
+              rules: { labels: true, touchTargets: false },
+              minSize: 0,
+              perUnit: 1,
+              unit: device.platform === 'android' ? 'dp' : 'pt',
+            });
+            findings.push(...checked.findings);
+            if (checked.capped)
+              notes.push(`${label}: more accessibility findings than are listed (the first 50 per rule)`);
+          }
         }
       }
+
+      if (collectionFailed) result = 'error';
 
       const screenshots = countScreenshots(outputDir);
       flowFacts.push({ platform: device.platform, device: device.name, flow: flow.name, result, screenshots });

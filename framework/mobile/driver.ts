@@ -29,6 +29,16 @@ export interface Device {
   density?: number;
   /** The emulator's process id, when `vgate up` started it. */
   pid?: number;
+  /** Android AVD directory where `<resource>.ini` lives, persisted so `vgate down` deletes the right AVD. */
+  avdDir?: string;
+}
+
+export interface TouchTargetSpec {
+  /** Smallest touch target in the units of Maestro's hierarchy bounds (px on Android, pt on iOS). */
+  minSize: number;
+  /** Bounds units per dp/pt: `density / 160` on Android, `1` on iOS (same density as `minSize`). */
+  perUnit: number;
+  unit: 'dp' | 'pt';
 }
 
 export interface UpContext {
@@ -57,6 +67,10 @@ export interface DriverOptions {
   diagnosticsDir: string;
   /** Whether a process vgate started is still running (an emulator that died is not waited for). */
   alive: (pid: number) => boolean;
+  /** Sends a signal to a process vgate started; replaced by the tests so fake pids never signal real processes. */
+  kill: (pid: number, signal: NodeJS.Signals) => void;
+  /** Wall-clock milliseconds; `Date.now` by default, replaced by tests for deterministic deadline checks. */
+  now: () => number;
 }
 
 export function driverOptions(exec: Executor, overrides: Partial<DriverOptions> = {}): DriverOptions {
@@ -78,6 +92,14 @@ export function driverOptions(exec: Executor, overrides: Partial<DriverOptions> 
         return (error as NodeJS.ErrnoException).code === 'EPERM';
       }
     },
+    kill: (pid, signal) => {
+      try {
+        process.kill(pid, signal);
+      } catch {
+        // ESRCH: already exited
+      }
+    },
+    now: () => Date.now(),
     ...overrides,
   };
 }
@@ -105,8 +127,8 @@ export interface DeviceDriver<D extends AndroidDevice | IosDevice = AndroidDevic
   clearLogs(device: Device): Promise<void>;
   /** The app's crashes and ANRs since `sinceMs` (epoch); one line each. */
   crashes(device: Device, appId: string, app: string, sinceMs: number): Promise<CrashReport>;
-  /** The smallest touch target in the units of Maestro's hierarchy bounds (px on Android, points on iOS). */
-  minTouchTarget(device: Device): Promise<number>;
+  /** The smallest touch target and scale in the units of Maestro's hierarchy bounds (px on Android, pt on iOS). */
+  minTouchTarget(device: Device): Promise<TouchTargetSpec>;
 }
 
 /** The AVD or simulator name for a service's device. */

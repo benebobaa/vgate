@@ -86,6 +86,8 @@ export interface MobileFacts {
     os: string;
     /** False when the platform could not run on this machine (iOS on Linux) or the device did not boot. */
     ran: boolean;
+    /** True when the platform is unsupported on this machine or unselected via VGATE_MOBILE_PLATFORMS (not a failure). */
+    skipped?: true;
     /** Why it did not run. */
     reason?: string;
   }>;

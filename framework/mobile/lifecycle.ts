@@ -3,7 +3,7 @@
  * deterministic settings, build the app when missing and install it fresh; and the reverse, which removes only what
  * `up` created. What it did is recorded in `<reports>/stack/<service>.mobile.json`, which the gate reads.
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import type { ServiceConfig } from '../config.ts';
 import { insideService } from './config.ts';
@@ -120,19 +120,33 @@ async function buildIfMissing(
   options: UpOptions,
 ): Promise<string | undefined> {
   const where = `mobile.${platform}.app`;
-  const inService = () => insideService(svc.dir, relative(svc.dir, cfg.app), where, true);
-  if (existsSync(cfg.app)) {
-    inService(); // a link made since the config was read is still refused
-    return undefined;
-  }
+  const inspect = (): { present: boolean; error?: string } => {
+    try {
+      insideService(svc.dir, relative(svc.dir, cfg.app), where, true);
+    } catch (error) {
+      return { present: false, error: (error as Error).message };
+    }
+    try {
+      const stat = lstatSync(cfg.app);
+      if (stat.isSymbolicLink())
+        return { present: false, error: `${where}: "${relative(svc.dir, cfg.app)}" is a link; links are refused` };
+      return { present: true };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { present: false };
+      return { present: false, error: (error as Error).message };
+    }
+  };
+  const before = inspect();
+  if (before.error) return before.error;
+  if (before.present) return undefined;
   if (!cfg.build) return `${relative(svc.dir, cfg.app)} does not exist and mobile.${platform}.build is not set`;
   options.log(`${platform}: building (${cfg.build})`);
   const run = await options.exec.run('bash', ['-c', cfg.build], { cwd: svc.dir, timeoutMs: 3_600_000 });
   if (run.code !== 0)
     return `mobile.${platform}.build failed (exit ${run.code ?? 'none'}): ${firstLine(outputOf(run).split('\n').slice(-5).join('\n'))}`;
-  if (!existsSync(cfg.app))
-    return `mobile.${platform}.build ran, but ${relative(svc.dir, cfg.app)} still does not exist`;
-  inService();
+  const after = inspect();
+  if (after.error) return after.error;
+  if (!after.present) return `mobile.${platform}.build ran, but ${relative(svc.dir, cfg.app)} still does not exist`;
   return undefined;
 }
 

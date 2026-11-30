@@ -875,8 +875,9 @@ function rawMobile(text: string | undefined): Record<string, unknown> | undefine
 const MOBILE_FAIL_ON_DEFAULT = ['crash', 'anr'];
 
 /**
- * The device rules of `mobile:` loosened: a crash kind no longer failing, an accessibility rule off or skipped, a platform
- * or a device no longer run, the flows moved. Each one may only get stricter without a human.
+ * The device rules of `mobile:` changed or loosened: a crash kind no longer failing, an accessibility rule off or
+ * skipped, a platform or a device no longer run, the flows moved, or any edit to appId, app, build, locale, timezone
+ * or per-device api/profile/type/runtime.
  */
 export function mobileConfigRule(file: string, base: string | undefined, head: string | undefined): RuleOutcome {
   const result = outcome();
@@ -903,6 +904,19 @@ export function mobileConfigRule(file: string, base: string | undefined, head: s
     find(`mobile.a11y.disable now skips the rule ${rule}`);
   const flowsOf = (m: Record<string, unknown>) => (typeof m.flows === 'string' ? m.flows : 'flows');
   if (flowsOf(before) !== flowsOf(after)) find(`mobile.flows moved: ${flowsOf(before)} -> ${flowsOf(after)}`);
+  const withDefault = (value: unknown, fallback: string) => (value === undefined ? fallback : value);
+  const shown = (value: unknown) =>
+    value === undefined
+      ? '(none)'
+      : typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
+        ? String(value)
+        : JSON.stringify(value);
+  const localeBefore = withDefault(before.locale, 'en_US');
+  const localeAfter = withDefault(after.locale, 'en_US');
+  if (localeBefore !== localeAfter) find(`mobile.locale changed: ${shown(localeBefore)} -> ${shown(localeAfter)}`);
+  const tzBefore = withDefault(before.timezone, 'UTC');
+  const tzAfter = withDefault(after.timezone, 'UTC');
+  if (tzBefore !== tzAfter) find(`mobile.timezone changed: ${shown(tzBefore)} -> ${shown(tzAfter)}`);
   for (const platform of ['android', 'ios'] as const) {
     const p0 = before[platform];
     if (!isObject(p0)) continue;
@@ -911,41 +925,52 @@ export function mobileConfigRule(file: string, base: string | undefined, head: s
       find(`mobile.${platform} removed: its devices no longer run the flows`);
       continue;
     }
-    const names = (p: Record<string, unknown>) =>
+    for (const key of ['appId', 'app', 'build'] as const) {
+      if (p0[key] !== p1[key]) find(`mobile.${platform}.${key} changed: ${shown(p0[key])} -> ${shown(p1[key])}`);
+    }
+    const devicesOf = (p: Record<string, unknown>) =>
       Array.isArray(p.devices)
-        ? p.devices.flatMap((d) => (isObject(d) && typeof d.name === 'string' ? [d.name] : []))
+        ? p.devices.filter((d): d is Record<string, unknown> => isObject(d) && typeof d.name === 'string')
         : [];
-    const now = names(p1);
-    for (const device of names(p0).filter((d) => !now.includes(d)))
-      find(`mobile.${platform}.devices: ${device} no longer runs the flows`);
+    const nowByName = new Map(devicesOf(p1).map((d) => [d.name as string, d]));
+    for (const d0 of devicesOf(p0)) {
+      const name = d0.name as string;
+      const d1 = nowByName.get(name);
+      if (!d1) {
+        find(`mobile.${platform}.devices: ${name} no longer runs the flows`);
+        continue;
+      }
+      if (platform === 'android') {
+        if (d0.api !== d1.api) find(`mobile.android.devices.${name}.api changed: ${shown(d0.api)} -> ${shown(d1.api)}`);
+        const prof0 = withDefault(d0.profile, 'pixel_7');
+        const prof1 = withDefault(d1.profile, 'pixel_7');
+        if (prof0 !== prof1) find(`mobile.android.devices.${name}.profile changed: ${shown(prof0)} -> ${shown(prof1)}`);
+      } else {
+        if (d0.type !== d1.type)
+          find(`mobile.ios.devices.${name}.type changed: ${shown(d0.type)} -> ${shown(d1.type)}`);
+        if (d0.runtime !== d1.runtime)
+          find(`mobile.ios.devices.${name}.runtime changed: ${shown(d0.runtime)} -> ${shown(d1.runtime)}`);
+      }
+    }
   }
   return result;
 }
 
-/** Steps of a Maestro flow that check something: `assertVisible`, `assertNotVisible`, `assertTrue`, `assertWithAI`... */
-const countFlowAsserts = (flow: string) => (flow.match(/^\s*-\s*assert[A-Za-z]*\b/gm) ?? []).length;
-const countOptional = (flow: string) => (flow.match(/^\s*optional:\s*true\b/gm) ?? []).length;
-
 /**
- * Maestro flows are a mobile service's tests: a deleted flow, fewer checks in one, or a step newly marked
- * `optional: true` (Maestro then goes on when it fails) goes to a human, as for test sources.
+ * Maestro flows are expectations like visual baselines: modifying or deleting any existing flow file (including
+ * subflows and config.yaml/config.yml) goes to a human. Adding a new flow file is additive (`info`).
  */
-export function mobileFlowsRule(base: Map<string, string>, head: Map<string, string>): RuleOutcome {
+export function mobileFlowsRule(base: ReadonlyMap<string, string>, head: ReadonlyMap<string, string>): RuleOutcome {
   const result = outcome();
-  const find = (file: string, detail: string) => result.findings.push({ rule: 'tests-weakened', file, detail });
   for (const [file, before] of base) {
     const after = head.get(file);
-    if (after === undefined) {
-      find(file, `Maestro flow deleted (${countFlowAsserts(before)} assertions)`);
-      continue;
-    }
-    const was = countFlowAsserts(before);
-    const now = countFlowAsserts(after);
-    if (now < was) find(file, `assertions ${was} -> ${now}`);
-    const optionalWas = countOptional(before);
-    const optionalNow = countOptional(after);
-    if (optionalNow > optionalWas) find(file, `steps marked optional: true ${optionalWas} -> ${optionalNow}`);
+    if (after === undefined)
+      result.findings.push({ rule: 'tests-weakened', file, detail: 'Maestro flow file deleted' });
+    else if (after !== before)
+      result.findings.push({ rule: 'tests-weakened', file, detail: 'Maestro flow file modified' });
   }
+  for (const file of head.keys())
+    if (!base.has(file)) result.info.push({ rule: 'tests-weakened', file, detail: 'Maestro flow file added' });
   return result;
 }
 
@@ -1151,7 +1176,7 @@ export function guard(root: string, options: { service?: string; base: string | 
       TEST_DIRS(svc).flatMap((dir) => repo.headFiles(dir)),
       (path) => repo.headFile(path),
     );
-    // The service's Maestro flows (top-level *.yaml/*.yml of mobile.flows, default flows/), as the service.yaml names them.
+    // Every YAML file under mobile.flows recursively (case-insensitive *.yaml/*.yml, including config.yaml/config.yml and subflows).
     const flowSources = (
       serviceText: string | undefined,
       list: (dir: string) => string[],
@@ -1160,9 +1185,7 @@ export function guard(root: string, options: { service?: string; base: string | 
       const mobile = rawMobile(serviceText);
       if (!mobile) return new Map();
       const dir = `${svc}/${(typeof mobile.flows === 'string' ? mobile.flows : 'flows').replace(/\/+$/, '')}`;
-      const files = list(dir).filter(
-        (path) => /\.ya?ml$/.test(path) && !path.slice(dir.length + 1).includes('/') && !path.endsWith('/config.yaml'),
-      );
+      const files = list(dir).filter((path) => /\.ya?ml$/i.test(path));
       return new Map(
         files.flatMap((path) => {
           const text = read(path);

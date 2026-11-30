@@ -8,6 +8,7 @@ import {
   type Device,
   type DeviceDriver,
   type DriverOptions,
+  type TouchTargetSpec,
   type UpContext,
 } from './driver.ts';
 import { firstLine, outputOf } from './exec.ts';
@@ -59,6 +60,8 @@ export function runtimeVersion(runtime: string): string {
 
 /** How far before a flow's start a crash report may be dated and still be the flow's (see IosDriver.crashes). */
 export const CRASH_SLACK_MS = 1000;
+/** How long to wait before re-checking DiagnosticReports once when no crash report has appeared yet. */
+export const CRASH_SETTLE_MS = 3_000;
 
 /** The crash reports in a DiagnosticReports directory written since `sinceMs` for an app (bundle id or app name). */
 export function iosCrashReports(dir: string, appId: string, appName: string, sinceMs: number): string[] {
@@ -134,15 +137,26 @@ export class IosDriver implements DeviceDriver<IosDevice> {
         context.log(`ios ${device.name}: created simulator ${resource}`);
       }
       // Clean: shut down if running, erase, boot, wait for boot.
+      const bootDeadline = this.o.now() + this.o.bootTimeoutMs;
       await this.simctl(['shutdown', sim.udid]);
       const erased = await this.simctl(['erase', sim.udid]);
       if (erased.code !== 0) throw new Error(`simctl could not erase ${resource}: ${firstLine(outputOf(erased))}`);
       const booted = await this.simctl(['boot', sim.udid]);
-      if (booted.code !== 0 && !/current state: Booted/i.test(outputOf(booted)))
+      if (booted.code !== 0 && !/current state: Booted/i.test(outputOf(booted))) {
+        await this.simctl(['shutdown', sim.udid]);
+        await this.simctl(['delete', sim.udid]);
         throw new Error(`simctl could not boot ${resource}: ${firstLine(outputOf(booted))}`);
-      const status = await this.simctl(['bootstatus', sim.udid, '-b'], this.o.bootTimeoutMs);
-      if (status.code !== 0)
+      }
+      const left = bootDeadline - this.o.now();
+      const status =
+        left > 0
+          ? await this.simctl(['bootstatus', sim.udid, '-b'], left)
+          : { code: null, stdout: '', stderr: '', missing: false, timedOut: true };
+      if (status.code !== 0) {
+        await this.simctl(['shutdown', sim.udid]);
+        await this.simctl(['delete', sim.udid]);
         throw new Error(`${device.name} did not finish booting within ${Math.round(this.o.bootTimeoutMs / 1000)}s`);
+      }
     }
     // Deterministic where simctl allows it: locale and languages, reduced motion. The simulator's time zone is the
     // host's; simctl has no setting for it.
@@ -199,20 +213,27 @@ export class IosDriver implements DeviceDriver<IosDevice> {
   /** Reports already attributed to a flow: a report is counted once, even inside the next flow's slack. */
   private readonly attributed = new Set<string>();
 
-  crashes(_device: Device, appId: string, app: string, sinceMs: number): Promise<CrashReport> {
+  async crashes(_device: Device, appId: string, app: string, sinceMs: number): Promise<CrashReport> {
     const name = basename(app).replace(/\.app$/, '');
-    // A second of slack: file times can round below the flow's start, and iOS writes a report a moment after a crash.
-    const found = iosCrashReports(this.o.diagnosticsDir, appId, name, sinceMs - CRASH_SLACK_MS);
-    const fresh = found.filter((line) => {
-      const key = line.split(':')[0];
-      if (this.attributed.has(key)) return false;
-      this.attributed.add(key);
-      return true;
-    });
-    return Promise.resolve({ crashes: fresh, anrs: [] });
+    const scan = (): string[] => {
+      // A second of slack: file times can round below the flow's start, and iOS writes a report a moment after a crash.
+      const found = iosCrashReports(this.o.diagnosticsDir, appId, name, sinceMs - CRASH_SLACK_MS);
+      return found.filter((line) => {
+        const key = line.split(':')[0];
+        if (this.attributed.has(key)) return false;
+        this.attributed.add(key);
+        return true;
+      });
+    };
+    let fresh = scan();
+    if (fresh.length === 0) {
+      await this.o.sleep(CRASH_SETTLE_MS);
+      fresh = scan();
+    }
+    return { crashes: fresh, anrs: [] };
   }
 
-  minTouchTarget(): Promise<number> {
-    return Promise.resolve(44);
+  minTouchTarget(): Promise<TouchTargetSpec> {
+    return Promise.resolve({ minSize: 44, perUnit: 1, unit: 'pt' });
   }
 }

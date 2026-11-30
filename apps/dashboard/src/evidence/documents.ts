@@ -34,6 +34,8 @@ export interface MobileDeviceFact {
   model?: string;
   os?: string;
   ran?: boolean;
+  /** Not run because the platform is unsupported or unselected on that machine (not a failure). */
+  skipped?: boolean;
   reason?: string;
 }
 export interface MobileFlowFact {
@@ -455,7 +457,10 @@ export function mobileDeviceGroups(mobile: MobileFactsDoc): MobileDeviceGroup[] 
 export function mobileTone(mobile: MobileFactsDoc, verdict?: string): 'failed' | 'attention' | undefined {
   const flowsFailed = list(mobile.flows).some((f) => f.result !== 'pass');
   const crashed = (num(mobile.crashes) ?? 0) > 0 || (num(mobile.anrs) ?? 0) > 0;
-  if (flowsFailed || (num(mobile.a11y) ?? 0) > 0 || (crashed && verdict !== 'pass')) return 'failed';
+  // A device that should have run and did not (it failed to boot or install) fails the verdict; one skipped (an
+  // unsupported or unselected platform) only makes the run partial.
+  const deviceFailed = list(mobile.devices).some((d) => d.ran !== true && d.skipped !== true);
+  if (flowsFailed || deviceFailed || (num(mobile.a11y) ?? 0) > 0 || (crashed && verdict !== 'pass')) return 'failed';
   if (crashed || list(mobile.devices).some((d) => d.ran !== true)) return 'attention';
   return undefined;
 }

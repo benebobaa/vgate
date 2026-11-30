@@ -220,7 +220,7 @@ function readRegistry(root: string, svc: ServiceConfig, junit: string[]): Regist
 
 /**
  * The run's JUnit reports, as paths relative to the project root: Playwright's, or for a mobile service the one
- * Maestro wrote per flow and device (`junit/maestro-<platform>-<device>-<flow>.xml`).
+ * Maestro wrote per flow and device (`junit/maestro-<platform>__<device>__<flow>.xml`).
  */
 function readTests(
   root: string,
@@ -500,7 +500,7 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
       const step =
         name === 'test'
           ? await mobileTestStep(svc, reports, kit, maestro!, write)
-          : mobileCoverageStep(svc, reports, mobileFacts, write);
+          : mobileCoverageStep(svc, reports, mobileFacts, write, !steps.includes('test'));
       if (name === 'test') mobileFacts = step.facts;
       run = { code: step.code, output: step.output, durationMs: step.durationMs };
     } else {

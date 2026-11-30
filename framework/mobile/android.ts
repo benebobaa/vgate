@@ -13,6 +13,7 @@ import {
   type Device,
   type DeviceDriver,
   type DriverOptions,
+  type TouchTargetSpec,
   type UpContext,
 } from './driver.ts';
 import { firstLine, outputOf } from './exec.ts';
@@ -130,7 +131,7 @@ export function parseAndroidCrashes(log: string, appId: string): string[] {
   const lines = log.split('\n').map((line) => line.trimEnd());
   const out: string[] = [];
   const starts = lines.flatMap((line, i) => (line.includes('FATAL EXCEPTION') ? [i] : []));
-  const process = new RegExp(`Process: ${escapeRegExp(appId)}(?:[,\\s]|$)`);
+  const process = new RegExp(`Process: ${escapeRegExp(appId)}(?:[,:\\s]|$)`);
   for (const [n, start] of starts.entries()) {
     const window = lines.slice(start, Math.min(starts[n + 1] ?? lines.length, start + 40));
     const at = window.findIndex((line) => process.test(line));
@@ -141,10 +142,37 @@ export function parseAndroidCrashes(log: string, appId: string): string[] {
       .find((line) => line.trim() !== '' && !/^\s+at /.test(line));
     out.push(oneLine(`FATAL EXCEPTION in ${appId}: ${detail ?? 'no exception line in the log'}`));
   }
-  const native = new RegExp(`Fatal signal \\d+ \\((\\w+)\\).*\\(${escapeRegExp(appId)}\\)`);
-  for (const line of lines) {
-    const hit = native.exec(line);
-    if (hit) out.push(oneLine(`Native crash in ${appId}: ${hit[1]}`));
+  const nativeSignal = /Fatal signal \d+ \((\w+)\)/;
+  const nativeComm = new RegExp(`Fatal signal \\d+ \\((\\w+)\\).*\\(${escapeRegExp(appId)}(?::[^)]*)?\\)`);
+  const cmdline = new RegExp(`^\\s*Cmdline:\\s*${escapeRegExp(appId)}(?:[:\\s]|$)`);
+  const anyCmdline = /^\s*Cmdline:\s*\S/;
+  const nativeStarts = lines.flatMap((line, i) => (nativeSignal.test(line) ? [i] : []));
+  for (const [n, start] of nativeStarts.entries()) {
+    const line = lines[start];
+    const hit = nativeSignal.exec(line);
+    if (!hit) continue;
+    if (nativeComm.test(line)) {
+      out.push(oneLine(`Native crash in ${appId}: ${hit[1]}`));
+      continue;
+    }
+    const end = Math.min(nativeStarts[n + 1] ?? lines.length, start + 60);
+    let seenBanner = false;
+    let matched = false;
+    for (let i = start + 1; i < end; i++) {
+      const text = stripLogcatPrefix(lines[i]);
+      if (text.includes('FATAL EXCEPTION')) break;
+      if (text.includes('*** *** ***')) {
+        if (seenBanner) break;
+        seenBanner = true;
+        continue;
+      }
+      if (cmdline.test(text)) {
+        matched = true;
+        break;
+      }
+      if (anyCmdline.test(text)) break;
+    }
+    if (matched) out.push(oneLine(`Native crash in ${appId}: ${hit[1]}`));
   }
   return out;
 }
@@ -181,20 +209,19 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
     return androidTools(this.o.env);
   }
 
-  private async adb(device: string, ...args: string[]) {
-    return this.o.exec.run(this.tools().adb, ['-s', device, ...args], { timeoutMs: 60_000 });
+  private async adb(device: string, args: string[], timeoutMs = 60_000) {
+    return this.o.exec.run(this.tools().adb, ['-s', device, ...args], { timeoutMs });
   }
 
-  private async shell(device: string, command: string) {
-    return this.adb(device, 'shell', command);
+  private async shell(device: string, command: string, timeoutMs = 60_000) {
+    return this.adb(device, ['shell', command], timeoutMs);
   }
 
-  /** The AVD directory for every avdmanager and emulator call (see avdHome). */
   /** The directory the AVDs were found in (locateAvd); until then, avdHome. */
   private avdDir?: string;
 
-  private avdEnv(): NodeJS.ProcessEnv {
-    return { ANDROID_AVD_HOME: this.avdDir ?? avdHome(this.o.env) };
+  private avdEnv(dir?: string): NodeJS.ProcessEnv {
+    return { ANDROID_AVD_HOME: dir ?? this.avdDir ?? avdHome(this.o.env) };
   }
 
   /**
@@ -207,16 +234,32 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
     return found;
   }
 
+  private async terminatePid(pid: number, graceMs = 5_000): Promise<void> {
+    if (!this.o.alive(pid)) return;
+    this.o.kill(pid, 'SIGTERM');
+    const deadline = this.o.now() + graceMs;
+    while (this.o.alive(pid)) {
+      const left = deadline - this.o.now();
+      if (left <= 0) break;
+      await this.o.sleep(Math.min(this.o.pollMs, left));
+    }
+    if (this.o.alive(pid)) this.o.kill(pid, 'SIGKILL');
+  }
+
   /** Booted, timed out, or the emulator process vgate started is gone (it never boots then: no point waiting). */
   private async waitBooted(serial: string, pid?: number): Promise<'booted' | 'timeout' | 'exited'> {
-    const tries = Math.max(1, Math.ceil(this.o.bootTimeoutMs / this.o.pollMs));
-    for (let i = 0; i < tries; i++) {
+    const deadline = this.o.now() + this.o.bootTimeoutMs;
+    while (true) {
       if (pid !== undefined && !this.o.alive(pid)) return 'exited';
-      const out = await this.shell(serial, 'getprop sys.boot_completed');
+      const left = deadline - this.o.now();
+      if (left <= 0) return 'timeout';
+      const out = await this.shell(serial, 'getprop sys.boot_completed', Math.min(15_000, left));
       if (out.code === 0 && out.stdout.trim() === '1') return 'booted';
-      await this.o.sleep(this.o.pollMs);
+      if (pid !== undefined && !this.o.alive(pid)) return 'exited';
+      const remaining = deadline - this.o.now();
+      if (remaining <= 0) return 'timeout';
+      await this.o.sleep(Math.min(this.o.pollMs, remaining));
     }
-    return 'timeout';
   }
 
   private async freePort(): Promise<number> {
@@ -241,6 +284,7 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
     let created = false;
     let pid: number | undefined;
     let log: string | undefined;
+    let avdDir: string | undefined;
     if (serial) {
       const state = parseAdbDevices((await this.o.exec.run(tools.adb, ['devices'], { timeoutMs: 30_000 })).stdout).get(
         serial,
@@ -277,7 +321,7 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
         if (made.code !== 0) throw new Error(`avdmanager could not create ${resource}: ${firstLine(outputOf(made))}`);
         context.log(`android ${device.name}: created AVD ${resource}`);
       }
-      const avdDir = this.locateAvd(resource);
+      avdDir = this.locateAvd(resource);
       if (!avdDir)
         throw new Error(
           `avdmanager reported ${resource} but no ${resource}.ini is in ${avdCandidates(this.o.env).join(', ')} (see reports/stack/${context.service}.${device.name}.avdmanager.log)`,
@@ -306,7 +350,7 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
           '-prop',
           `persist.sys.locale=${bcp47(context.locale)}`,
         ],
-        { logFile: log, env: this.avdEnv() },
+        { logFile: log, env: this.avdEnv(avdDir) },
       ).pid;
       context.log(`android ${device.name}: booting ${serial}`);
     }
@@ -315,10 +359,18 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
     const booted = await this.waitBooted(serial, pid);
     if (booted === 'exited')
       throw new Error(`the emulator for ${device.name} exited before booting: ${emulatorLogTail(log)}`);
-    if (booted === 'timeout')
+    if (booted === 'timeout') {
+      if (pid !== undefined) await this.terminatePid(pid);
+      if (created) {
+        await this.o.exec.run(tools.avdmanager, ['delete', 'avd', '-n', resource], {
+          timeoutMs: 60_000,
+          env: this.avdEnv(avdDir),
+        });
+      }
       throw new Error(
         `${device.name} did not finish booting within ${Math.round(this.o.bootTimeoutMs / 1000)}s: ${emulatorLogTail(log)}`,
       );
+    }
 
     const notes: string[] = [];
     // Deterministic: no animations (all three scales), the screen on, the locale and the time zone.
@@ -333,7 +385,19 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
     const model = (await this.shell(serial, 'getprop ro.product.model')).stdout.trim();
     const os = (await this.shell(serial, 'getprop ro.build.version.release')).stdout.trim();
     const density = await this.readDensity(serial);
-    return { platform: 'android', name: device.name, id: serial, resource, created, model, os, density, pid, notes };
+    return {
+      platform: 'android',
+      name: device.name,
+      id: serial,
+      resource,
+      created,
+      model,
+      os,
+      density,
+      pid,
+      ...(avdDir ? { avdDir } : {}),
+      notes,
+    };
   }
 
   private async readDensity(serial: string): Promise<number | undefined> {
@@ -345,7 +409,7 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
   }
 
   async uninstall(device: Device, appId: string): Promise<void> {
-    await this.adb(device.id, 'uninstall', appId);
+    await this.adb(device.id, ['uninstall', appId]);
   }
 
   async install(device: Device, app: string, appId: string): Promise<void> {
@@ -360,19 +424,62 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
   async down(device: Device): Promise<string[]> {
     const removed: string[] = [];
     if (!device.created) return removed;
-    await this.adb(device.id, 'emu', 'kill');
-    const tries = Math.max(1, Math.ceil(30_000 / this.o.pollMs));
-    for (let i = 0; i < tries; i++) {
-      const listed = parseAdbDevices(
-        (await this.o.exec.run(this.tools().adb, ['devices'], { timeoutMs: 30_000 })).stdout,
-      );
-      if (!listed.has(device.id)) break;
-      await this.o.sleep(this.o.pollMs);
+    const tools = this.tools();
+    const deadline = this.o.now() + 30_000;
+    const adbTimeout = () => Math.max(1, Math.min(15_000, deadline - this.o.now()));
+
+    const listedBefore = parseAdbDevices(
+      (await this.o.exec.run(tools.adb, ['devices'], { timeoutMs: adbTimeout() })).stdout,
+    );
+    if (listedBefore.has(device.id)) {
+      const avdNameRun = await this.adb(device.id, ['emu', 'avd', 'name'], adbTimeout());
+      const runningAvd = avdNameRun.code === 0 ? firstLine(avdNameRun.stdout) : '';
+      if (runningAvd !== '' && runningAvd !== device.resource) {
+        throw new Error(`refused to kill ${device.id}: running AVD is "${runningAvd}", expected "${device.resource}"`);
+      }
+      let killed = false;
+      if (runningAvd === device.resource) {
+        const killRun = await this.adb(device.id, ['emu', 'kill'], adbTimeout());
+        if (killRun.code === 0) {
+          while (true) {
+            const left = deadline - this.o.now();
+            if (left <= 0) break;
+            const listed = parseAdbDevices(
+              (await this.o.exec.run(tools.adb, ['devices'], { timeoutMs: Math.min(15_000, left) })).stdout,
+            );
+            if (!listed.has(device.id)) {
+              killed = true;
+              break;
+            }
+            const remaining = deadline - this.o.now();
+            if (remaining <= 0) break;
+            await this.o.sleep(Math.min(this.o.pollMs, remaining));
+          }
+        }
+        if (!killed && device.pid !== undefined) {
+          await this.terminatePid(device.pid);
+          killed = !this.o.alive(device.pid);
+        }
+      } else if (device.pid !== undefined && this.o.alive(device.pid)) {
+        // `emu avd name` failed (hung emulator), but vgate's recorded pid is still alive: stop our pid.
+        await this.terminatePid(device.pid);
+        killed = !this.o.alive(device.pid);
+      } else {
+        throw new Error(
+          `refused to kill ${device.id}: could not verify AVD name (expected "${device.resource}") and recorded emulator pid is not running`,
+        );
+      }
+      if (!killed) throw new Error(`emulator ${device.id} (${device.resource}) did not stop`);
+      removed.push(`emulator ${device.id}`);
+    } else if (device.pid !== undefined && this.o.alive(device.pid)) {
+      await this.terminatePid(device.pid);
+      removed.push(`emulator ${device.id}`);
     }
-    removed.push(`emulator ${device.id}`);
-    const deleted = await this.o.exec.run(this.tools().avdmanager, ['delete', 'avd', '-n', device.resource], {
+
+    const avdDir = device.avdDir ?? this.locateAvd(device.resource);
+    const deleted = await this.o.exec.run(tools.avdmanager, ['delete', 'avd', '-n', device.resource], {
       timeoutMs: 60_000,
-      env: this.avdEnv(),
+      env: this.avdEnv(avdDir),
     });
     if (deleted.code !== 0)
       throw new Error(`avdmanager could not delete ${device.resource}: ${firstLine(outputOf(deleted))}`);
@@ -381,17 +488,31 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
   }
 
   async clearLogs(device: Device): Promise<void> {
-    await this.adb(device.id, 'logcat', '-b', 'all', '-c');
+    const run = await this.adb(device.id, ['logcat', '-b', 'all', '-c']);
+    if (run.code !== 0)
+      throw new Error(
+        `adb logcat -c on ${device.name} failed (${run.timedOut ? 'timed out' : `exit ${run.code ?? 'none'}`}): ${firstLine(outputOf(run))}`,
+      );
   }
 
   async crashes(device: Device, appId: string): Promise<CrashReport> {
-    const crash = await this.adb(device.id, 'logcat', '-b', 'crash', '-d', '-v', 'threadtime');
-    const system = await this.adb(device.id, 'logcat', '-b', 'main,system', '-d', '-v', 'threadtime');
+    const crash = await this.adb(device.id, ['logcat', '-b', 'crash', '-d', '-v', 'threadtime']);
+    if (crash.code !== 0)
+      throw new Error(
+        `adb logcat -b crash on ${device.name} failed (${crash.timedOut ? 'timed out' : `exit ${crash.code ?? 'none'}`}): ${firstLine(outputOf(crash))}`,
+      );
+    const system = await this.adb(device.id, ['logcat', '-b', 'main,system', '-d', '-v', 'threadtime']);
+    if (system.code !== 0)
+      throw new Error(
+        `adb logcat -b main,system on ${device.name} failed (${system.timedOut ? 'timed out' : `exit ${system.code ?? 'none'}`}): ${firstLine(outputOf(system))}`,
+      );
     return { crashes: parseAndroidCrashes(crash.stdout, appId), anrs: parseAndroidAnrs(system.stdout, appId) };
   }
 
-  async minTouchTarget(device: Device): Promise<number> {
-    const density = device.density ?? (await this.readDensity(device.id)) ?? 160;
-    return Math.round((48 * density) / 160);
+  async minTouchTarget(device: Device): Promise<TouchTargetSpec> {
+    const density = device.density ?? (await this.readDensity(device.id));
+    if (density === undefined)
+      throw new Error(`screen density of ${device.name} is unknown (wm density returned no dpi)`);
+    return { minSize: Math.round((48 * density) / 160), perUnit: density / 160, unit: 'dp' };
   }
 }

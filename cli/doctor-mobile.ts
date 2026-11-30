@@ -11,8 +11,10 @@ import { firstLine, outputOf, type Executor } from '../framework/mobile/exec.ts'
 import { listFlows } from '../framework/mobile/flows.ts';
 import { runtimeId } from '../framework/mobile/ios.ts';
 import { findMaestro, installMaestro, MAESTRO_VERSION, maestroOnPathVersion } from '../framework/mobile/maestro.ts';
+import type { MobilePlatform } from '../framework/mobile/types.ts';
 import type { Check } from './doctor.ts';
 import { atLeast, parseVersion } from './doctor.ts';
+import { selectedPlatforms } from './mobile.ts';
 import { CLI } from './output.ts';
 
 export interface MobileDoctorContext {
@@ -75,9 +77,17 @@ export async function maestroCheck(id: string, ctx: MobileDoctorContext): Promis
   };
 }
 
+function unselectedReason(platform: MobilePlatform, env: NodeJS.ProcessEnv): string | undefined {
+  const only = selectedPlatforms(env);
+  if (!only || only.includes(platform)) return undefined;
+  return `not selected on this machine (VGATE_MOBILE_PLATFORMS=${env.VGATE_MOBILE_PLATFORMS})`;
+}
+
 export function androidChecks(svc: ServiceConfig, ctx: MobileDoctorContext, id: (what: string) => string): Check[] {
   const android = svc.mobile?.android;
   if (!android) return [];
+  const unselected = unselectedReason('android', ctx.env);
+  if (unselected) return [{ id: id('android'), status: 'skipped', detail: unselected }];
   if (ctx.platform !== 'linux' && ctx.platform !== 'darwin')
     return [
       {
@@ -170,6 +180,8 @@ export async function iosChecks(
 ): Promise<Check[]> {
   const ios = svc.mobile?.ios;
   if (!ios) return [];
+  const unselected = unselectedReason('ios', ctx.env);
+  if (unselected) return [{ id: id('ios'), status: 'skipped', detail: unselected }];
   if (ctx.platform !== 'darwin')
     return [
       {
@@ -233,6 +245,18 @@ export function flowsCheck(svc: ServiceConfig, id: string): Check {
 /** The checks a mobile service adds to `vgate doctor`. */
 export async function mobileChecks(svc: ServiceConfig, ctx: MobileDoctorContext): Promise<Check[]> {
   const id = (what: string) => `service:${svc.name}:${what}`;
+  try {
+    selectedPlatforms(ctx.env);
+  } catch (error) {
+    return [
+      {
+        id: id('platforms'),
+        status: 'fail',
+        detail: (error as Error).message,
+        fix: 'Set VGATE_MOBILE_PLATFORMS to android, ios, or both (or unset it)',
+      },
+    ];
+  }
   return [
     flowsCheck(svc, id('flows')),
     await javaCheck(id('java'), ctx),
@@ -265,6 +289,7 @@ export async function fixAndroidImages(
   ctx: MobileDoctorContext,
   log: (line: string) => void,
 ): Promise<boolean> {
+  if (unselectedReason('android', ctx.env)) return true;
   const home = androidHome(ctx.env);
   const bin = home ? cmdlineToolsBin(home) : undefined;
   if (!home || !bin) return false;

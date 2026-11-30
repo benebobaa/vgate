@@ -5,7 +5,7 @@
  */
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { commandEnv, type ExecOptions, type ExecResult, type Executor, type StartOptions } from './exec.ts';
 
@@ -22,6 +22,8 @@ export interface FakeFlow {
   hierarchy?: unknown;
   /** Called with the device id when the flow runs, e.g. to drop an iOS crash report. */
   onRun?: (device: string) => void;
+  /** When true, Maestro exits 0 without writing the JUnit file (for testing stale JUnit cleanup). */
+  skipJunit?: boolean;
 }
 
 export interface FakeEmulator {
@@ -36,6 +38,7 @@ export interface FakeEmulator {
   props: Record<string, string>;
   crashLog: string;
   systemLog: string;
+  pid?: number;
 }
 
 export interface FakeSimulator {
@@ -70,6 +73,15 @@ export class FakeWorld {
   arch = 'x86_64';
   bootAfter = 1;
   failBuild = false;
+  failLogcat: false | true | 'clear' | 'crash' | 'system' = false;
+  failEmuKill = false;
+  failBootstatus = false;
+  readonly failInstallOn = new Set<string>();
+  densityOutput = 'Physical density: 160\n';
+  lastAvdDeleteHome: string | undefined;
+  readonly timeouts: Array<{ call: string; timeoutMs?: number }> = [];
+  readonly killed: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+  ignoreSigterm = false;
   private nextUdid = 1;
   private nextPid = 4000;
 
@@ -125,6 +137,16 @@ export class FakeWorld {
   /** DriverOptions.alive for this world: every process it started runs, except an emulator that died. */
   readonly alive = (pid: number): boolean => !this.dead.has(pid);
 
+  /** DriverOptions.kill for this world: records signals and marks the pid dead (unless SIGTERM is ignored). */
+  readonly kill = (pid: number, signal: NodeJS.Signals): void => {
+    this.killed.push({ pid, signal });
+    if (signal === 'SIGTERM' && this.ignoreSigterm) return;
+    this.dead.add(pid);
+    for (const [serial, emu] of this.emulators) {
+      if (emu.pid === pid) this.emulators.delete(serial);
+    }
+  };
+
   private start(command: string, args: string[], options?: StartOptions): { pid?: number } {
     this.calls.push([command, ...args].join(' '));
     const pid = this.nextPid++;
@@ -143,13 +165,19 @@ export class FakeWorld {
             `ERROR        | Unknown AVD name [${avd}], use -list-avds to see valid list.\n`,
           );
         }
-      } else this.emulators.set(`emulator-${port}`, this.newEmulator(avd));
+      } else {
+        const emu = this.newEmulator(avd);
+        emu.pid = pid;
+        this.emulators.set(`emulator-${port}`, emu);
+      }
     }
     return { pid };
   }
 
   private run(command: string, args: string[], options: ExecOptions = {}): Promise<ExecResult> {
-    this.calls.push([command, ...args].join(' '));
+    const call = [command, ...args].join(' ');
+    this.calls.push(call);
+    this.timeouts.push({ call, timeoutMs: options.timeoutMs });
     return Promise.resolve(this.dispatch(command, args, options));
   }
 
@@ -202,7 +230,7 @@ export class FakeWorld {
         if (line === 'getprop sys.boot_completed') return this.ok(++device.looks > device.bootAfter ? '1\n' : '\n');
         if (line === 'getprop ro.product.model') return this.ok('sdk_gphone64_x86_64\n');
         if (line === 'getprop ro.build.version.release') return this.ok('14\n');
-        if (line === 'wm density') return this.ok('Physical density: 160\n');
+        if (line === 'wm density') return this.ok(this.densityOutput);
         device.settings.push(line);
         return this.ok();
       }
@@ -211,6 +239,8 @@ export class FakeWorld {
         return had ? this.ok('Success\n') : this.fail('Failure [DELETE_FAILED_INTERNAL_ERROR]');
       }
       case 'install': {
+        if (this.failInstallOn.has(serial) || this.failInstallOn.has(device.avd))
+          return this.fail('Failure [INSTALL_FAILED_TEST_ONLY]');
         const apk = rest.at(-1) as string;
         if (!existsSync(apk)) return this.fail(`adb: failed to stat ${apk}`);
         device.installed.add('com.example.cups');
@@ -218,13 +248,23 @@ export class FakeWorld {
       }
       case 'logcat':
         if (rest.includes('-c')) {
+          if (this.failLogcat === true || this.failLogcat === 'clear') return this.fail('adb: logcat -c failed');
           device.crashLog = '';
           device.systemLog = '';
           return this.ok();
         }
-        return this.ok(rest.includes('crash') ? device.crashLog : device.systemLog);
+        if (rest.includes('crash')) {
+          if (this.failLogcat === true || this.failLogcat === 'crash') return this.fail('adb: logcat crash failed');
+          return this.ok(device.crashLog);
+        }
+        if (this.failLogcat === true || this.failLogcat === 'system') return this.fail('adb: logcat system failed');
+        return this.ok(device.systemLog);
       case 'emu':
-        if (rest[0] === 'kill') this.emulators.delete(serial);
+        if (rest[0] === 'avd' && rest[1] === 'name') return this.ok(`${device.avd}\nOK\n`);
+        if (rest[0] === 'kill') {
+          if (this.failEmuKill) return this.fail('adb: emu kill failed');
+          this.emulators.delete(serial);
+        }
         return this.ok();
       default:
         return this.fail(`adb: unknown command ${sub}`);
@@ -251,6 +291,10 @@ export class FakeWorld {
     }
     if (args[0] === 'delete') {
       const name = args[args.indexOf('-n') + 1];
+      this.lastAvdDeleteHome = options.env?.ANDROID_AVD_HOME;
+      if (this.avdmanagerWritesTo && this.lastAvdDeleteHome !== this.avdmanagerWritesTo)
+        return this.fail(`avdmanager: ${name} not found in ${this.lastAvdDeleteHome ?? '(none)'}`);
+      if (this.lastAvdDeleteHome) rmSync(join(this.lastAvdDeleteHome, `${name}.ini`), { force: true });
       return this.avds.delete(name) ? this.ok() : this.fail(`avdmanager: ${name} does not exist`);
     }
     return this.fail('avdmanager: usage');
@@ -336,7 +380,9 @@ export class FakeWorld {
         return this.ok();
       }
       case 'bootstatus':
-        return this.ok('Device already booted, nothing to do.\n');
+        return this.failBootstatus
+          ? { code: null, stdout: '', stderr: 'simctl bootstatus timed out', missing: false, timedOut: true }
+          : this.ok('Device already booted, nothing to do.\n');
       case 'spawn': {
         const s = sim(rest[0]);
         s?.defaults.push(rest.slice(1).join(' '));
@@ -390,10 +436,12 @@ export class FakeWorld {
     const dir = args[args.indexOf('--test-output-dir') + 1];
     mkdirSync(dirname(out), { recursive: true });
     mkdirSync(dir, { recursive: true });
-    writeFileSync(
-      out,
-      `<?xml version="1.0"?><testsuites><testsuite name="Test Suite" tests="1"><testcase id="${name}" name="${name}" classname="${name}">${flow.result === 'fail' ? '<failure>Assertion is false: "Order placed" is visible</failure>' : ''}</testcase></testsuite></testsuites>`,
-    );
+    if (!flow.skipJunit) {
+      writeFileSync(
+        out,
+        `<?xml version="1.0"?><testsuites><testsuite name="Test Suite" tests="1"><testcase id="${name}" name="${name}" classname="${name}">${flow.result === 'fail' ? '<failure>Assertion is false: "Order placed" is visible</failure>' : ''}</testcase></testsuite></testsuites>`,
+      );
+    }
     for (let i = 0; i < (flow.screenshots ?? 0); i++) writeFileSync(join(dir, `shot-${i}.png`), 'png');
     if (flow.result === 'fail') writeFileSync(join(dir, 'screenshot-failed.png'), 'png');
     this.lastFlow.set(serial, name);

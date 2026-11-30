@@ -143,7 +143,8 @@ const ios = (raw: Raw, where: string, seen: Set<string>): IosDevice => {
   onlyKeys(raw, ['name', 'type', 'runtime'], where);
   const name = deviceName(raw.name, where, seen);
   const type = str(raw.type, `${where}.type`);
-  if (CONTROL.test(type)) fail(`${where}.type`, 'must be a simctl device type such as "iPhone 15"');
+  if (CONTROL.test(type) || type.trimStart().startsWith('-'))
+    fail(`${where}.type`, 'must be a simctl device type such as "iPhone 15"');
   const runtime = raw.runtime === undefined ? undefined : str(raw.runtime, `${where}.runtime`);
   if (runtime !== undefined && !RUNTIME.test(runtime))
     fail(`${where}.runtime`, `"${runtime}" is not a simctl runtime such as iOS-17-5`);
@@ -159,7 +160,7 @@ export function parseMobile(raw: unknown, serviceDir: string, where = 'service.y
   if (m.android === undefined && m.ios === undefined)
     fail(where, 'declares no platform: add android: or ios: (at least one)');
 
-  const flows = insideService(serviceDir, str(m.flows, `${where}.flows`, 'flows'), `${where}.flows`, false);
+  const flows = insideService(serviceDir, str(m.flows, `${where}.flows`, 'flows'), `${where}.flows`, true);
   const locale = str(m.locale, `${where}.locale`, 'en_US');
   if (!LOCALE.test(locale)) fail(`${where}.locale`, `"${locale}" is not a locale such as en_US or id_ID`);
 
