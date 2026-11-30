@@ -236,7 +236,12 @@ function readTests(
           .map((name) => `junit/${name}`)
       : []
     : JUNIT_FILES;
-  const files = names.map((file) => join(reports, file)).filter((file) => fresh(file, since));
+  // A mobile run deletes every maestro-*.xml before its first flow (framework/mobile/run.ts), so each one there is
+  // this run's. Its age is not checked: Linux stamps files with a coarse clock that can trail Date.now() by a few
+  // milliseconds, and the first flow's report would be dropped.
+  const files = names
+    .map((file) => join(reports, file))
+    .filter((file) => (mobile ? existsSync(file) : fresh(file, since)));
   if (files.length === 0) return { files };
   return {
     tests: mergeSummaries(files.map((file) => parseJunit(readFileSync(file, 'utf8')))),
