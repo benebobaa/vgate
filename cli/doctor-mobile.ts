@@ -100,6 +100,11 @@ export function androidChecks(svc: ServiceConfig, ctx: MobileDoctorContext, id: 
     else if (!existsSync(join(bin, 'sdkmanager'))) missing.push('cmdline-tools (sdkmanager)');
     sdkOk = missing.length === 0;
   }
+  // With the command-line tools there, the rest (platform-tools, emulator) is sdkmanager's to install: --fix does it.
+  const packagesOnly =
+    home !== undefined &&
+    cmdlineToolsBin(home) !== undefined &&
+    missing.every((m) => m === 'platform-tools (adb)' || m === 'emulator');
   checks.push(
     sdkOk
       ? { id: id('android-sdk'), status: 'ok', detail: `ANDROID_HOME ${home}` }
@@ -108,6 +113,7 @@ export function androidChecks(svc: ServiceConfig, ctx: MobileDoctorContext, id: 
           status: 'fail',
           detail: `the Android SDK is incomplete: ${missing.join(', ')}`,
           fix: 'Install the Android command-line tools (https://developer.android.com/studio#command-line-tools-only), then: sdkmanager "platform-tools" "emulator", and export ANDROID_HOME',
+          ...(packagesOnly ? { autofix: true } : {}),
         },
   );
   if (sdkOk && home) {
@@ -245,7 +251,15 @@ export async function fixMaestro(ctx: MobileDoctorContext, log: (line: string) =
   return result.ok;
 }
 
-/** `--fix`: the system images of every declared Android device, through sdkmanager. */
+/** The SDK packages a device needs that are missing: `platform-tools` (adb) and `emulator`. */
+export function missingSdkPackages(home: string): string[] {
+  return [
+    ...(existsSync(join(home, 'platform-tools', 'adb')) ? [] : ['platform-tools']),
+    ...(existsSync(join(home, 'emulator', 'emulator')) ? [] : ['emulator']),
+  ];
+}
+
+/** `--fix`: the SDK packages (platform-tools, emulator) and the system images of every declared Android device. */
 export async function fixAndroidImages(
   services: ServiceConfig[],
   ctx: MobileDoctorContext,
@@ -264,11 +278,12 @@ export async function fixAndroidImages(
       ),
     ),
   ];
-  if (images.length === 0) return true;
+  const packages = [...missingSdkPackages(home), ...images];
+  if (packages.length === 0) return true;
   // Licences first: sdkmanager asks for each one, and no one is there to answer.
   const env = { ANDROID_HOME: home };
   await ctx.exec.run(sdkmanager, ['--licenses'], { input: 'y\n'.repeat(100), timeoutMs: 300_000, env });
-  for (const image of images) {
+  for (const image of packages) {
     log(`sdkmanager "${image}"`);
     const run = await ctx.exec.run(sdkmanager, [image], { input: 'y\n'.repeat(20), timeoutMs: 1_800_000, env });
     if (run.code !== 0) {

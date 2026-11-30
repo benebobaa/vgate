@@ -9,7 +9,7 @@ import type { MobileFinding } from '../framework/mobile/types.ts';
 import { readProject } from '../framework/project.ts';
 import { doctor, type Check } from './doctor.ts';
 import { gate, gateComplete, STEPS, type Verdict } from './gate.ts';
-import type { MobileHooks } from './mobile.ts';
+import { selectedPlatforms, type MobileHooks } from './mobile.ts';
 import { EXIT } from './output.ts';
 import { collect, mobileTestOf } from './push.ts';
 import { currentRuntime } from './runtime.ts';
@@ -607,6 +607,23 @@ describe('mobile: vgate gate', () => {
     assert.equal(verdict.verdict, 'fail');
   });
 
+  it('VGATE_MOBILE_PLATFORMS runs only the platforms named: the others are not run, and the verdict is never complete', async () => {
+    const s = scenario({ platform: 'darwin', arch: 'arm64' });
+    s.hooks.env = { ...s.hooks.env, VGATE_MOBILE_PLATFORMS: 'ios' };
+    const { verdict } = await upThenGate(s);
+    const android = verdict.mobile!.devices.filter((d) => d.platform === 'android');
+    assert.ok(
+      android.length > 0 && android.every((d) => !d.ran && /not selected on this machine/.test(d.reason ?? '')),
+    );
+    assert.ok(verdict.mobile!.flows.every((f) => f.platform === 'ios'));
+    assert.ok(!s.world.calls.some((c) => c.includes('avdmanager create')), 'no Android device is created');
+    assert.equal(verdict.complete, false);
+    assert.throws(
+      () => selectedPlatforms({ VGATE_MOBILE_PLATFORMS: 'windows' }),
+      /names no platform vgate knows: windows/,
+    );
+  });
+
   it('takes nothing from an earlier run: findings, JUnit and screenshots are this run only', async () => {
     const s = scenario({ ios: false });
     await stackAction(s, 'up');
@@ -685,6 +702,17 @@ describe('mobile: vgate doctor', () => {
     assert.ok(existsSync(join(s.root, 'maestro-cache', 'maestro', '2.12.1', 'maestro', 'bin', 'maestro')));
     assert.ok(s.world.calls.some((c) => c.endsWith('sdkmanager system-images;android-34;google_apis;x86_64')));
     assert.ok(s.world.calls.some((c) => c.includes('releases/download/cli-2.12.1/maestro.zip')));
+  });
+
+  it('--fix installs the missing SDK packages (emulator) with sdkmanager when the command-line tools are there', async () => {
+    const s = scenario();
+    rmSync(join(s.sdk, 'emulator'), { recursive: true, force: true });
+    const before = (await run(s)).find((c) => c.id === 'service:cups:android-sdk')!;
+    assert.equal(before.status, 'fail');
+    assert.match(before.detail, /incomplete: emulator/);
+    const after = await run(s, true);
+    assert.equal(status(after, 'android-sdk'), 'ok');
+    assert.ok(s.world.calls.some((c) => c.endsWith('sdkmanager emulator')));
   });
 
   it('on macOS checks the simulator device types and runtimes', async () => {

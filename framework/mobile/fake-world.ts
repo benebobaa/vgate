@@ -226,6 +226,14 @@ export class FakeWorld {
 
   private sdkmanager(args: string[]): ExecResult {
     if (args[0] === '--licenses') return this.ok('All SDK package licenses accepted.\n');
+    // SDK packages: what the real sdkmanager lays out, enough for the checks to find them.
+    const tools: Record<string, string> = { 'platform-tools': 'platform-tools/adb', emulator: 'emulator/emulator' };
+    if (args[0] in tools) {
+      const file = join(this.androidHome, tools[args[0]]);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, '');
+      return this.ok();
+    }
     const hit = /^system-images;android-(\d+);google_apis;(.+)$/.exec(args[0]);
     if (!hit) return this.fail(`sdkmanager: unknown package ${args[0]}`);
     mkdirSync(join(this.androidHome, 'system-images', `android-${hit[1]}`, 'google_apis', hit[2]), { recursive: true });

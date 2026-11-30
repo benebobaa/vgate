@@ -2,8 +2,8 @@
  * Android devices: emulators driven through adb, emulator, avdmanager and sdkmanager (docs/mobile.md, `vgate up`).
  * The Android SDK is `ANDROID_HOME`; a system image is `system-images;android-<api>;google_apis;<arch>`.
  */
-import { existsSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import {
   escapeRegExp,
   oneLine,
@@ -214,6 +214,7 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
       const port = await this.freePort();
       serial = `emulator-${port}`;
       const log = `${context.reportsDir}/stack/${context.service}.${device.name}.emulator.log`;
+      mkdirSync(dirname(log), { recursive: true });
       pid = this.o.exec.start(
         tools.emulator,
         [

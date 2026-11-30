@@ -390,7 +390,7 @@ const AUTOFIX: Record<string, (project: ProjectConfig, runtime: Runtime) => bool
     ).code === 0,
 };
 /** Repairs depend on each other: the runtime first, then what leads to it, then what it generates. */
-const FIX_ORDER = ['runtime', 'links', 'types', 'browser', 'maestro', 'android-images'];
+const FIX_ORDER = ['runtime', 'links', 'types', 'browser', 'maestro', 'android-sdk', 'android-images'];
 
 /** The Chromium the runtime's Playwright drives, as it reports it; undefined when the runtime cannot say. */
 function chromiumPath(runtime: Runtime): string | undefined {
@@ -502,6 +502,8 @@ export async function doctor(project: ProjectConfig, runtime: Runtime, options: 
       ...Object.fromEntries(Object.entries(AUTOFIX).map(([kind, fix]) => [kind, () => fix(project, runtime)] as const)),
       maestro: () => fixMaestro(mobile, log),
       'android-images': () => fixAndroidImages(mobileServices(), mobile, log),
+      // The same sdkmanager run installs missing SDK packages (platform-tools, emulator) before the images.
+      'android-sdk': () => fixAndroidImages(mobileServices(), mobile, log),
     };
     for (const kind of FIX_ORDER.filter((k) => failing.has(k))) {
       repaired = true;

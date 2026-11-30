@@ -49,10 +49,35 @@ export function mobileKit(hooks: MobileHooks = {}): MobileKit {
     env,
     driver: (platform) => {
       let found = drivers.get(platform);
-      if (!found) drivers.set(platform, (found = driverFor(platform, options)));
+      if (!found) drivers.set(platform, (found = selected(driverFor(platform, options), env)));
       return found;
     },
   };
+}
+
+/**
+ * `VGATE_MOBILE_PLATFORMS` (comma-separated, e.g. `ios`) runs only those platforms on this machine: a declared platform
+ * left out is reported like one this machine cannot run (not run, with the reason), so the verdict is partial, never
+ * complete. CI runs each platform in its own job this way (docs/mobile.md).
+ */
+export function selectedPlatforms(env: NodeJS.ProcessEnv): MobilePlatform[] | undefined {
+  const raw = (env.VGATE_MOBILE_PLATFORMS ?? '').trim();
+  if (raw === '') return undefined;
+  const names = raw.split(',').map((p) => p.trim().toLowerCase());
+  const unknown = names.filter((p) => !(MOBILE_PLATFORMS as readonly string[]).includes(p));
+  if (unknown.length > 0)
+    throw new Error(`VGATE_MOBILE_PLATFORMS names no platform vgate knows: ${unknown.join(', ')} (android, ios)`);
+  return names as MobilePlatform[];
+}
+
+function selected(driver: DeviceDriver, env: NodeJS.ProcessEnv): DeviceDriver {
+  const only = selectedPlatforms(env);
+  if (!only || only.includes(driver.platform)) return driver;
+  const reason = `not selected on this machine (VGATE_MOBILE_PLATFORMS=${env.VGATE_MOBILE_PLATFORMS})`;
+  return new Proxy(driver, {
+    get: (target, key, receiver) =>
+      key === 'unsupported' ? () => reason : (Reflect.get(target, key, receiver) as unknown),
+  });
 }
 
 /** Facts the `test` step leaves for the `coverage` step of the same gate (or a later `--steps coverage`). */

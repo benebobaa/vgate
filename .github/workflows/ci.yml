@@ -75,6 +75,9 @@ jobs:
     name: gate example-mobile (android)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # This job runs the android devices only; the other platform has its own job (docs/mobile.md).
+      VGATE_MOBILE_PLATFORMS: android
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -121,6 +124,9 @@ jobs:
     name: gate example-mobile (ios)
     runs-on: macos-latest
     timeout-minutes: 45
+    env:
+      # This job runs the ios devices only; the other platform has its own job (docs/mobile.md).
+      VGATE_MOBILE_PLATFORMS: ios
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

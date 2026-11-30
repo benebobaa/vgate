@@ -77,6 +77,10 @@ For each declared platform this machine can run, and each device of it:
 running, for example ones a CI action booted, instead of creating them. vgate still installs the app fresh and
 applies the settings.
 
+`VGATE_MOBILE_PLATFORMS` (comma-separated, e.g. `ios`) runs only those platforms on this machine, for `up`, `gate`,
+`down` and `doctor`. A declared platform left out is recorded as not run, with the reason, so the verdict is partial
+and never `complete`. CI runs each platform in its own job this way.
+
 `vgate down` uninstalls the app, then shuts down and deletes only the devices `vgate up` created.
 
 ### `vgate gate`
