@@ -131,7 +131,10 @@ export class FakeWorld {
     if (basename(command) === 'emulator') {
       const avd = args[args.indexOf('-avd') + 1];
       const port = args[args.indexOf('-port') + 1];
-      if (this.emulatorDies || !this.avds.has(avd)) {
+      // A real emulator finds the AVD only through ANDROID_AVD_HOME (when set): a .ini elsewhere is unknown to it.
+      const avdHomeDir = options?.env?.ANDROID_AVD_HOME;
+      const findable = !avdHomeDir || existsSync(join(avdHomeDir, `${avd}.ini`));
+      if (this.emulatorDies || !this.avds.has(avd) || !findable) {
         this.dead.add(pid);
         if (options?.logFile) {
           mkdirSync(dirname(options.logFile), { recursive: true });
@@ -155,7 +158,7 @@ export class FakeWorld {
       case 'adb':
         return this.adb(args);
       case 'avdmanager':
-        return this.avdmanager(args);
+        return this.avdmanager(args, options);
       case 'sdkmanager':
         return this.sdkmanager(args);
       case 'xcrun':
@@ -228,10 +231,22 @@ export class FakeWorld {
     }
   }
 
-  private avdmanager(args: string[]): ExecResult {
+  /**
+   * Where the fake avdmanager writes `<name>.ini`: the ANDROID_AVD_HOME it is given, unless a test makes it write
+   * elsewhere (as a real one did in CI: somewhere the emulator did not look).
+   */
+  avdmanagerWritesTo: string | undefined;
+
+  private avdmanager(args: string[], options: ExecOptions): ExecResult {
     if (args[0] === 'list') return this.ok([...this.avds].join('\n') + '\n');
     if (args[0] === 'create') {
-      this.avds.add(args[args.indexOf('-n') + 1]);
+      const name = args[args.indexOf('-n') + 1];
+      this.avds.add(name);
+      const dir = this.avdmanagerWritesTo ?? options.env?.ANDROID_AVD_HOME;
+      if (dir) {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, `${name}.ini`), `path=${join(dir, `${name}.avd`)}\n`);
+      }
       return this.ok();
     }
     if (args[0] === 'delete') {

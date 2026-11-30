@@ -121,7 +121,8 @@ environments:
   mkdirSync(diagnostics);
   const hooks: MobileHooks = {
     exec: world.exec,
-    env: { ANDROID_HOME: sdk, ...options.env },
+    // The AVDs live in the scenario (never the real ~/.android); XDG too, for the test of an avdmanager that writes there.
+    env: { ANDROID_HOME: sdk, ANDROID_AVD_HOME: join(root, 'avd'), XDG_CONFIG_HOME: join(root, 'xdg'), ...options.env },
     driver: {
       platform,
       arch,
@@ -606,6 +607,21 @@ describe('mobile: vgate gate', () => {
     assert.equal(verdict.steps[1].status, 'fail');
     assert.deepEqual(verdict.coverage?.untested, ['order [android pixel-34]: no screenshot']);
     assert.equal(verdict.verdict, 'fail');
+  });
+
+  it('an avdmanager that writes the AVD elsewhere: vgate finds it and points the emulator there', async () => {
+    const s = scenario({ ios: false });
+    s.world.avdmanagerWritesTo = join(s.root, 'xdg', '.android', 'avd');
+    const up = await stackAction(s, 'up');
+    assert.equal(up.ok, true, up.summary);
+    const started = s.world.calls.find((c) => c.includes('-avd vgate-cups-pixel-34'));
+    assert.ok(started, 'the emulator was started');
+    assert.ok(existsSync(join(s.root, 'xdg', '.android', 'avd', 'vgate-cups-pixel-34.ini')));
+    // Nowhere to be found: the error says where it looked, and points at avdmanager's own output.
+    const lost = scenario({ ios: false });
+    lost.world.avdmanagerWritesTo = join(lost.root, 'nowhere-known');
+    const failed = await stackAction(lost, 'up');
+    assert.match(failed.summary, /no vgate-cups-pixel-34\.ini is in .*avdmanager\.log/);
   });
 
   it('an emulator that exits before booting fails up at once, with the reason from its log', async () => {

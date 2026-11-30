@@ -2,7 +2,7 @@
  * Android devices: emulators driven through adb, emulator, avdmanager and sdkmanager (docs/mobile.md, `vgate up`).
  * The Android SDK is `ANDROID_HOME`; a system image is `system-images;android-<api>;google_apis;<arch>`.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -32,6 +32,23 @@ export interface AndroidTools {
  */
 export function avdHome(env: NodeJS.ProcessEnv): string {
   return env.ANDROID_AVD_HOME || join(env.HOME ?? homedir(), '.android', 'avd');
+}
+
+/**
+ * Every directory a version of avdmanager may write AVDs to, in the order the emulator searches (ANDROID_AVD_HOME,
+ * ANDROID_SDK_HOME/avd, then the user's home) plus the newer ANDROID_USER_HOME and XDG locations.
+ */
+export function avdCandidates(env: NodeJS.ProcessEnv): string[] {
+  const home = env.HOME ?? homedir();
+  const dirs = [
+    avdHome(env),
+    env.ANDROID_USER_HOME && join(env.ANDROID_USER_HOME, 'avd'),
+    env.ANDROID_SDK_HOME && join(env.ANDROID_SDK_HOME, 'avd'),
+    env.ANDROID_SDK_HOME && join(env.ANDROID_SDK_HOME, '.android', 'avd'),
+    join(home, '.android', 'avd'),
+    join(env.XDG_CONFIG_HOME || join(home, '.config'), '.android', 'avd'),
+  ];
+  return [...new Set(dirs.filter((d): d is string => typeof d === 'string' && d !== ''))];
 }
 
 /** The last error lines of an emulator log (or why there are none), one line, for an error message. */
@@ -173,8 +190,21 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
   }
 
   /** The AVD directory for every avdmanager and emulator call (see avdHome). */
+  /** The directory the AVDs were found in (locateAvd); until then, avdHome. */
+  private avdDir?: string;
+
   private avdEnv(): NodeJS.ProcessEnv {
-    return { ANDROID_AVD_HOME: avdHome(this.o.env) };
+    return { ANDROID_AVD_HOME: this.avdDir ?? avdHome(this.o.env) };
+  }
+
+  /**
+   * Where avdmanager really put `<name>.ini`: avdHome first, then every place a version of the tools is known to use.
+   * The emulator is then pointed at that directory, so the two can never disagree again.
+   */
+  private locateAvd(name: string): string | undefined {
+    const found = avdCandidates(this.o.env).find((dir) => existsSync(join(dir, `${name}.ini`)));
+    if (found) this.avdDir = found;
+    return found;
   }
 
   /** Booted, timed out, or the emulator process vgate started is gone (it never boots then: no point waiting). */
@@ -241,9 +271,18 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
           ],
           { input: 'no\n', timeoutMs: 120_000, env: this.avdEnv() },
         );
+        const avdLog = `${context.reportsDir}/stack/${context.service}.${device.name}.avdmanager.log`;
+        mkdirSync(dirname(avdLog), { recursive: true });
+        writeFileSync(avdLog, `${made.stdout}\n${made.stderr}`);
         if (made.code !== 0) throw new Error(`avdmanager could not create ${resource}: ${firstLine(outputOf(made))}`);
         context.log(`android ${device.name}: created AVD ${resource}`);
       }
+      const avdDir = this.locateAvd(resource);
+      if (!avdDir)
+        throw new Error(
+          `avdmanager reported ${resource} but no ${resource}.ini is in ${avdCandidates(this.o.env).join(', ')} (see reports/stack/${context.service}.${device.name}.avdmanager.log)`,
+        );
+      context.log(`android ${device.name}: AVD in ${avdDir}`);
       // A device with vgate's name is vgate's own (a leftover of an interrupted run, or just made): it is wiped on
       // boot and `vgate down` removes it. Only an attached device is never touched.
       created = true;
