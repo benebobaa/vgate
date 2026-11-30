@@ -26,6 +26,7 @@ import {
   loadLadder,
   noLadder,
   promoteRelease,
+  recheckRunner,
   recordSignOff,
   RELEASE_SELECT,
   releaseJson,
@@ -158,6 +159,7 @@ export function stageRoutes(api: Hono<AppEnv>, deps: Deps): void {
     if (ladder.length === 0) throw noLadder();
     const builds = sortedBuilds(input.builds);
     const created = await transaction(db, async (tx) => {
+      await recheckRunner(tx, runner.id, { createReleases: Boolean(runner.ci_identity_id) });
       const type = runner.ci_identity_id ? 'ci' : 'runner';
       const inserted = (
         await tx.query(

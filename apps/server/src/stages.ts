@@ -231,10 +231,20 @@ export const createdByJson = (r: ReleaseRow): PublicActor =>
   actorOf({ type: r.created_by_type, runner: r.runner_name, ci: r.ci_name });
 
 /**
+ * How far a release has climbed the ladder as it is now: the first stage always (it is on it from creation), then each
+ * next stage only while that stage has a promotion of its own. Nothing is inferred from a later stage's promotion: a
+ * reordered ladder, or a stage added below a promoted one, must be climbed again on its evidence (fails closed).
+ */
+export function reachedIndex(ladder: readonly { name: string }[], promoted: (stage: string) => boolean): number {
+  let k = 0;
+  while (k + 1 < ladder.length && promoted(ladder[k + 1].name)) k++;
+  return k;
+}
+
+/**
  * Each release's ladder status as it is now (the ladder as it is now): per stage the decisions on the release's digests
- * at that stage, each person's latest sign-off, and the state of entering the stage. A stage below the release's
- * highest promoted one counts as passed even where no promotion row exists (a stage added later); the first stage is
- * always promoted, from creation.
+ * at that stage, each person's latest sign-off, and the state of entering the stage. Stages up to `reachedIndex` are
+ * promoted; the one after it is judged by the evidence of the stage before it; the rest are not reached.
  */
 export async function evaluateReleases(
   db: Queryable,
@@ -309,10 +319,7 @@ export async function evaluateReleases(
       };
     });
 
-    let highest = 0;
-    ladder.forEach((s, i) => {
-      if (promotions.has(s.name)) highest = Math.max(highest, i);
-    });
+    const highest = reachedIndex(ladder, (name) => promotions.has(name));
 
     const stages: StageStatus[] = ladder.map((stage, k) => {
       const own = evidence[k];
@@ -436,7 +443,7 @@ export async function recordSignOff(db: Db, input: SignOffInput) {
         (r) => r.stage as string,
       ),
     );
-    const highest = Math.max(0, ...ladder.map((s, i) => (promoted.has(s.name) ? i : 0)));
+    const highest = reachedIndex(ladder, (name) => promoted.has(name));
     if (index > highest) throw conflict(`The release has not reached ${input.stage} yet.`);
     const row = (
       await tx.query(
@@ -472,6 +479,36 @@ export async function recordSignOff(db: Db, input: SignOffInput) {
   });
 }
 
+/**
+ * Re-checks a runner credential inside the transaction that acts on it, under a share lock on the runner (and its CI
+ * identity, which deletion locks for update): a credential revoked, expired or whose identity was removed after the
+ * request was authenticated, but before this transaction, acts on nothing.
+ */
+export async function recheckRunner(
+  tx: Queryable,
+  runnerId: string,
+  need: { promoteTo?: string; createReleases?: boolean } = {},
+): Promise<void> {
+  const row = (
+    await tx.query(
+      `SELECT r.revoked_at, (r.expires_at IS NOT NULL AND r.expires_at <= now()) AS expired, r.ci_identity_id,
+              i.deleted_at, i.can_promote, i.can_create_releases
+         FROM runners r LEFT JOIN ci_identities i ON i.id = r.ci_identity_id
+        WHERE r.id = $1 FOR SHARE OF r`,
+      [runnerId],
+    )
+  ).rows[0];
+  if (!row || row.revoked_at || row.expired) throw forbidden('The runner credential has been revoked or has expired.');
+  if (!row.ci_identity_id) return;
+  const identity = (
+    await tx.query('SELECT deleted_at FROM ci_identities WHERE id = $1 FOR SHARE', [row.ci_identity_id])
+  ).rows[0];
+  if (!identity || identity.deleted_at) throw forbidden('The CI identity was removed.');
+  if (need.promoteTo !== undefined && !(row.can_promote as string[]).includes(need.promoteTo))
+    throw forbidden(`This CI identity may not promote to ${need.promoteTo}.`);
+  if (need.createReleases && !row.can_create_releases) throw forbidden('This CI identity may not create releases.');
+}
+
 export type PromotionActor =
   | { type: 'user'; user: SessionUser; role: string | null }
   | { type: 'ci'; runner: { id: string; name: string }; identity: { id: string; name: string } };
@@ -496,6 +533,7 @@ export async function promoteRelease(
 ): Promise<{ promotion: PromotionJson; created: boolean }> {
   return transaction(db, async (tx) => {
     const release = await lockRelease(tx, input.projectId, input.version);
+    if (input.actor.type === 'ci') await recheckRunner(tx, input.actor.runner.id, { promoteTo: input.to });
     const ladder = (await loadLadder(tx, input.projectId)).stages;
     if (ladder.length === 0) throw noLadder();
     const index = ladder.findIndex((s) => s.name === input.to);
@@ -507,8 +545,8 @@ export async function promoteRelease(
       return {
         created: false,
         promotion: {
-          // A stage reached without a promotion of its own (the first, or one added below a promoted stage) answers with
-          // the release itself as its id: there is nothing else to point at.
+          // The first stage, reached at creation, may have no promotion of its own (the ladder changed since): it answers
+          // with the release itself as its id; every other promoted stage has its own row (reachedIndex).
           id: (row?.id as string | undefined) ?? release.id,
           stage: input.to,
           at: status.promotedAt ?? iso(release.created_at)!,
@@ -524,8 +562,13 @@ export async function promoteRelease(
     const by = input.actor;
     const row = (
       await tx.query(
+        // A row can exist from an older order of the ladder (it no longer counts, see reachedIndex): this promotion,
+        // judged on today's evidence, replaces it; the audit log keeps both.
         `INSERT INTO release_promotions (release_id, stage, at, by_type, by_user, by_runner, evidence)
-         VALUES ($1, $2, clock_timestamp(), $3, $4, $5, $6::text::jsonb) RETURNING *`,
+         VALUES ($1, $2, clock_timestamp(), $3, $4, $5, $6::text::jsonb)
+         ON CONFLICT (release_id, stage) DO UPDATE SET at = EXCLUDED.at, by_type = EXCLUDED.by_type,
+           by_user = EXCLUDED.by_user, by_runner = EXCLUDED.by_runner, evidence = EXCLUDED.evidence
+         RETURNING *`,
         [
           release.id,
           input.to,

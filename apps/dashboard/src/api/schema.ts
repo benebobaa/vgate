@@ -3258,7 +3258,9 @@ export interface paths {
          *     https from `<issuer>/.well-known/openid-configuration`, cached 10 minutes, refetched once on an unknown `kid`);
          *     `iss` in `VGATE_CI_OIDC_ISSUERS`; `aud` equal to `VGATE_CI_OIDC_AUDIENCE` (default the public URL); `exp`, `nbf`,
          *     `iat` within 60 s of skew; `iat` at most 10 minutes old; `jti` never exchanged before (kept until the token
-         *     expires). The claims must match exactly one CI identity of the project, else 403 with one message for "no
+         *     expires). A replayed token (401) or an already registered key (400) is refused before any project or identity is
+         *     looked at. An unknown `kid` refetches the keys at most once a minute. GitLab's bare `ref` is qualified by `ref_type`
+         *     (`refs/heads/...`, `refs/tags/...`); without one the token carries no ref. The claims must match exactly one CI identity of the project, else 403 with one message for "no
          *     identity" and "no match" (also for a token without a repository id, or of another repository id than the
          *     identity pinned). The ephemeral runner expires at `min(token exp + 50 min, now + 1 h)`. Audited as
          *     `ci_token.exchanged`. Anonymous body limits and rate limits apply.
@@ -4378,9 +4380,11 @@ export interface components {
         TokenExchangeResult: {
             /**
              * Format: uuid
-             * @description sent as X-Vgate-Runner on signed requests
+             * @description the ephemeral runner's id
              */
             runnerId: string;
+            /** @description sent as X-Vgate-Runner and as the evidence envelope's keyId on signed requests */
+            keyId: string;
             /** Format: date-time */
             expiresAt: string;
             identity: {

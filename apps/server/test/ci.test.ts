@@ -3,7 +3,7 @@
  * runners and what a CI credential may do, against a real server whose issuers' keys are served from memory.
  */
 import assert from 'node:assert/strict';
-import { createPublicKey, generateKeyPairSync, sign } from 'node:crypto';
+import { createPublicKey, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { afterAll as after, beforeAll as before, describe, test } from 'bun:test';
 import { CiTokenError, createCiOidc, httpsJson, identityMatches, mapClaims } from '../src/ci-oidc.ts';
 import { ConfigError, loadConfig } from '../src/config.ts';
@@ -189,26 +189,25 @@ describe('CI token verification', () => {
     await verifier().verify(github.mint(github.claims({ iat: t - 9 * 60, exp: t + 300 })));
   });
 
-  test('an unknown kid makes the verifier fetch the keys once more, and a rotated key is then found', async () => {
+  test('an unknown kid refetches the keys at most once a minute, and a rotated key is then found', async () => {
     github.fetched = [];
-    const v = verifier();
+    let clock = Date.now();
+    const v = verifier([GITHUB], () => clock);
     const ghost = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const forged = () => github.mint(github.claims(), { kid: 'ghost', alg: 'RS256', key: ghost.privateKey });
     // The first request fetches the keys anyway: an unknown kid is no reason to fetch twice in a row.
-    await refused(
-      github.mint(github.claims(), { kid: 'ghost', alg: 'RS256', key: ghost.privateKey }),
-      /key the issuer does not publish/,
-      v,
-    );
+    await refused(forged(), /key the issuer does not publish/, v);
     assert.equal(github.jwksFetches, 1);
-    // With the keys cached, an unknown kid is fetched for exactly once, and is still unknown.
-    await refused(
-      github.mint(github.claims(), { kid: 'ghost', alg: 'RS256', key: ghost.privateKey }),
-      /key the issuer does not publish/,
-      v,
-    );
+    // Forged tokens with unknown kids within the cooldown fetch nothing (they must not drive outbound requests).
+    for (let i = 0; i < 10; i++) await refused(forged(), /key the issuer does not publish/, v);
+    assert.equal(github.jwksFetches, 1, 'no refetch within a minute of the last fetch');
+    // After the cooldown, an unknown kid is fetched for exactly once more.
+    clock += 61_000;
+    await refused(forged(), /key the issuer does not publish/, v);
     assert.equal(github.jwksFetches, 2);
-    // The issuer rotates: the new kid is found by that one refetch.
+    // The issuer rotates: after the cooldown the new kid is found by that one refetch.
     github.add('rsa2', 'RS256', ghost.publicKey, ghost.privateKey);
+    clock += 61_000;
     await v.verify(github.mint(github.claims(), { kid: 'rsa2' }));
     assert.equal(github.jwksFetches, 3);
     await v.verify(github.mint(github.claims(), { kid: 'rsa2' }));
@@ -248,6 +247,7 @@ describe('CI token verification', () => {
     const gl = mapClaims({
       project_path: 'acme/payments',
       ref: 'main',
+      ref_type: 'branch',
       sha: 'abc',
       ci_config_ref_uri: 'gitlab.com/acme/payments//.gitlab-ci.yml@refs/heads/main',
       pipeline_id: '99',
@@ -257,13 +257,13 @@ describe('CI token verification', () => {
     });
     assert.deepEqual(gl.match, {
       repository: 'acme/payments',
-      ref: 'main',
+      ref: 'refs/heads/main',
       workflowRef: 'gitlab.com/acme/payments//.gitlab-ci.yml@refs/heads/main',
       environment: 'prod',
     });
     assert.deepEqual(gl.record, {
       repository: 'acme/payments',
-      ref: 'main',
+      ref: 'refs/heads/main',
       sha: 'abc',
       workflow: 'gitlab.com/acme/payments//.gitlab-ci.yml@refs/heads/main',
       runId: '99',
@@ -628,6 +628,46 @@ describe('CI identities, token exchange and what a CI credential may do', () => 
     assert.equal((await w.admin.del(`/projects/shop/ci-identities/${strict.body.id}`)).status, 204);
   });
 
+  test('a GitLab tag named like a protected branch never matches a branch identity (ref_type qualifies the ref)', async () => {
+    // GitLab's ref is bare; without ref_type a tag `main` would pass for the protected branch `main`.
+    assert.equal(mapClaims({ project_path: 'acme/p', ref: 'main', ref_type: 'tag' }).match.ref, 'refs/tags/main');
+    assert.equal(mapClaims({ project_path: 'acme/p', ref: 'main' }).match.ref, undefined, 'no ref_type: no ref');
+    assert.equal(mapClaims({ project_path: 'acme/p', ref: 'main', ref_type: 'other' }).match.ref, undefined);
+    const branchOnly = await w.admin.post('/projects/shop/ci-identities', {
+      name: 'protected main',
+      issuer: GITLAB,
+      claims: { repository: 'acme/guarded', ref: 'refs/heads/main' },
+      pushStages: ['sit'],
+      canCreateReleases: true,
+    });
+    assertStatus(branchOnly, 201);
+    const base = {
+      repository: undefined,
+      job_workflow_ref: undefined,
+      project_path: 'acme/guarded',
+      ref: 'main',
+    };
+    const tag = await exchange(w, {
+      project: 'shop',
+      idToken: gitlab.mint(gitlab.claims({ ...base, ref_type: 'tag' })),
+      publicKey: ephemeralKey().publicKey,
+    });
+    assert.equal(tag.status, 403, 'a tag named main is not the branch main');
+    const noType = await exchange(w, {
+      project: 'shop',
+      idToken: gitlab.mint(gitlab.claims({ ...base })),
+      publicKey: ephemeralKey().publicKey,
+    });
+    assert.equal(noType.status, 403, 'a token without ref_type names no ref');
+    const branch = await exchange(w, {
+      project: 'shop',
+      idToken: gitlab.mint(gitlab.claims({ ...base, ref_type: 'branch' })),
+      publicKey: ephemeralKey().publicKey,
+    });
+    assertStatus(branch, 200);
+    assert.equal((await w.admin.del(`/projects/shop/ci-identities/${branchOnly.body.id}`)).status, 204);
+  });
+
   test('GitLab tokens are read by GitLab names: project_path, ci_config_ref_uri, pipeline_id and user_login', async () => {
     const created = await w.admin.post('/projects/shop/ci-identities', {
       name: 'payments pipeline',
@@ -660,7 +700,7 @@ describe('CI identities, token exchange and what a CI credential may do', () => 
     // Another project_path is another project.
     const wrong = await exchange(w, {
       project: 'shop',
-      idToken: gitlab.mint({ ...claims, project_path: 'acme/payments-fork' }),
+      idToken: gitlab.mint({ ...claims, jti: randomUUID(), project_path: 'acme/payments-fork' }),
       publicKey: ephemeralKey().publicKey,
     });
     assert.equal(wrong.status, 403);
@@ -671,6 +711,30 @@ describe('CI identities, token exchange and what a CI credential may do', () => 
       (await runnerRequest(w, runner, '/projects/shop/releases/0.9.0/promotions', { to: 'uat' })).status,
       403,
     );
+  });
+
+  test('a reused key or a replayed token gets the same answer whatever project is named (no cross-project oracle)', async () => {
+    const first = await ciLogin(github.claims());
+    assertStatus(first.reply, 200);
+    // The registered key, sent with a fresh token, to a project with an identity and to ones without: one answer.
+    const statuses = new Set<number>();
+    for (const project of ['shop', 'other-project', 'no-such-project']) {
+      const reply = await exchange(w, {
+        project,
+        idToken: github.mint(github.claims()),
+        publicKey: first.key.publicKey,
+      });
+      statuses.add(reply.status);
+      assert.match(reply.body.message, /already registered/, project);
+    }
+    assert.deepEqual([...statuses], [400]);
+    // A token already exchanged, replayed against any project: one answer.
+    const once = github.claims();
+    assertStatus((await ciLogin(once)).reply, 200);
+    for (const project of ['shop', 'other-project', 'no-such-project']) {
+      const reply = await exchange(w, { project, idToken: github.mint(once), publicKey: ephemeralKey().publicKey });
+      assert.equal(reply.status, 401, project);
+    }
   });
 
   test('the key must be a fresh Ed25519 key: bad input is 400, and a key already registered is refused', async () => {

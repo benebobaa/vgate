@@ -183,6 +183,12 @@ export function exchange(w: World, body: Record<string, unknown>) {
 }
 
 /** Turns a successful exchange into something that can sign requests like a runner. */
-export function ciRunner(reply: { body: { runnerId: string } }, key: ReturnType<typeof ephemeralKey>): Runner {
-  return { keyId: key.keyId, runnerId: reply.body.runnerId, privateKey: key.privateKey, publicKey: key.pem };
+export function ciRunner(
+  reply: { body: { runnerId: string; keyId: string } },
+  key: ReturnType<typeof ephemeralKey>,
+): Runner {
+  // Signs with the keyId the SERVER returned (what the CLI uses), and checks it is the key's own id.
+  if (reply.body.keyId !== key.keyId)
+    throw new Error(`the exchange answered keyId ${reply.body.keyId}, not the key's ${key.keyId}`);
+  return { keyId: reply.body.keyId, runnerId: reply.body.runnerId, privateKey: key.privateKey, publicKey: key.pem };
 }

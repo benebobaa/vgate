@@ -674,6 +674,31 @@ describe('stage ladder and releases', () => {
     await setLadder(w);
   });
 
+  test('a reordered ladder never turns a promotion row into evidence: stages are reached in order, each on its own', async () => {
+    // A fresh release is on sit (its creation row) and nothing else: no run, no sign-off anywhere.
+    const release = await newRelease();
+    // An admin moves sit last. Nothing may now count as promoted except the new first stage (where it starts).
+    await setLadder(w, [LADDER[1], LADDER[2], LADDER[0]]);
+    const r = await getRelease(w.admin, release.version);
+    assert.deepEqual(
+      r.ladder.map((s: any) => [s.stage, s.state]),
+      [
+        ['uat', 'promoted'],
+        ['production', 'waiting'],
+        ['sit', 'not-reached'],
+      ],
+    );
+    // Neither production (no evidence at uat) nor sit (out of order) can be promoted to, or reported as reached.
+    const prod = await qa.client.post(`/projects/shop/releases/${release.version}/promotions`, { to: 'production' });
+    assert.equal(prod.status, 409);
+    assert.ok(prod.body.reasons.length > 0);
+    assert.equal(
+      (await qa.client.post(`/projects/shop/releases/${release.version}/promotions`, { to: 'sit' })).status,
+      409,
+    );
+    await setLadder(w);
+  });
+
   test('releases are listed newest first, a page at a time, to every member and nobody else', async () => {
     const all = await w.admin.get('/projects/shop/releases?limit=200');
     assertStatus(all, 200);

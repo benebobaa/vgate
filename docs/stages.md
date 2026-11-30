@@ -76,8 +76,12 @@ PUT /api/v1/projects/{slug}/stages
 - 1 to 10 stages, unique names (the bundle `stage` pattern `^[a-z0-9][a-z0-9_-]{0,31}$`), in ladder order. `signOff`
   defaults to `{ required: 0, roles: [] }`.
 - A project with no ladder has none: release endpoints answer 409 ("this project has no stage ladder").
-- The ladder can change while releases are on it. Promotions already recorded stand. Eligibility is always computed
-  against the ladder as it is now, and a stage that was removed no longer counts.
+- The ladder can change while releases are on it. Eligibility is always computed against the ladder as it is now, and
+  a release is on a stage only when every stage before it was promoted on its own, in order: the first stage from
+  creation, each later one by its own promotion. Nothing is inferred from a later stage. A stage that was removed no
+  longer counts. A stage added, or moved, below a promoted one must be climbed on its evidence. A promotion row left
+  out of order by a reorder counts for nothing until the release is promoted there again, which replaces it. The audit
+  log keeps both.
 - Project admins only (403 otherwise). Audited as `stages.updated`, with the old and the new ladder.
 
 ## Releases
@@ -150,7 +154,9 @@ POST /api/v1/projects/{slug}/ci-identities          (project admin)
   `https://token.actions.githubusercontent.com,https://gitlab.com`; add a self-hosted GitLab there. The audience a
   token must carry is `VGATE_CI_OIDC_AUDIENCE` (default: the server's `VGATE_PUBLIC_URL`).
 - Claims are matched exactly, with no patterns: `repository` against `repository` (GitHub) or `project_path` (GitLab);
-  `ref` against `ref`; `workflowRef` against `job_workflow_ref` (GitHub) or `ci_config_ref_uri` (GitLab); `environment`
+  `ref` against `ref`, always a full ref (`refs/heads/main`, `refs/tags/v1`; GitLab's bare `ref` is qualified by its
+  `ref_type`, and a GitLab token without a `branch` or `tag` `ref_type` carries no ref, so it never matches an identity
+  that names one); `workflowRef` against `job_workflow_ref` (GitHub) or `ci_config_ref_uri` (GitLab); `environment`
   against `environment`. An omitted claim is not checked. `repository` is required.
 - The repository's numeric id (GitHub `repository_id`, GitLab `project_id`) is pinned at the identity's first
   successful exchange, and a token without one never matches. A repository renamed or deleted, and another created
@@ -163,7 +169,7 @@ POST /api/v1/projects/{slug}/ci-identities          (project admin)
 ```http
 POST /api/v1/ci/token-exchange                       (no session; the body is the proof)
 { "project": "shop", "idToken": "<JWT>", "publicKey": "<base64 Ed25519 SPKI>" }
-→ 200 { runnerId, expiresAt, identity: { id, name }, pushStages, canCreateReleases, canPromote }
+→ 200 { runnerId, keyId, expiresAt, identity: { id, name }, pushStages, canCreateReleases, canPromote }
 ```
 
 The server verifies the token completely before it trusts any claim:
@@ -175,6 +181,10 @@ The server verifies the token completely before it trusts any claim:
   minutes, or when its `jti` was already exchanged: each `jti` is stored until the token expires.
 - The claims must match exactly one CI identity of the project. Otherwise the answer is 403, with the same message for
   "no identity" and "no match".
+
+A replayed token, or a public key already registered, is refused before any project or identity is looked at, so
+the answer never says whether some project has an identity for that repository. An unknown `kid` refetches the
+issuer's keys at most once a minute.
 
 On success it registers an **ephemeral runner** for the project: its key is the given public key, it expires at
 `min(token exp + 50 min, now + 1 h)`, it is marked `ci` with the identity id and the token's claims (repository, ref,

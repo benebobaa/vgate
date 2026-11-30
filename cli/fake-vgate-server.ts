@@ -315,12 +315,14 @@ export async function startFakeServer(): Promise<FakeServer> {
         publicKey: pem,
         revoked: false,
       };
-      runner.keyId = runner.id;
+      // As the real server (apps/server/src/routes/runners.ts): ed25519: + the first 32 hex of sha256(SPKI DER).
+      runner.keyId = `ed25519:${createHash('sha256').update(Buffer.from(publicKey, 'base64')).digest('hex').slice(0, 32)}`;
       const expiresAt = Date.now() + 3_600_000;
       runner.ci = { identity, expiresAt };
       state.runners.set(runner.keyId, runner);
       return send(200, {
         runnerId: runner.id,
+        keyId: runner.keyId,
         expiresAt: new Date(expiresAt).toISOString(),
         identity: { id: identity.id, name: identity.name },
         pushStages: identity.pushStages,

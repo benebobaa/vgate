@@ -132,6 +132,8 @@ export const CHANGE_ID = /^(pr-[1-9][0-9]{0,9}|mr-[1-9][0-9]{0,9}|branch-[a-z0-9
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const STAGE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+/** An OCI content digest: `algorithm:encoded` (the OCI image spec grammar); a release binds `sha256:<64 hex>` ones. */
+const BUILD_DIGEST = /^[a-z0-9]+(?:[+._-][a-z0-9]+)*:[a-zA-Z0-9=_-]+$/;
 const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*(;\s*[a-z0-9-]+=[a-z0-9._-]+)?$/i;
 
 /**
@@ -197,6 +199,8 @@ export function validateManifest(value: unknown): string[] {
   const build = m.build as Record<string, unknown> | undefined;
   if (build !== undefined && (typeof build !== 'object' || build === null || typeof build.digest !== 'string'))
     add('build.digest must be a string');
+  else if (build !== undefined && (String(build.digest).length > 256 || !BUILD_DIGEST.test(String(build.digest))))
+    add('build.digest must be an image digest (algorithm:encoded, at most 256 characters), e.g. sha256:<64 hex>');
   const ci = m.ci as Record<string, unknown> | undefined;
   if (ci !== undefined) {
     if (typeof ci !== 'object' || ci === null || typeof ci.provider !== 'string' || ci.provider.length > 50)

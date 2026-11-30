@@ -52,6 +52,16 @@ describe('dashboard and headers', () => {
     assert.equal(res.headers.get('content-type'), 'text/javascript; charset=utf-8');
     assert.match(res.headers.get('cache-control')!, /immutable/);
     assert.equal((await fetch(`${server.url}/assets/missing.js`)).status, 404);
+    assert.equal((await fetch(`${server.url}/assets/missing-chunk`)).status, 404);
+    assert.equal((await fetch(`${server.url}/missing.css`)).status, 404);
+  });
+
+  test('an app route that only looks like a file is the SPA (a release version with dots)', async () => {
+    for (const path of ['/p/shop/releases/1.0.0', '/p/shop/releases/2.4.1-rc.1', '/p/shop/releases/v1.0.js']) {
+      const res = await fetch(`${server.url}${path}`);
+      assert.equal(res.status, 200, path);
+      assert.match(await res.text(), /id="root"/, path);
+    }
   });
 
   test('no path traversal out of the dashboard directory', async () => {

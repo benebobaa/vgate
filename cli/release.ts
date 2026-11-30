@@ -530,7 +530,10 @@ export async function promote(options: PromoteOptions): Promise<Result> {
     data: {
       ...data,
       status: response.status,
-      reasons: response.status === 409 ? strings(parseJson<{ reasons?: unknown }>(response)?.reasons) : [],
+      reasons:
+        response.status === 409
+          ? strings(parseJson<{ reasons?: unknown }>(response)?.reasons).map((reason) => scrub(reason, secrets))
+          : [],
     },
     next:
       response.status === 403

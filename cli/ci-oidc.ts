@@ -239,6 +239,7 @@ export async function exchangeOidc(options: OidcOptions): Promise<OidcExchange> 
     );
   const body = parseJson<{
     runnerId?: unknown;
+    keyId?: unknown;
     expiresAt?: unknown;
     identity?: { id?: unknown; name?: unknown };
     pushStages?: unknown;
@@ -249,11 +250,13 @@ export async function exchangeOidc(options: OidcOptions): Promise<OidcExchange> 
     !body ||
     typeof body.runnerId !== 'string' ||
     body.runnerId === '' ||
+    typeof body.keyId !== 'string' ||
+    !/^ed25519:[0-9a-f]{32}$/.test(body.keyId) ||
     typeof body.expiresAt !== 'string' ||
     typeof body.identity?.name !== 'string'
   )
     throw notReady(
-      `the server at ${options.server} answered the token exchange without a runnerId, expiresAt and identity: is it a vgate server?`,
+      `the server at ${options.server} answered the token exchange without a runnerId, keyId, expiresAt and identity: is it a vgate server?`,
     );
   const stages = (value: unknown) =>
     Array.isArray(value) ? value.filter((s): s is string => typeof s === 'string') : [];
@@ -263,8 +266,8 @@ export async function exchangeOidc(options: OidcOptions): Promise<OidcExchange> 
         server: options.server,
         project: options.project,
         runnerId: body.runnerId,
-        // The server names an ephemeral runner by its runnerId: that is what X-Vgate-Runner and the envelope carry.
-        keyId: body.runnerId,
+        // The server names an ephemeral runner by its keyId, as an enrolled one: X-Vgate-Runner and the envelope carry it.
+        keyId: body.keyId,
         name: body.identity.name,
         privateKeyPem,
       },

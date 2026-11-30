@@ -30,6 +30,8 @@ CREATE TABLE ci_identities (
   deleted_at timestamptz
 );
 CREATE INDEX ci_identities_project ON ci_identities (project_id, issuer) WHERE deleted_at IS NULL;
+-- One live identity per (project, issuer, claims): two would make every matching token ambiguous (403).
+CREATE UNIQUE INDEX ci_identities_unique_live ON ci_identities (project_id, issuer, claims) WHERE deleted_at IS NULL;
 
 -- Ephemeral runners made by a token exchange: a key valid until expires_at, tied to the identity that minted it and to
 -- the claims of the job's token. An expired one is refused like a revoked one (src/routes/runners.ts runnerByKeyId).

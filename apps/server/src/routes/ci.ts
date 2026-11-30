@@ -130,20 +130,27 @@ export function ciRoutes(api: Hono<AppEnv>, deps: Deps): void {
       );
       if (same.rows.length > 0) throw badRequest('A CI identity with the same issuer and claims already exists.');
       const created = (
-        await tx.query(
-          `INSERT INTO ci_identities (project_id, name, issuer, claims, push_stages, can_create_releases, can_promote, created_by)
+        await tx
+          .query(
+            `INSERT INTO ci_identities (project_id, name, issuer, claims, push_stages, can_create_releases, can_promote, created_by)
            VALUES ($1, $2, $3, $4::text::jsonb, $5::text[], $6, $7::text[], $8) RETURNING id`,
-          [
-            project.id,
-            input.name,
-            issuer,
-            JSON.stringify(claims),
-            input.pushStages,
-            input.canCreateReleases,
-            input.canPromote,
-            user.id,
-          ],
-        )
+            [
+              project.id,
+              input.name,
+              issuer,
+              JSON.stringify(claims),
+              input.pushStages,
+              input.canCreateReleases,
+              input.canPromote,
+              user.id,
+            ],
+          )
+          .catch((error: unknown) => {
+            // Two admins registering the same identity at once: the unique index keeps one (the check above is a fast path).
+            if (isUniqueViolation(error))
+              throw badRequest('A CI identity with the same issuer and claims already exists.');
+            throw error;
+          })
       ).rows[0];
       await appendAudit(tx, {
         projectId: project.id,
@@ -209,6 +216,15 @@ export function ciRoutes(api: Hono<AppEnv>, deps: Deps): void {
       if (error instanceof CiTokenError) throw unauthorized(error.message);
       throw error;
     }
+    // A replayed token or a reused key is refused before any project or identity is looked at, so the answer never
+    // depends on whether some project has an identity for this repository (no cross-project oracle). The checks are
+    // repeated under the identity's lock below, where they are authoritative.
+    const replayed = await db.query('SELECT 1 FROM oidc_jti WHERE issuer = $1 AND jti = $2', [token.issuer, token.jti]);
+    if (replayed.rows.length > 0)
+      throw unauthorized('This token was already exchanged; ask the CI system for a fresh one.');
+    const reused = await db.query('SELECT 1 FROM runners WHERE key_id = $1', [key.keyId]);
+    if (reused.rows.length > 0)
+      throw badRequest('This public key is already registered; make a fresh key pair for each job.');
     const mapped = mapClaims(token.payload);
     // The same answer for an unknown project, no identity and no match: nothing tells which one it was.
     const noMatch = () => forbidden('No CI identity of this project matches this token.');
@@ -286,6 +302,8 @@ export function ciRoutes(api: Hono<AppEnv>, deps: Deps): void {
     });
     return c.json({
       runnerId: result,
+      // What signed requests name in X-Vgate-Runner and the evidence envelope, exactly as for an enrolled runner.
+      keyId: key.keyId,
       expiresAt: expiresAt.toISOString(),
       identity: { id: identity.id, name: identity.name },
       pushStages: identity.push_stages,

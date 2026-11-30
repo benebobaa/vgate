@@ -12,10 +12,13 @@
  *   token older than 10 minutes (`iat`) is refused. Single use (`jti`) is the exchange's job: it needs the database.
  */
 import type { Config } from './config.ts';
+import { log } from './log.ts';
 
 export const CLOCK_SKEW_SECONDS = 60;
 export const MAX_TOKEN_AGE_SECONDS = 10 * 60;
 export const JWKS_TTL_MS = 10 * 60 * 1000;
+/** An unknown `kid` refetches an issuer's keys at most this often (forged tokens must not drive outbound fetches). */
+export const JWKS_REFETCH_COOLDOWN_MS = 60 * 1000;
 export const FETCH_TIMEOUT_MS = 5000;
 export const FETCH_MAX_BYTES = 256 * 1024;
 export const MAX_TOKEN_BYTES = 16 * 1024;
@@ -177,11 +180,15 @@ export function createCiOidc(
         fresh = true;
       }
       let jwk = find(keys);
-      // An unknown kid may be a key the issuer rotated in since: one refetch (unless this very request just fetched).
-      if (!jwk && !fresh) jwk = find(await load(issuer));
+      // An unknown kid may be a key the issuer rotated in since: one refetch, unless this very request just fetched or
+      // the keys are younger than the cooldown (a stream of forged kids must not turn into a stream of fetches).
+      const age = now() - (cache.get(issuer)?.at ?? 0);
+      if (!jwk && !fresh && age >= JWKS_REFETCH_COOLDOWN_MS) jwk = find(await load(issuer));
       if (jwk) return jwk;
     } catch (error) {
-      throw new CiTokenError(`The issuer's signing keys could not be fetched: ${(error as Error).message}`);
+      // The details (URLs, upstream status) stay in the server log, not in an answer to an unauthenticated caller.
+      log('warn', 'CI issuer keys could not be fetched', { issuer, error: (error as Error).message });
+      throw new CiTokenError("The issuer's signing keys could not be fetched; try again later.");
     }
     throw new CiTokenError('The token is signed with a key the issuer does not publish.');
   }
@@ -249,6 +256,19 @@ const str = (value: unknown): string | undefined => {
 };
 
 /**
+ * GitLab's `ref` is bare (`main`) with the kind in `ref_type`; it is qualified like GitHub's (`refs/heads/main`,
+ * `refs/tags/main`) so a tag named like a protected branch never matches a branch identity. Any other `ref_type`, or
+ * none, yields no ref at all (fails closed for an identity that names one).
+ */
+function gitlabRef(payload: Record<string, unknown>): string | undefined {
+  const ref = exact(payload.ref);
+  if (ref === undefined) return undefined;
+  if (payload.ref_type === 'branch') return `refs/heads/${ref}`;
+  if (payload.ref_type === 'tag') return `refs/tags/${ref}`;
+  return undefined;
+}
+
+/**
  * GitLab tokens carry `project_path`; GitHub's carry `repository`. A token with `project_path` is read by GitLab's names
  * and never by GitHub's, so a GitHub token cannot be steered into the other mapping (GitHub issues no such claim).
  */
@@ -260,13 +280,13 @@ export function mapClaims(payload: Record<string, unknown>): MappedClaims {
     return {
       match: only({
         repository: exact(payload.project_path),
-        ref: exact(payload.ref),
+        ref: gitlabRef(payload),
         workflowRef: exact(payload.ci_config_ref_uri),
         environment: exact(payload.environment),
       }),
       record: only({
         repository: str(payload.project_path),
-        ref: str(payload.ref),
+        ref: gitlabRef(payload) ?? str(payload.ref),
         sha: str(payload.sha),
         workflow: str(payload.ci_config_ref_uri),
         runId: str(payload.pipeline_id),

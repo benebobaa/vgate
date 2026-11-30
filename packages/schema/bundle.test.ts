@@ -249,6 +249,14 @@ describe('validateManifest', () => {
       }),
       /build\.digest must be a string/,
     );
+    // Bounded: an unbounded digest once made the runs index refuse the row (a 500 at completion).
+    for (const digest of ['sha256:' + 'f'.repeat(6000), 'not a digest', 'sha256:', ':abc', 'SHA256:abc'])
+      mentions(
+        with_((m) => {
+          (m as Record<string, unknown>).build = { digest };
+        }),
+        /build\.digest must be an image digest/,
+      );
     mentions(
       with_((m) => {
         m.finishedAt = 'yesterday';

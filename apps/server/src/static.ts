@@ -54,8 +54,11 @@ export function dashboardHandler(dir: string | undefined): Handler<AppEnv> {
     // Only files strictly inside the root; anything else (traversal, the root itself) falls back to index.html.
     let found = !path.includes('\0') && file.startsWith(root + sep) && (await isFile(file));
     if (!found) {
-      // A missing asset is a 404, not the SPA: a broken script tag should fail loudly.
-      if (/\.[a-z0-9]{1,8}$/i.test(path) && path !== '/index.html')
+      // A missing asset is a 404, not the SPA: a broken script tag should fail loudly. An asset is anything under
+      // /assets/, or a path with a known asset extension outside the app's own routes; an app route that only looks
+      // like a file (a release `1.0.0` under /p/...) is the SPA.
+      const looksLikeAsset = Object.hasOwn(TYPES, extname(path).toLowerCase()) && !path.startsWith('/p/');
+      if ((path.startsWith('/assets/') || looksLikeAsset) && path !== '/index.html')
         return c.json({ error: 'not_found', message: 'Not found.' }, 404);
       file = resolve(root, 'index.html');
       found = await isFile(file);
