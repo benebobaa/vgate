@@ -687,59 +687,68 @@ describe('runner serve: stopping', () => {
     assert.ok(await waitDead(pids));
   });
 
-  it('SIGTERM finishes the current job as failed ("runner stopped") and leaves no worktree', async () => {
-    const job = verifyJob();
-    const out = tmp('vgate-agent-out-');
-    const work = tmp('vgate-agent-work-');
-    const cache = tmp('vgate-agent-cache-');
-    const home = tmp('vgate-agent-home-');
-    const child = spawn(
-      join(REPO_ROOT, 'node_modules', '.bin', 'tsx'),
-      [
-        join(REPO_ROOT, 'cli', 'main.ts'),
-        'runner',
-        'serve',
-        '--harness',
-        'fake',
-        '--harness-file',
-        harnessFile,
-        '--unsafe-worktree',
-        '--json',
-      ],
-      {
-        env: {
-          ...runnerEnv,
-          FAKE_AGENT_MODE: 'sleep',
-          FAKE_AGENT_OUT: out,
-          TMPDIR: work,
-          HOME: home,
-          XDG_CONFIG_HOME: tmp('vgate-agent-xdg-'),
-          VGATE_HOME: join(cache, 'home'),
+  it(
+    'SIGTERM finishes the current job as failed ("runner stopped") and leaves no worktree',
+    { timeout: 120_000 },
+    async (t) => {
+      const job = verifyJob();
+      const out = tmp('vgate-agent-out-');
+      const work = tmp('vgate-agent-work-');
+      const cache = tmp('vgate-agent-cache-');
+      const home = tmp('vgate-agent-home-');
+      const child = spawn(
+        join(REPO_ROOT, 'node_modules', '.bin', 'tsx'),
+        [
+          join(REPO_ROOT, 'cli', 'main.ts'),
+          'runner',
+          'serve',
+          '--harness',
+          'fake',
+          '--harness-file',
+          harnessFile,
+          '--unsafe-worktree',
+          '--json',
+        ],
+        {
+          env: {
+            ...runnerEnv,
+            FAKE_AGENT_MODE: 'sleep',
+            FAKE_AGENT_OUT: out,
+            TMPDIR: work,
+            HOME: home,
+            XDG_CONFIG_HOME: tmp('vgate-agent-xdg-'),
+            VGATE_HOME: join(cache, 'home'),
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
         },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
-    );
-    let stdout = '';
-    child.stdout.on('data', (c: Buffer) => (stdout += c.toString()));
-    child.stderr.on('data', () => undefined);
-    for (let i = 0; i < 200 && !existsSync(join(out, 'pids.json')); i++) await new Promise((r) => setTimeout(r, 50));
-    assert.ok(existsSync(join(out, 'pids.json')), 'the agent started');
-    child.kill('SIGTERM');
-    const code = await new Promise<number | null>((done) => child.on('close', done));
-    assert.equal(code, EXIT.failed, stdout);
-    assert.equal(job.state, 'failed');
-    assert.equal(job.finish?.summary, 'runner stopped');
-    const pids = JSON.parse(readFileSync(join(out, 'pids.json'), 'utf8')) as number[];
-    assert.ok(await waitDead(pids));
-    // No checkout left in the work dir, and the cache registers no worktree but its own.
-    assert.deepEqual(
-      readdirSync(work).filter((f) => f.startsWith('vgate-job-')),
-      [],
-    );
-    const repoCaches = join(home, '.cache', 'vgate', 'runner-repos');
-    const [bare] = readdirSync(repoCaches);
-    assert.equal(worktreesOf(join(repoCaches, bare)), 1, 'only the cache itself');
-  });
+      );
+      let stdout = '';
+      child.stdout.on('data', (c: Buffer) => (stdout += c.toString()));
+      child.stderr.on('data', () => undefined);
+      const closed = new Promise<number | null>((done) => child.on('close', done));
+      // Whatever fails below, the runner it started never outlives the test (it would poll for jobs forever).
+      t.after(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      });
+      for (let i = 0; i < 200 && !existsSync(join(out, 'pids.json')); i++) await new Promise((r) => setTimeout(r, 50));
+      assert.ok(existsSync(join(out, 'pids.json')), 'the agent started');
+      child.kill('SIGTERM');
+      const code = await closed;
+      assert.equal(code, EXIT.failed, stdout);
+      assert.equal(job.state, 'failed');
+      assert.equal(job.finish?.summary, 'runner stopped');
+      const pids = JSON.parse(readFileSync(join(out, 'pids.json'), 'utf8')) as number[];
+      assert.ok(await waitDead(pids));
+      // No checkout left in the work dir, and the cache registers no worktree but its own.
+      assert.deepEqual(
+        readdirSync(work).filter((f) => f.startsWith('vgate-job-')),
+        [],
+      );
+      const repoCaches = join(home, '.cache', 'vgate', 'runner-repos');
+      const [bare] = readdirSync(repoCaches);
+      assert.equal(worktreesOf(join(repoCaches, bare)), 1, 'only the cache itself');
+    },
+  );
 });
 
 describe('runner serve: parts', () => {
@@ -1143,7 +1152,12 @@ describe('runner serve: docker, the default and only trusted mode', () => {
         let stderr = '';
         child.stdout.on('data', (c: Buffer) => (stdout += c.toString()));
         child.stderr.on('data', (c: Buffer) => (stderr += c.toString()));
-        child.on('close', (status) => done({ status, stdout, stderr }));
+        // A runner that does not exit (a regression) fails the test instead of hanging the suite.
+        const timer = setTimeout(() => child.kill('SIGKILL'), 60_000);
+        child.on('close', (status) => {
+          clearTimeout(timer);
+          done({ status, stdout, stderr });
+        });
       });
     const refused = await cli(
       'runner',
