@@ -1,11 +1,14 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parse } from 'yaml';
+import { JUDGE_SECRET, withoutJudgeSecrets } from '../packages/verification/secrets.ts';
 import { parseDependencies, type DependencyConfig } from './deps/config.ts';
 import { parseEnvironment, type EnvironmentDecl } from './env/declare.ts';
 import { readState } from './env/lifecycle.ts';
 import { hasPlaceholders, resolveDeep } from './env/placeholders.ts';
 import { project, readProject } from './project.ts';
+import { parseMobile } from './mobile/config.ts';
+import type { MobileConfig } from './mobile/types.ts';
 import { parseUi, type UiConfig } from './ui/config.ts';
 
 /** Absolute path of the project under test (framework/project.ts): its vgate.yaml's directory. */
@@ -249,8 +252,9 @@ export interface ServiceConfig {
   /** Absolute path of services/<name>. */
   dir: string;
   /**
-   * Absolute path of the vendored OpenAPI contract. A UI service (`ui:`) may have none: then this names where one
-   * would be, the file does not exist, and the contract steps (Schemathesis, response coverage) do not apply.
+   * Absolute path of the vendored OpenAPI contract. A UI service (`ui:`) or a mobile service (`mobile:`) may have
+   * none: then this names where one would be, the file does not exist, and the contract steps (Schemathesis, response
+   * coverage) do not apply.
    */
   specPath: string;
   backend?: { repo: string; syncedCommit?: string };
@@ -269,6 +273,8 @@ export interface ServiceConfig {
   environment?: EnvironmentDecl;
   /** A web frontend verified in a real browser (`ui:`, framework/ui); absent for an API service. */
   ui?: UiConfig;
+  /** A mobile app driven on emulators and simulators (`mobile:`, framework/mobile, docs/mobile.md); absent otherwise. */
+  mobile?: MobileConfig;
 }
 
 /** `paths:` of a service.yaml: a list of non-empty globs, or absent. Shared with `vgate affected`. */
@@ -368,17 +374,23 @@ function withoutSandboxes(rawEnv: unknown): unknown {
 
 const VAR = /\$\{([A-Z0-9_]+)(?::-([^}]*))?\}/g;
 
-function interpolate(value: unknown, where: string): unknown {
+function interpolate(
+  value: unknown,
+  where: string,
+  env: NodeJS.ProcessEnv = withoutJudgeSecrets(process.env),
+): unknown {
   if (typeof value === 'string') {
     return value.replace(VAR, (_match, name: string, fallback: string | undefined) => {
-      const found = process.env[name] ?? fallback;
+      if (JUDGE_SECRET.test(name))
+        throw new Error(`${where}: environment variable ${name} is a judge secret and cannot be used in service.yaml`);
+      const found = env[name] ?? fallback;
       if (found === undefined) throw new Error(`${where}: environment variable ${name} is required`);
       return found;
     });
   }
-  if (Array.isArray(value)) return value.map((item) => interpolate(item, where));
+  if (Array.isArray(value)) return value.map((item) => interpolate(item, where, env));
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, interpolate(item, where)]));
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, interpolate(item, where, env)]));
   }
   return value;
 }
@@ -438,6 +450,8 @@ export function loadService(
     const state = readState(project.reportsDir, name);
     declared = { up: state !== undefined, project: state?.project, runId: state?.runId };
   }
+  if (top.mobile !== undefined && top.ui !== undefined)
+    throw new Error(`${name} service.yaml: a service cannot have both ui: and mobile:`);
   const backend = top.backend === undefined ? undefined : record(top.backend);
   const compose = env.compose === undefined ? undefined : record(env.compose);
   const keycloak = env.keycloak === undefined ? undefined : record(env.keycloak);
@@ -452,12 +466,15 @@ export function loadService(
   return {
     name,
     dir,
-    // A UI service may have no contract of its own; an API service always has one.
+    // A UI or mobile service may have no contract of its own; an API service always has one.
     specPath: resolve(
       dir,
-      top.ui === undefined ? required(text(top.spec), 'spec') : (text(top.spec) ?? 'openapi.yaml'),
+      top.ui === undefined && top.mobile === undefined
+        ? required(text(top.spec), 'spec')
+        : (text(top.spec) ?? 'openapi.yaml'),
     ),
     ui: parseUi(top.ui, `${name} service.yaml ui`),
+    mobile: parseMobile(top.mobile, dir, `${name} service.yaml mobile`),
     backend: backend
       ? { repo: resolve(dir, required(text(backend.repo), 'backend.repo')), syncedCommit: text(backend.syncedCommit) }
       : undefined,

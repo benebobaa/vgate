@@ -144,7 +144,7 @@ interface FileEntry {
 }
 
 /** The directories (directly under the reports directory) that hold the artifacts vgate's commands write. */
-const ARTIFACT_DIRS = ['junit', 'test-results', 'gate', 'ui', 'coverage', 'smoke', 'agent'];
+const ARTIFACT_DIRS = ['junit', 'test-results', 'gate', 'ui', 'coverage', 'mobile', 'smoke', 'agent'];
 
 /** Companion files vgate writes beside a document. */
 const COMPANIONS = ['decision.md', 'resources.md'];
@@ -325,6 +325,16 @@ export function testOfFolder(folder: string): string | undefined {
   );
 }
 
+/**
+ * `<flow> [<platform> <device>]` for a mobile flow's output (`test-results/mobile/<platform>-<device>/<flow>/...`,
+ * framework/mobile/run.ts), which JUnit does not name per file; undefined for any other path. Device names are
+ * `[a-z0-9-]` and a platform is `android` or `ios`, so the first dash splits them.
+ */
+export function mobileTestOf(rel: string): string | undefined {
+  const hit = /^test-results\/mobile\/(android|ios)-([^/]+)\/([^/]+)\/.+/.exec(rel);
+  return hit ? cleanTitle(`${hit[3]} [${hit[1]} ${hit[2]}]`) : undefined;
+}
+
 /** The artifacts of a document, from the directories vgate writes them to. */
 function artifactsOf(
   kind: BundleKind,
@@ -342,6 +352,8 @@ function artifactsOf(
   let labels: Map<string, string> | undefined;
   const testOf = (f: FileEntry): string | undefined => {
     if (!f.rel.startsWith('test-results/')) return undefined;
+    const mobile = mobileTestOf(f.rel);
+    if (mobile) return mobile;
     if (labels === undefined) {
       // One report at a time: an unreadable or malformed one is skipped with a warning, never the evidence with it.
       const reports: string[] = [];
@@ -378,6 +390,11 @@ function artifactsOf(
       add(directly('gate', /\.log$/i), 'log');
       add(under('ui'), (f) => (IMAGE.test(f.rel) ? 'screenshot' : 'other'));
       add(under('coverage'), 'report');
+      // A mobile service's findings (crashes, ANRs, accessibility): one JSON object per line.
+      add(
+        under('mobile').filter((f) => f.rel.endsWith('.jsonl') && fresh(f)),
+        'report',
+      );
       break;
     case 'smoke': {
       // junit/ and test-results/ are shared with the gate: only what this smoke run wrote belongs to it.

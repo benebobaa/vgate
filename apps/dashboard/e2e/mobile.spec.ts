@@ -1,4 +1,4 @@
-import { AGENT_RUN_IDS, CI_RUN_ID, JOB_IDS, RUN_IDS } from './support/fixtures.ts';
+import { AGENT_RUN_IDS, CI_RUN_ID, JOB_IDS, MOBILE_RUN_IDS, RUN_IDS } from './support/fixtures.ts';
 import { expect, expectAccessible, prefer, test } from './support/test.ts';
 
 test('a stakeholder approves from a phone', async ({ page, api }) => {
@@ -101,6 +101,9 @@ for (const path of [
   '/p/toko-kopi/settings/agents',
   `/p/toko-kopi/runs/${AGENT_RUN_IDS.verification}`,
   `/p/toko-kopi/runs/${AGENT_RUN_IDS.reproduction}`,
+  `/p/toko-kopi/runs/${MOBILE_RUN_IDS.passing}`,
+  `/p/toko-kopi/runs/${MOBILE_RUN_IDS.failing}`,
+  `/p/toko-kopi/runs/${MOBILE_RUN_IDS.failing}?tab=evidence`,
   '/p/toko-kopi/changes',
   '/p/toko-kopi/changes/pr-318',
   '/p/toko-kopi/incidents',

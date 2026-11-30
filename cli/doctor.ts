@@ -20,8 +20,12 @@ import {
   type Runtime,
 } from './runtime.ts';
 import { checkPin, VERSION } from './version.ts';
+import { fixAndroidImages, fixMaestro, mobileChecks, type MobileDoctorContext } from './doctor-mobile.ts';
+import type { MobileHooks } from './mobile.ts';
+import { defaultExecutor } from '../framework/mobile/exec.ts';
 
-export type Status = 'ok' | 'warn' | 'fail';
+/** `skipped`: the check does not apply on this machine (iOS on Linux); it is not a failure. */
+export type Status = 'ok' | 'warn' | 'fail' | 'skipped';
 
 export interface Check {
   id: string;
@@ -293,6 +297,7 @@ async function serviceChecks(
   project: ProjectConfig,
   name: string,
   envName: string,
+  mobile: MobileDoctorContext,
 ): Promise<{ checks: Check[]; svc?: ServiceConfig }> {
   const id = (what: string) => `service:${name}:${what}`;
   const dir = relative(project.root, join(project.servicesDir, name));
@@ -313,7 +318,10 @@ async function serviceChecks(
   }
   const checks: Check[] = [{ id: id('config'), status: 'ok', detail: `environment ${envName}, ${svc.env.baseUrl}` }];
 
-  if (svc.ui && !existsSync(svc.specPath)) {
+  if (svc.mobile && !existsSync(svc.specPath)) {
+    // A mobile service may have no contract of its own: its flows on devices verify it (docs/mobile.md).
+    checks.push({ id: id('contract'), status: 'ok', detail: 'mobile service without a contract: verified on devices' });
+  } else if (svc.ui && !existsSync(svc.specPath)) {
     // A UI service may have no contract of its own: the browser verifies it (docs/frontend.md).
     checks.push({ id: id('contract'), status: 'ok', detail: 'UI service without a contract: verified in the browser' });
   } else if (!existsSync(svc.specPath)) {
@@ -340,6 +348,7 @@ async function serviceChecks(
         : { id: id('types'), status: 'ok', detail: 'contract types are current' },
     );
   }
+  if (svc.mobile) checks.push(...(await mobileChecks(svc, mobile)));
 
   const up = await stackUp(svc);
   if (up === undefined) {
@@ -381,7 +390,7 @@ const AUTOFIX: Record<string, (project: ProjectConfig, runtime: Runtime) => bool
     ).code === 0,
 };
 /** Repairs depend on each other: the runtime first, then what leads to it, then what it generates. */
-const FIX_ORDER = ['runtime', 'links', 'types', 'browser'];
+const FIX_ORDER = ['runtime', 'links', 'types', 'browser', 'maestro', 'android-sdk', 'android-images'];
 
 /** The Chromium the runtime's Playwright drives, as it reports it; undefined when the runtime cannot say. */
 function chromiumPath(runtime: Runtime): string | undefined {
@@ -401,7 +410,7 @@ function chromiumPath(runtime: Runtime): string | undefined {
  * it: never skip a check on missing information.
  */
 export function uvNeeded(services: Array<ServiceConfig | undefined>): boolean {
-  return services.length === 0 || services.some((svc) => !svc || !svc.ui || existsSync(svc.specPath));
+  return services.length === 0 || services.some((svc) => !svc || (!svc.ui && !svc.mobile) || existsSync(svc.specPath));
 }
 
 /** UI services drive a real browser: Chromium must be installed for the runtime's Playwright (docs/frontend.md). */
@@ -432,8 +441,9 @@ async function collect(
   runtime: Runtime,
   services: string[],
   envName: string,
+  mobile: MobileDoctorContext,
 ): Promise<Check[]> {
-  const perService = await Promise.all(services.map((name) => serviceChecks(project, name, envName)));
+  const perService = await Promise.all(services.map((name) => serviceChecks(project, name, envName, mobile)));
   const dockerNeededBy = perService.flatMap(({ svc }) => (svc?.env.compose ? [svc.name] : []));
   const links = linksCheck(project, runtime);
   const browser = browserCheck(
@@ -455,23 +465,52 @@ export interface DoctorOptions {
   service?: string;
   env: string;
   fix: boolean;
+  /** Tests only: fake adb/simctl/Maestro for mobile services (cli/mobile.ts). */
+  mobile?: MobileHooks;
 }
 
 export async function doctor(project: ProjectConfig, runtime: Runtime, options: DoctorOptions): Promise<Result> {
   const services = options.service ? [options.service] : listServices(project.root);
-  let checks = await collect(project, runtime, services, options.env);
+  const mobile: MobileDoctorContext = {
+    exec: options.mobile?.exec ?? defaultExecutor,
+    env: options.mobile?.env ?? process.env,
+    platform: options.mobile?.driver?.platform ?? process.platform,
+    arch: options.mobile?.driver?.arch ?? process.arch,
+    maestroHome: options.mobile?.maestroHome,
+    maestroSha256: options.mobile?.maestroSha256,
+    kvm: options.mobile?.kvm,
+  };
+  let checks = await collect(project, runtime, services, options.env, mobile);
 
   const fixed: string[] = [];
   if (options.fix) {
     const kindOf = (check: Check) => check.id.split(':').at(-1) ?? check.id;
     const failing = new Set(checks.filter((c) => c.autofix && c.status === 'fail').map(kindOf));
     let repaired = false;
+    // Mobile repairs need the services' configs: the ones that load and have a `mobile:` block.
+    const mobileServices = (): ServiceConfig[] =>
+      services.flatMap((name) => {
+        try {
+          const svc = loadService(name, options.env, project.root);
+          return svc.mobile ? [svc] : [];
+        } catch {
+          return [];
+        }
+      });
+    const log = (line: string) => process.stderr.write(`${line}\n`);
+    const fixes: Record<string, () => Promise<boolean> | boolean> = {
+      ...Object.fromEntries(Object.entries(AUTOFIX).map(([kind, fix]) => [kind, () => fix(project, runtime)] as const)),
+      maestro: () => fixMaestro(mobile, log),
+      'android-images': () => fixAndroidImages(mobileServices(), mobile, log),
+      // The same sdkmanager run installs missing SDK packages (platform-tools, emulator) before the images.
+      'android-sdk': () => fixAndroidImages(mobileServices(), mobile, log),
+    };
     for (const kind of FIX_ORDER.filter((k) => failing.has(k))) {
       repaired = true;
-      if (AUTOFIX[kind](project, runtime)) fixed.push(kind);
+      if (await fixes[kind]()) fixed.push(kind);
       else break; // a later repair needs this one
     }
-    if (repaired) checks = await collect(project, runtime, services, options.env);
+    if (repaired) checks = await collect(project, runtime, services, options.env, mobile);
   }
 
   const failed = checks.filter((check) => check.status === 'fail');

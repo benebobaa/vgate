@@ -57,3 +57,57 @@ export function artifactLabel(file: { path: string; test?: string }): string {
   if (folder && /^(test-(failed|finished)-\d+\.\w+|video\.\w+|trace\.zip)$/.test(name)) return `${folder}/${name}`;
   return name;
 }
+
+/** The mobile platforms a screenshot label may name (framework/mobile/types.ts MOBILE_PLATFORMS). */
+const LABEL_PLATFORMS = ['android', 'ios'];
+const LABEL_DEVICE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+/**
+ * The device a mobile screenshot was taken on: its artifact test label ends with `[<platform> <device>]`
+ * (docs/mobile.md, Evidence), e.g. `checkout [android pixel-34]`. Any other label is not a device label.
+ */
+export function deviceOfLabel(
+  test: string | undefined,
+): { flow: string; platform: string; device: string } | undefined {
+  if (!test || test.length > 400) return undefined;
+  const match = /^(.*?)\s*\[([a-z]+) ([a-z0-9-]+)\]$/.exec(test);
+  const [, flow, platform, device] = match ?? [];
+  if (flow === undefined || !platform || !device) return undefined;
+  if (!LABEL_PLATFORMS.includes(platform) || !LABEL_DEVICE.test(device)) return undefined;
+  return { flow, platform, device };
+}
+
+export interface ShotGroup {
+  /** `<platform> <device>`, or null for the screenshots that name no device. */
+  key: string | null;
+  platform?: string;
+  device?: string;
+  files: RunFile[];
+}
+
+/**
+ * The run's screenshots grouped by device, android before ios, then by device name; the screenshots that name no
+ * device come last (and are the only group when no label names one). Files keep their order within a group.
+ */
+export function groupShots(images: RunFile[]): ShotGroup[] {
+  const byDevice = new Map<string, ShotGroup>();
+  const plain: RunFile[] = [];
+  for (const file of images) {
+    const of = deviceOfLabel(file.test);
+    if (!of) {
+      plain.push(file);
+      continue;
+    }
+    const key = `${of.platform} ${of.device}`;
+    const group = byDevice.get(key) ?? { key, platform: of.platform, device: of.device, files: [] };
+    group.files.push(file);
+    byDevice.set(key, group);
+  }
+  const groups = [...byDevice.values()].sort(
+    (a, b) =>
+      LABEL_PLATFORMS.indexOf(a.platform ?? '') - LABEL_PLATFORMS.indexOf(b.platform ?? '') ||
+      (a.device ?? '').localeCompare(b.device ?? ''),
+  );
+  if (plain.length > 0) groups.push({ key: null, files: plain });
+  return groups;
+}

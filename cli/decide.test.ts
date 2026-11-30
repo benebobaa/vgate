@@ -26,6 +26,7 @@ import {
   type ServiceDecision,
 } from './decide.ts';
 import { matchesGlob } from './glob.ts';
+import { STEPS } from './gate.ts';
 import type { MigrationsReport } from './migrations.ts';
 import type { MutationReport } from './mutate.ts';
 import { EXIT } from './output.ts';
@@ -993,5 +994,221 @@ describe('malformed evidence ranks', () => {
       assert.ok('report' in picked);
       assert.equal(Number.isNaN(picked.report.rank), true);
     }
+  });
+});
+
+describe('F14: split-platform mobile verdicts merged in decide', () => {
+  function mobileRepo() {
+    const root = mkdtempSync(join(tmpdir(), 'vgate-decide-mobile-'));
+    dirs.push(root);
+    run(root, 'init', '-q', '-b', 'main');
+    run(root, 'config', 'user.email', 't@example.invalid');
+    run(root, 'config', 'user.name', 't');
+    write(root, 'vgate.yaml', 'version: 0.2.0\nservicesDir: services\npolicy:\n  autoMerge: low\n');
+    write(
+      root,
+      'services/cups/service.yaml',
+      [
+        'name: cups',
+        "paths: ['apps/cups/**']",
+        'mobile:',
+        '  android:',
+        '    appId: com.example.cups',
+        '    app: app/app-debug.apk',
+        '    devices: [{ name: pixel-34, api: 34 }]',
+        '  ios:',
+        '    appId: com.example.cups',
+        '    app: app/Cups.app',
+        '    devices: [{ name: iphone-15, type: iPhone 15 }]',
+        'environments:',
+        '  local:',
+        '    baseUrl: http://localhost:8090',
+      ].join('\n'),
+    );
+    write(root, 'apps/cups/main.kt', 'fun main() {}\n');
+    run(root, 'add', '-A');
+    run(root, 'commit', '-q', '-m', 'base');
+    run(root, 'checkout', '-q', '-b', 'feature');
+    write(root, 'apps/cups/main.kt', 'fun main() { println("hi") }\n');
+    run(root, 'commit', '-qam', 'change');
+    return root;
+  }
+
+  const allSteps = (failed?: string) =>
+    STEPS.map((name) => ({
+      name,
+      status: name === failed ? 'fail' : 'pass',
+      exitCode: name === failed ? 1 : 0,
+      durationMs: 1,
+      log: `reports/gate/${name}.log`,
+    }));
+
+  const platformVerdict = (
+    root: string,
+    platform: 'android' | 'ios',
+    now: TreeState,
+    over: Record<string, unknown> = {},
+  ) =>
+    JSON.stringify({
+      schema: 'vgate.verdict/1',
+      service: 'cups',
+      environment: 'local',
+      verdict: 'pass',
+      complete: false,
+      startedAt: '2026-11-30T00:00:00.000Z',
+      durationMs: 10,
+      expectations: { 'services/cups/service.yaml': sha(root, 'services/cups/service.yaml') },
+      commit: now,
+      steps: allSteps(),
+      tests: { total: 2, failed: 0, skipped: 0, failures: [], knownFailures: [] },
+      coverage: { covered: 2, demanded: 2, excluded: 0, percent: 100, gaps: [], undocumented: [], untested: [] },
+      mobile: {
+        devices: [
+          platform === 'android'
+            ? { platform: 'android', name: 'pixel-34', model: 'emu', os: '14', ran: true }
+            : {
+                platform: 'android',
+                name: 'pixel-34',
+                model: '',
+                os: '',
+                ran: false,
+                skipped: true,
+                reason: 'unselected',
+              },
+          platform === 'ios'
+            ? { platform: 'ios', name: 'iphone-15', model: 'iPhone 15', os: '17.5', ran: true }
+            : {
+                platform: 'ios',
+                name: 'iphone-15',
+                model: '',
+                os: '',
+                ran: false,
+                skipped: true,
+                reason: 'unselected',
+              },
+        ],
+        flows: [
+          {
+            platform,
+            device: platform === 'android' ? 'pixel-34' : 'iphone-15',
+            flow: 'login',
+            result: 'pass',
+            screenshots: 1,
+          },
+        ],
+        crashes: 0,
+        anrs: 0,
+        a11y: 0,
+        findings: [],
+      },
+      evidence: {},
+      ...over,
+    });
+
+  it('both-pass: merges android and ios verdicts on the same commit into a complete passing gate', async () => {
+    const root = mobileRepo();
+    const project = readProject(root);
+    const ev = join(root, 'evidence');
+    const now = treeState(project, [ev]);
+    write(root, 'evidence/android/verdict.json', platformVerdict(root, 'android', now));
+    write(root, 'evidence/ios/verdict.json', platformVerdict(root, 'ios', now));
+    write(
+      root,
+      'evidence/guard/guard.json',
+      JSON.stringify({
+        schema: 'vgate.guard/1',
+        service: 'cups',
+        base: 'main',
+        head: now,
+        decision: 'auto',
+        findings: [],
+        info: [],
+      }),
+    );
+    const result = await decide(project, { base: 'main', evidence: ev });
+    const d = result.data as Decision;
+    assert.equal(d.decision, 'merge', d.reasons.join('; '));
+    assert.equal(d.services[0].gate, 'pass');
+    assert.deepEqual(d.services[0].tests, { total: 4, failed: 0, knownFailures: 0 });
+    assert.deepEqual(d.services[0].coverage, { covered: 4, demanded: 4 });
+  });
+
+  it('one-fail: blocks when android passes and ios fails', async () => {
+    const root = mobileRepo();
+    const project = readProject(root);
+    const ev = join(root, 'evidence');
+    const now = treeState(project, [ev]);
+    write(root, 'evidence/android/verdict.json', platformVerdict(root, 'android', now));
+    write(
+      root,
+      'evidence/ios/verdict.json',
+      platformVerdict(root, 'ios', now, {
+        verdict: 'fail',
+        steps: allSteps('test'),
+        tests: {
+          total: 2,
+          failed: 1,
+          skipped: 0,
+          failures: [{ file: 'login', title: 'login', message: 'boom' }],
+          knownFailures: [],
+        },
+      }),
+    );
+    write(
+      root,
+      'evidence/guard/guard.json',
+      JSON.stringify({
+        schema: 'vgate.guard/1',
+        service: 'cups',
+        base: 'main',
+        head: now,
+        decision: 'auto',
+        findings: [],
+        info: [],
+      }),
+    );
+    const result = await decide(project, { base: 'main', evidence: ev });
+    const d = result.data as Decision;
+    assert.equal(d.decision, 'blocked');
+    assert.equal(d.services[0].gate, 'fail');
+    assert.match(d.services[0].gateDetail ?? '', /failed: test/);
+  });
+
+  it('one-missing: blocks when only android ran (ios missing, or ios missing steps)', async () => {
+    const root = mobileRepo();
+    const project = readProject(root);
+    const ev = join(root, 'evidence');
+    const now = treeState(project, [ev]);
+    write(root, 'evidence/android/verdict.json', platformVerdict(root, 'android', now));
+    write(
+      root,
+      'evidence/guard/guard.json',
+      JSON.stringify({
+        schema: 'vgate.guard/1',
+        service: 'cups',
+        base: 'main',
+        head: now,
+        decision: 'auto',
+        findings: [],
+        info: [],
+      }),
+    );
+    const missingIos = (await decide(project, { base: 'main', evidence: ev })).data as Decision;
+    assert.equal(missingIos.decision, 'blocked');
+    assert.equal(missingIos.services[0].gate, 'missing');
+    assert.match(missingIos.services[0].gateDetail ?? '', /missing devices: ios iphone-15/);
+
+    // Both platforms present, but ios only ran test+coverage (not all steps) -> still blocked.
+    write(
+      root,
+      'evidence/ios/verdict.json',
+      platformVerdict(root, 'ios', now, {
+        steps: [{ name: 'test', status: 'pass', exitCode: 0, durationMs: 1, log: 'l' }],
+      }),
+    );
+    const partialSteps = (await decide(project, { base: 'main', evidence: ev })).data as Decision;
+    assert.equal(partialSteps.decision, 'blocked');
+    assert.equal(partialSteps.services[0].gate, 'missing');
+    assert.match(partialSteps.services[0].gateDetail ?? '', /missing steps/);
   });
 });

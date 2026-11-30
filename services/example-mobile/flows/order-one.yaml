@@ -1,0 +1,18 @@
+# One drink: the order starts empty, one tap adds a Kopi Susu, the total follows.
+appId: com.vgate.example.kopi
+---
+# The launch alone is retried until the menu shows: an emulator can drop the start right after clearState (seen in
+# CI). The checks below are never retried.
+- retry:
+    maxRetries: 2
+    commands:
+      - launchApp:
+          clearState: true
+      - extendedWaitUntil:
+          visible: 'Total: Rp 0'
+          timeout: 15000
+- assertVisible: Kopi
+- assertVisible: 'Total: Rp 0'
+- tapOn: Add Kopi Susu
+- assertVisible: 'Total: Rp 25.000'
+- takeScreenshot: order-one

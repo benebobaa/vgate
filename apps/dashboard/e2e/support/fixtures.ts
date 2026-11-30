@@ -1604,4 +1604,147 @@ export function ciRuns(): RunDetail[] {
   ];
 }
 
+// ------------------------------------------------------------------------------------------------- mobile
+
+export const MOBILE_RUN_IDS = {
+  passing: '7a1e0c00-0000-4000-8000-0000000000b1',
+  failing: '7a1e0c00-0000-4000-8000-0000000000b2',
+};
+
+/** A mobile service's gate (docs/mobile.md): `cups`, a coffee-ordering app, on an emulator, a tablet and a simulator. */
+const mobileVerdict = (verdict: 'pass' | 'fail', mobile: Record<string, unknown>) => ({
+  schema: 'vgate.verdict/1',
+  service: 'cups',
+  environment: 'uat',
+  verdict,
+  complete: verdict === 'pass',
+  startedAt: minutes(30),
+  durationMs: 412_000,
+  steps: [
+    { name: 'selftest', status: 'pass', exitCode: 0, durationMs: 700 },
+    {
+      name: 'test',
+      status: verdict,
+      exitCode: verdict === 'pass' ? 0 : 1,
+      durationMs: 380_000,
+      ...(verdict === 'fail' ? { tail: ['  checkout: app crashed', 'Error: 1 flow failed'] } : {}),
+    },
+  ],
+  tests: { total: 5, failed: verdict === 'pass' ? 0 : 1, skipped: 0, failures: [], knownFailures: [] },
+  mobile,
+});
+
+const PIXEL = { platform: 'android', name: 'pixel-34', model: 'sdk_gphone64_x86_64', os: '14', ran: true };
+const TABLET = { platform: 'android', name: 'tablet-33', model: 'sdk_gtablet_x86_64', os: '13', ran: true };
+const IPHONE = { platform: 'ios', name: 'iphone-15', model: 'iPhone16,1', os: '17.5', ran: true };
+
+/** Runs of the mobile service `cups`: one that passed on three devices, one that crashed and has an a11y finding. */
+export function mobileRuns(): RunDetail[] {
+  const passing = mobileVerdict('pass', {
+    devices: [PIXEL, TABLET, IPHONE],
+    flows: [
+      { platform: 'android', device: 'pixel-34', flow: 'login', result: 'pass', screenshots: 2 },
+      { platform: 'android', device: 'pixel-34', flow: 'order-latte', result: 'pass', screenshots: 2 },
+      { platform: 'android', device: 'tablet-33', flow: 'login', result: 'pass', screenshots: 1 },
+      { platform: 'android', device: 'tablet-33', flow: 'order-latte', result: 'pass', screenshots: 1 },
+      { platform: 'ios', device: 'iphone-15', flow: 'login', result: 'pass', screenshots: 1 },
+      { platform: 'ios', device: 'iphone-15', flow: 'order-latte', result: 'pass', screenshots: 1 },
+    ],
+    crashes: 0,
+    anrs: 0,
+    a11y: 0,
+    findings: [],
+  });
+  const failing = mobileVerdict('fail', {
+    devices: [
+      PIXEL,
+      { platform: 'ios', name: 'iphone-15', model: '', os: '', ran: false, reason: 'iOS simulators need macOS' },
+    ],
+    flows: [
+      { platform: 'android', device: 'pixel-34', flow: 'login', result: 'pass', screenshots: 2 },
+      { platform: 'android', device: 'pixel-34', flow: 'order-latte', result: 'fail', screenshots: 1 },
+    ],
+    crashes: 1,
+    anrs: 0,
+    a11y: 1,
+    findings: [
+      {
+        platform: 'android',
+        device: 'pixel-34',
+        flow: 'order-latte',
+        kind: 'crash',
+        message: 'FATAL EXCEPTION: main <img src=x onerror=alert(1)> java.lang.NullPointerException in CartAdapter',
+      },
+      {
+        platform: 'android',
+        device: 'pixel-34',
+        flow: 'login',
+        kind: 'a11y',
+        rule: 'labels',
+        message: 'The element can be tapped but has no text or accessibility label.',
+        element: { id: 'btn_pay', className: 'android.widget.ImageButton', bounds: [24, 1650, 168, 1794] },
+      },
+    ],
+  });
+  const files = (verdict: object, shots: Array<[string, number, string]>): RunFile[] => [
+    doc('cups/verdict.json', verdict as Record<string, unknown>),
+    ...shots.map(([path, variant, test]) => shot(path, variant, test)),
+  ];
+  const base = {
+    service: 'cups',
+    stage: 'uat',
+    kind: 'gate' as const,
+    commit: { sha: SHA_A, branch: 'main', dirty: false },
+  };
+  return [
+    detail(
+      summary({
+        ...base,
+        id: MOBILE_RUN_IDS.passing,
+        title: 'gate cups/uat',
+        outcome: 'passed',
+        verdict: 'pass',
+        summary: '6 of 6 flows passed on 3 devices.',
+        pullRequest: null,
+        change: null,
+        receivedAt: minutes(20),
+        startedAt: minutes(30),
+        screenshots: 6,
+      }),
+      {
+        files: files(passing, [
+          ['cups/mobile/android-pixel-34/login/1.png', 1, 'login [android pixel-34]'],
+          ['cups/mobile/android-pixel-34/login/2.png', 2, 'login [android pixel-34]'],
+          ['cups/mobile/android-pixel-34/order-latte/1.png', 3, 'order-latte [android pixel-34]'],
+          ['cups/mobile/android-pixel-34/order-latte/2.png', 4, 'order-latte [android pixel-34]'],
+          ['cups/mobile/android-tablet-33/login/1.png', 5, 'login [android tablet-33]'],
+          ['cups/mobile/ios-iphone-15/login/1.png', 6, 'login [ios iphone-15]'],
+        ]),
+      },
+    ),
+    detail(
+      summary({
+        ...base,
+        id: MOBILE_RUN_IDS.failing,
+        title: 'gate cups/uat (crash)',
+        outcome: 'failed',
+        verdict: 'fail',
+        summary: 'order-latte crashed on pixel-34; iOS did not run.',
+        pullRequest: null,
+        change: null,
+        receivedAt: minutes(10),
+        startedAt: minutes(18),
+        screenshots: 3,
+      }),
+      {
+        files: files(failing, [
+          ['cups/mobile/android-pixel-34/login/1.png', 1, 'login [android pixel-34]'],
+          ['cups/mobile/android-pixel-34/order-latte/failed.png', 2, 'order-latte [android pixel-34]'],
+          ['cups/mobile/extra.png', 3, 'a screenshot that names no device'],
+        ]),
+      },
+    ),
+  ];
+}
+
 export type { Approval };

@@ -33,6 +33,12 @@ import {
   testFinding,
   gateVerdicts,
   isObject,
+  elementText,
+  mobileDeviceGroups,
+  mobileFindings,
+  mobileOf,
+  mobileTone,
+  type MobileFactsDoc,
 } from '../../evidence/documents.ts';
 import { useI18n } from '../../i18n/index.tsx';
 import { shortSha } from '../../lib/format.ts';
@@ -120,6 +126,168 @@ function Failures({ failures }: { failures: TestFailure[] }) {
         </li>
       ))}
     </ul>
+  );
+}
+
+/** A word from a dictionary, or the value itself when a newer vgate wrote a word this dashboard has no label for. */
+function word(dict: Record<string, string>, key: string | undefined): string {
+  if (key === undefined) return '';
+  return Object.hasOwn(dict, key) ? (dict[key] as string) : key;
+}
+
+/** Verdict.mobile (docs/mobile.md): the devices, each flow's result per device, crashes, ANRs, a11y, first findings. */
+function MobileBlock({ mobile, verdict }: { mobile: MobileFactsDoc; verdict: string }) {
+  const { t } = useI18n();
+  const m = t.gate.mobile;
+  const groups = mobileDeviceGroups(mobile);
+  const findings = mobileFindings(mobile);
+  const crashes = num(mobile.crashes) ?? 0;
+  const anrs = num(mobile.anrs) ?? 0;
+  const a11y = num(mobile.a11y) ?? 0;
+  const flowCount = groups.reduce((n, g) => n + g.flows.length, 0);
+  const total = crashes + anrs + a11y;
+  return (
+    <Block title={m.title} tone={mobileTone(mobile, verdict)}>
+      <p className="block__line">{m.line(groups.length, flowCount)}</p>
+      <ul className="mobile-counts">
+        <li>
+          <ToneBadge tone={crashes > 0 ? 'failed' : 'passed'} size="sm">
+            {m.crashes(crashes)}
+          </ToneBadge>
+        </li>
+        <li>
+          <ToneBadge tone={anrs > 0 ? 'failed' : 'passed'} size="sm">
+            {m.anrs(anrs)}
+          </ToneBadge>
+        </li>
+        <li>
+          <ToneBadge tone={a11y > 0 ? 'attention' : 'passed'} size="sm">
+            {m.a11y(a11y)}
+          </ToneBadge>
+        </li>
+      </ul>
+      {groups.some((g) => g.device) && (
+        <>
+          <p className="block__sub">{m.devices}</p>
+          <div className="table-wrap" tabIndex={0}>
+            <table className="table table--compact">
+              <caption className="visually-hidden">{m.devices}</caption>
+              <thead>
+                <tr>
+                  <th scope="col">{m.device}</th>
+                  <th scope="col">{m.platform}</th>
+                  <th scope="col">{m.model}</th>
+                  <th scope="col">{m.os}</th>
+                  <th scope="col">{m.status}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {groups
+                  .filter((g) => g.device)
+                  .map((g) => (
+                    <tr key={g.key}>
+                      <th scope="row">
+                        <Mono>{g.name}</Mono>
+                      </th>
+                      <td>{g.platform}</td>
+                      <td>{str(g.device?.model) || m.noModel}</td>
+                      <td>{str(g.device?.os) || m.noModel}</td>
+                      <td>
+                        {g.device?.ran === true ? (
+                          <ToneBadge tone="passed" size="sm">
+                            {m.ran}
+                          </ToneBadge>
+                        ) : (
+                          <>
+                            <ToneBadge tone="attention" size="sm">
+                              {m.notRun}
+                            </ToneBadge>
+                            {str(g.device?.reason) && (
+                              <p className="mobile-reason">{m.notRunWhy(str(g.device?.reason) as string)}</p>
+                            )}
+                          </>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+      {groups
+        .filter((g) => g.flows.length > 0 || g.device?.ran === true)
+        .map((g) => (
+          <section key={g.key} className="mobile-flows" aria-label={m.flowsOn(g.platform, g.name)}>
+            <p className="block__sub">{m.flowsOn(g.platform, g.name)}</p>
+            {g.flows.length === 0 ? (
+              <p className="muted">{m.noFlows}</p>
+            ) : (
+              <div className="table-wrap" tabIndex={0}>
+                <table className="table table--compact">
+                  <caption className="visually-hidden">{m.flowsOn(g.platform, g.name)}</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">{m.flow}</th>
+                      <th scope="col">{m.result}</th>
+                      <th scope="col" className="num">
+                        {m.screenshots}
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {g.flows.map((f, i) => (
+                      <tr key={`${str(f.flow)}-${i}`}>
+                        <th scope="row">
+                          <Mono>{str(f.flow)}</Mono>
+                        </th>
+                        <td>
+                          <ToneBadge tone={f.result === 'pass' ? 'passed' : 'failed'} size="sm">
+                            {word(m.results, str(f.result))}
+                          </ToneBadge>
+                        </td>
+                        <td className="num">{num(f.screenshots) ?? 0}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        ))}
+      {findings.length > 0 && (
+        <>
+          <p className="block__sub">{m.findings}</p>
+          <ul className="mobile-findings">
+            {findings.map((f, i) => {
+              const element = elementText(f.element);
+              return (
+                <li key={i} className="mobile-finding">
+                  <p className="mobile-finding__head">
+                    <ToneBadge tone={f.kind === 'a11y' ? 'attention' : 'failed'} size="sm">
+                      {word(m.kinds, str(f.kind))}
+                    </ToneBadge>
+                    {str(f.rule) && <span className="mobile-finding__rule">{word(m.rules, str(f.rule))}</span>}
+                  </p>
+                  {str(f.message) && <p className="mobile-finding__message">{str(f.message)}</p>}
+                  <p className="mobile-finding__where">
+                    {m.findingWhere(str(f.flow) ?? '?', `${str(f.device) ?? '?'} (${str(f.platform) ?? '?'})`)}
+                    {element && (
+                      <>
+                        {' · '}
+                        <span className="visually-hidden">{m.element}: </span>
+                        <Mono>{element}</Mono>
+                      </>
+                    )}
+                  </p>
+                </li>
+              );
+            })}
+          </ul>
+          {total > findings.length && <p className="muted">{m.findingsShown(findings.length, total)}</p>}
+        </>
+      )}
+    </Block>
   );
 }
 
@@ -298,6 +466,7 @@ export function GateView({ doc, path }: { doc: GateVerdict; path: string }) {
           )}
         </Block>
       )}
+      {mobileOf(doc) && <MobileBlock mobile={mobileOf(doc) as MobileFactsDoc} verdict={verdict} />}
       {doc.sandbox && (
         <Block title={t.gate.sandbox} tone={outbound.some((o) => o.blocked) ? 'attention' : undefined}>
           <p className="block__line">

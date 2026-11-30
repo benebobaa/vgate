@@ -1,0 +1,8 @@
+# Build output and generated files: CI and `vgate up` make them.
+app/android/.gradle/
+app/android/build/
+app/android/app/build/
+app/android/local.properties
+app/ios/build/
+app/ios/*.xcodeproj/
+*.apk

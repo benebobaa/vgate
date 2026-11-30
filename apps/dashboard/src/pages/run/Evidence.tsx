@@ -3,10 +3,18 @@
  * JSON can be opened as text; everything else (HTML reports, SVG, XML, PDF, traces) is a download link only.
  */
 import { useQuery } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useState, type MouseEvent } from 'react';
 import { fileUrl } from '../../api/client.ts';
 import type { RunFile } from '../../api/types.ts';
-import { artifactLabel, displayOf, fileName, gallery, MAX_TEXT_PREVIEW } from '../../evidence/files.ts';
+import {
+  artifactLabel,
+  displayOf,
+  fileName,
+  gallery,
+  groupShots,
+  MAX_TEXT_PREVIEW,
+  type ShotGroup,
+} from '../../evidence/files.ts';
 import { Icon, type IconKey } from '../../components/Icon.tsx';
 import { JsonViewer } from '../../components/JsonViewer.tsx';
 import { Lightbox } from '../../components/Lightbox.tsx';
@@ -102,11 +110,61 @@ function FileRow({ runId, file }: { runId: string; file: RunFile }) {
   );
 }
 
+function ShotList({
+  files,
+  start,
+  runId,
+  onOpen,
+}: {
+  files: RunFile[];
+  start: number;
+  runId: string;
+  onOpen: (event: MouseEvent<HTMLElement>, index: number) => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <ul className="shots">
+      {files.map((file, i) => (
+        <li key={file.sha256 + file.path} className="shot">
+          <button
+            type="button"
+            className="shot__btn"
+            onClick={(event) => onOpen(event, start + i)}
+            aria-label={t.evidence.openImage(artifactLabel(file))}
+          >
+            <img src={fileUrl(runId, file.sha256)} alt="" loading="lazy" decoding="async" />
+          </button>
+          <p className="shot__caption" title={file.path}>
+            {artifactLabel(file)}
+          </p>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function Evidence({ runId, files }: { runId: string; files: RunFile[] }) {
   const { t } = useI18n();
-  const { images, videos, others } = gallery(files);
+  const { images: unordered, videos, others } = gallery(files);
+  // Mobile screenshots (label ends with `[<platform> <device>]`) are grouped by device; the viewer follows that order.
+  const groups = groupShots(unordered);
+  const grouped = groups.some((g) => g.key !== null);
+  const images = grouped ? groups.flatMap((g) => g.files) : unordered;
   const [index, setIndex] = useState<number | null>(null);
   const [opener, setOpener] = useState<HTMLElement | null>(null);
+
+  const open = (event: MouseEvent<HTMLElement>, i: number) => {
+    setOpener(event.currentTarget);
+    setIndex(i);
+  };
+  const startOf = (group: ShotGroup) => {
+    let n = 0;
+    for (const g of groups) {
+      if (g === group) return n;
+      n += g.files.length;
+    }
+    return n;
+  };
 
   if (images.length + videos.length + others.length === 0)
     return <EmptyState icon="image" title={t.evidence.noEvidence} />;
@@ -118,26 +176,21 @@ export function Evidence({ runId, files }: { runId: string; files: RunFile[] }) 
           <h3 id="ev-shots" className="sub-title">
             {t.evidence.screenshots} <span className="count">{images.length}</span>
           </h3>
-          <ul className="shots">
-            {images.map((file, i) => (
-              <li key={file.sha256 + file.path} className="shot">
-                <button
-                  type="button"
-                  className="shot__btn"
-                  onClick={(event) => {
-                    setOpener(event.currentTarget);
-                    setIndex(i);
-                  }}
-                  aria-label={t.evidence.openImage(artifactLabel(file))}
-                >
-                  <img src={fileUrl(runId, file.sha256)} alt="" loading="lazy" decoding="async" />
-                </button>
-                <p className="shot__caption" title={file.path}>
-                  {artifactLabel(file)}
-                </p>
-              </li>
-            ))}
-          </ul>
+          {grouped ? (
+            groups.map((group) => (
+              <div key={group.key ?? 'other'} className="shot-group">
+                <h4 className="shot-group__title">
+                  {group.key === null
+                    ? t.evidence.otherShots
+                    : t.evidence.deviceShots(group.platform ?? '?', group.device ?? '?')}{' '}
+                  <span className="count">{group.files.length}</span>
+                </h4>
+                <ShotList files={group.files} start={startOf(group)} runId={runId} onOpen={open} />
+              </div>
+            ))
+          ) : (
+            <ShotList files={images} start={0} runId={runId} onOpen={open} />
+          )}
         </section>
       )}
       {videos.length > 0 && (
