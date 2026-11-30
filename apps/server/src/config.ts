@@ -58,6 +58,10 @@ export interface Config {
   /** The notification worker's own database connections, which GitHub status deliveries hold while they send. */
   deliveryDbConnections: number;
   gcIntervalMs: number;
+  /** How often the agent audit (expired leases, silent runners, evidence of finished jobs) runs; also at startup. */
+  agentAuditIntervalMs: number;
+  /** How long a runner's claim on a job lasts without a heartbeat, in seconds (runners on slow CI may need longer). */
+  agentLeaseSeconds: number;
   version: string;
 }
 
@@ -179,6 +183,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     deliveryTimeoutMs: int(env, 'VGATE_DELIVERY_TIMEOUT_MS', 10_000, 1, MAX_DELIVERY_TIMEOUT_MS),
     deliveryDbConnections: int(env, 'VGATE_DELIVERY_DB_CONNECTIONS', 3, 1, 8),
     gcIntervalMs: int(env, 'VGATE_GC_INTERVAL_MS', 15 * 60 * 1000),
+    agentAuditIntervalMs: int(env, 'VGATE_AGENT_AUDIT_INTERVAL_MS', 60 * 60 * 1000),
+    agentLeaseSeconds: int(env, 'VGATE_AGENT_LEASE_SECONDS', 120, 30, 3600),
     version: env.VGATE_VERSION || process.env.npm_package_version || '0.1.1',
   };
 }

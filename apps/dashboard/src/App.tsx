@@ -57,6 +57,18 @@ const router = createBrowserRouter([
         lazy: () => import('./pages/Incidents.tsx').then((m) => ({ Component: m.Incidents })),
       },
       {
+        path: 'p/:slug/agents',
+        lazy: () => import('./pages/agents/Agents.tsx').then((m) => ({ Component: m.Agents })),
+      },
+      {
+        path: 'p/:slug/agents/:jobId',
+        lazy: () => import('./pages/agents/JobDetail.tsx').then((m) => ({ Component: m.JobDetail })),
+      },
+      {
+        path: 'p/:slug/settings/agents',
+        lazy: () => import('./pages/settings/AgentSettings.tsx').then((m) => ({ Component: m.AgentSettings })),
+      },
+      {
         path: 'p/:slug/settings/integrations',
         lazy: () => import('./pages/settings/Integrations.tsx').then((m) => ({ Component: m.Integrations })),
       },

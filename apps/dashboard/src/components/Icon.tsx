@@ -53,6 +53,9 @@ const PATHS = {
   logout: 'M15 4h3.5A1.5 1.5 0 0120 5.5v13a1.5 1.5 0 01-1.5 1.5H15M10 8l-4 4 4 4M6 12h10',
   server: 'M4 5h16v5H4V5zM4 14h16v5H4v-5zM7.5 7.5h.01M7.5 16.5h.01',
   play: 'M8 5l11 7-11 7V5z',
+  stop: 'M8.3 3h7.4L21 8.3v7.4L15.7 21H8.3L3 15.7V8.3L8.3 3zM8 12h8',
+  agent:
+    'M6 8.5A1.5 1.5 0 017.5 7h9A1.5 1.5 0 0118 8.5v8a1.5 1.5 0 01-1.5 1.5h-9A1.5 1.5 0 016 16.5v-8zM12 7V4.5M12 3.5v.01M9.5 11.5v1M14.5 11.5v1M10 15h4M3.5 11v3M20.5 11v3',
 } as const;
 
 export type IconKey = keyof typeof PATHS;

@@ -10,6 +10,7 @@ import {
   assertStatus,
   Client,
   doc,
+  enableAgents,
   enrollRunner,
   manifest,
   PNG,
@@ -30,6 +31,10 @@ describe('authorisation matrix', () => {
   let fileSha = '';
   let revokedRunnerId = '';
   let targetUserId = '';
+  let jobId = '';
+  const reproduce = { kind: 'reproduce-bug', input: { title: 'Bug', report: 'It breaks on the second coupon.' } };
+  /** A fresh queued job (for rows that change one). */
+  const newJob = async () => (await w.admin.post('/projects/shop/jobs', reproduce)).body.id as string;
 
   before(async () => {
     w = await world({ VGATE_SECRET_KEY: Buffer.alloc(32, 7).toString('base64') });
@@ -49,6 +54,8 @@ describe('authorisation matrix', () => {
     const other = await enrollRunner(w, w.slug, 'old-runner');
     revokedRunnerId = other.runnerId;
     assertStatus(await w.admin.del(`/projects/shop/runners/${revokedRunnerId}`), 204);
+    await enableAgents(w);
+    jobId = await newJob();
   });
   after(() => w.server.stop());
 
@@ -214,6 +221,66 @@ describe('authorisation matrix', () => {
         return c.del('/projects/shop/integrations/github');
       },
       { anonymous: 401, outsider: 404, instanceAdmin: 403, stakeholder: 403, engineer: 403, qa_lead: 403, admin: 204 },
+    ],
+    [
+      'GET /projects/{slug}/jobs',
+      (c) => c.get('/projects/shop/jobs'),
+      { anonymous: 401, outsider: 404, instanceAdmin: 403, stakeholder: 200, engineer: 200, qa_lead: 200, admin: 200 },
+    ],
+    [
+      'POST /projects/{slug}/jobs',
+      (c) => c.post('/projects/shop/jobs', reproduce),
+      { anonymous: 401, outsider: 404, instanceAdmin: 403, stakeholder: 403, engineer: 201, qa_lead: 201, admin: 201 },
+    ],
+    [
+      'GET /jobs/{jobId}',
+      (c) => c.get(`/jobs/${jobId}`),
+      { anonymous: 401, outsider: 404, instanceAdmin: 404, stakeholder: 200, engineer: 200, qa_lead: 200, admin: 200 },
+    ],
+    [
+      'POST /jobs/{jobId}/cancel',
+      async (c) => c.post(`/jobs/${await newJob()}/cancel`),
+      { anonymous: 401, outsider: 404, instanceAdmin: 404, stakeholder: 403, engineer: 200, qa_lead: 200, admin: 200 },
+    ],
+    [
+      'GET /projects/{slug}/agent-policy',
+      (c) => c.get('/projects/shop/agent-policy'),
+      { anonymous: 401, outsider: 404, instanceAdmin: 403, stakeholder: 200, engineer: 200, qa_lead: 200, admin: 200 },
+    ],
+    [
+      'PUT /projects/{slug}/agent-policy',
+      (c) =>
+        c.put('/projects/shop/agent-policy', {
+          enabled: true,
+          dailyUsdCap: 50,
+          defaults: { 'verify-pr': { maxUsd: 5, maxMinutes: 30 }, 'reproduce-bug': { maxUsd: 5, maxMinutes: 30 } },
+        }),
+      { anonymous: 401, outsider: 404, instanceAdmin: 403, stakeholder: 403, engineer: 403, qa_lead: 403, admin: 200 },
+    ],
+    [
+      'POST /projects/{slug}/agent-stop',
+      (c) => c.post('/projects/shop/agent-stop', { stopped: false, reason: 'checking the matrix' }),
+      { anonymous: 401, outsider: 404, instanceAdmin: 403, stakeholder: 403, engineer: 403, qa_lead: 200, admin: 200 },
+    ],
+    [
+      'POST /runners/jobs/claim (a session is not a runner)',
+      (c) =>
+        c.post('/runners/jobs/claim', {
+          kinds: ['verify-pr'],
+          agent: { harness: 'x', family: 'y', sandbox: 'docker' },
+        }),
+      { anonymous: 401, outsider: 401, instanceAdmin: 401, stakeholder: 401, engineer: 401, qa_lead: 401, admin: 401 },
+    ],
+    [
+      'POST /runners/jobs/{jobId}/heartbeat (a session is not a runner)',
+      (c) => c.post(`/runners/jobs/${jobId}/heartbeat`, {}),
+      { anonymous: 401, outsider: 401, instanceAdmin: 401, stakeholder: 401, engineer: 401, qa_lead: 401, admin: 401 },
+    ],
+    [
+      'POST /runners/jobs/{jobId}/finish (a session is not a runner)',
+      (c) =>
+        c.post(`/runners/jobs/${jobId}/finish`, { state: 'failed', outcome: 'neutral', summary: '', bundleIds: [] }),
+      { anonymous: 401, outsider: 401, instanceAdmin: 401, stakeholder: 401, engineer: 401, qa_lead: 401, admin: 401 },
     ],
     [
       'POST /users/{userId}/password',

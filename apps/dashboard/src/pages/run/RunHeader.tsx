@@ -64,7 +64,16 @@ export function ExternalLink({ href, children }: { href: string | undefined; chi
  * The run's identity: the outcome as a stamp, what was tested, the summary, where it ran, and who vouches for it
  * (a signing runner, a revoked one, or a person by hand).
  */
-export function RunHeader({ run }: { run: RunDetail }) {
+export function RunHeader({
+  run,
+  jobId,
+  unsandboxed,
+}: {
+  run: RunDetail;
+  jobId?: string | null;
+  /** The agent job behind it ran outside a container (docs/agents.md). */
+  unsandboxed?: boolean;
+}) {
   const { t, fmt, locale } = useI18n();
   const mismatch = commitMismatch(run);
   const tone = run.outcome;
@@ -87,6 +96,12 @@ export function RunHeader({ run }: { run: RunDetail }) {
             </span>
           )}
           <Chip>{t.kind[run.kind]}</Chip>
+          {unsandboxed && (
+            <span className="badge badge--sm badge--unsandboxed" title={t.agents.unsandboxedHint}>
+              <Icon name="shieldOff" size={14} />
+              <span>{t.agents.unsandboxed}</span>
+            </span>
+          )}
           {mismatch && (
             <ToneBadge tone="attention" size="sm" title={t.run.commitMismatch(mismatch.evidence, mismatch.ci)}>
               {t.run.commitMismatch(mismatch.evidence, mismatch.ci)}
@@ -183,6 +198,17 @@ export function RunHeader({ run }: { run: RunDetail }) {
                 {run.change.id}
               </Link>
               {run.change.revert && <span className="muted"> ({t.changes.revert})</span>}
+            </dd>
+          </div>
+        )}
+        {jobId && (
+          <div>
+            <dt>{t.run.job}</dt>
+            <dd className="facts__wrap">
+              <Link className="link" to={`/p/${run.project}/agents/${jobId}`}>
+                <Icon name="agent" size={13} />
+                {t.run.openJob}
+              </Link>
             </dd>
           </div>
         )}

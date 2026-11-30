@@ -172,9 +172,87 @@ export interface Decision {
   changedFiles?: number;
 }
 
-export type KnownDocument = GateVerdict | GuardReport | ResourcesReport | MutationReport | Decision;
+/** The agent that did the work, as its runner reported it (never the runner's own key). */
+export interface AgentInfo {
+  harness?: string;
+  family?: string;
+  model?: string;
+}
 
-export type DocumentKind = 'verdict' | 'decision' | 'resources' | 'guard' | 'mutation' | 'unknown';
+/** One test the agent wrote, run by the runner itself on the head commit and on its base (`base: null`: not run). */
+export interface VerificationTest {
+  id?: string;
+  title?: string;
+  file?: string;
+  head?: Loose<'pass' | 'fail' | 'error'>;
+  base?: Loose<'pass' | 'fail' | 'error'> | null;
+  message?: string;
+}
+
+/**
+ * A verify-pr job's finding (docs/agents.md, "Evidence documents"): the runner re-ran every test the agent added on
+ * head and base. `FAIL` stands only when evidence-backed (a test failing on the head and passing on the base);
+ * `PASS+NOTES` waits for a person; `PASS` adds nothing.
+ */
+export interface Verification {
+  schema: 'vgate.verification/1';
+  /** The job it answers, as in the manifest. */
+  job?: { id?: string };
+  verdict?: Loose<'PASS' | 'PASS+NOTES' | 'FAIL'>;
+  evidenceBacked?: boolean;
+  summary?: string;
+  headSha?: string;
+  baseSha?: string;
+  pullRequest?: number | { number?: number };
+  /** The runner's own gate per service: `{ service: verdict }`, a list, or one `{ verdict }`. */
+  gate?: unknown;
+  tests?: VerificationTest[];
+  notes?: string[];
+  agent?: AgentInfo;
+  costUsd?: number;
+}
+
+/** A reproduce-bug job's finding: the agent's reproduction test, run by the runner on the target commit. */
+export interface Reproduction {
+  schema: 'vgate.reproduction/1';
+  job?: { id?: string };
+  verdict?: Loose<'REPRODUCED' | 'NOT-REPRODUCED' | 'ERROR'>;
+  reproduced?: boolean;
+  summary?: string;
+  commitSha?: string;
+  test?: { id?: string; title?: string; file?: string } | null;
+  result?: Loose<'fail' | 'pass' | 'error'>;
+  message?: string;
+  /** Every test the runner ran for it. */
+  tests?: Array<{ title?: string; file?: string; result?: string; head?: string }>;
+  notes?: string[];
+  agent?: AgentInfo;
+  costUsd?: number;
+}
+
+/** A gate verdict per service, from whichever shape the runner wrote. */
+export function gateVerdicts(gate: unknown): Array<{ service?: string; verdict: string }> {
+  if (typeof gate === 'string') return [{ verdict: gate }];
+  if (Array.isArray(gate))
+    return gate
+      .filter(isObject)
+      .map((g) => ({ service: str(g.service), verdict: str(g.verdict) ?? '' }))
+      .filter((g) => g.verdict);
+  if (!isObject(gate)) return [];
+  if (typeof gate.verdict === 'string') return [{ service: str(gate.service), verdict: gate.verdict }];
+  return Object.entries(gate)
+    .map(([service, v]) => ({
+      service,
+      verdict: typeof v === 'string' ? v : isObject(v) ? (str(v.verdict) ?? '') : '',
+    }))
+    .filter((g) => g.verdict);
+}
+
+export type KnownDocument =
+  GateVerdict | GuardReport | ResourcesReport | MutationReport | Decision | Verification | Reproduction;
+
+export type DocumentKind =
+  'verdict' | 'decision' | 'verification' | 'reproduction' | 'resources' | 'guard' | 'mutation' | 'unknown';
 
 const SCHEMAS: Record<string, Exclude<DocumentKind, 'unknown'>> = {
   'vgate.verdict/1': 'verdict',
@@ -182,6 +260,8 @@ const SCHEMAS: Record<string, Exclude<DocumentKind, 'unknown'>> = {
   'vgate.resources/1': 'resources',
   'vgate.guard/1': 'guard',
   'vgate.mutation/1': 'mutation',
+  'vgate.verification/1': 'verification',
+  'vgate.reproduction/1': 'reproduction',
 };
 
 export function isObject(value: unknown): value is Record<string, unknown> {
@@ -198,8 +278,17 @@ export function schemaOf(doc: unknown): string {
   return isObject(doc) && typeof doc.schema === 'string' ? doc.schema : 'JSON';
 }
 
-/** Summary first: a decision, then gate verdicts, resources, guard, mutation, then anything else; stable by path. */
-const RANK: Record<DocumentKind, number> = { decision: 0, verdict: 1, resources: 2, guard: 3, mutation: 4, unknown: 5 };
+/** Summary first: a decision, then an agent's verification or reproduction, then gate verdicts, resources, guard, mutation, then anything else; stable by path. */
+const RANK: Record<DocumentKind, number> = {
+  decision: 0,
+  verification: 1,
+  reproduction: 1,
+  verdict: 2,
+  resources: 3,
+  guard: 4,
+  mutation: 5,
+  unknown: 6,
+};
 
 export function orderedDocuments(
   documents: Record<string, unknown>,
@@ -253,4 +342,19 @@ export function truncatedDocuments(
 /** Survivors of a mutation report: its mutants whose status is `survived`. */
 export function survivors(report: MutationReport): MutationSurvivor[] {
   return list(report.mutants).filter((m) => m.status === 'survived');
+}
+
+export type TestFinding = 'regression' | 'pre-existing' | 'passing' | 'unclear';
+
+/**
+ * What one re-run agent test proves (docs/agents.md rule 2): failing on the head and passing on the base is a
+ * regression the change introduced; failing on both is a defect that already existed; passing on the head proves
+ * nothing either way. Anything else (an error, a skip, a base that could not run it) is unclear: a note for a person.
+ */
+export function testFinding(test: VerificationTest): TestFinding {
+  if (test.head === 'pass') return 'passing';
+  if (test.head === 'fail' && test.base === 'pass') return 'regression';
+  if (test.head === 'fail' && test.base === 'fail') return 'pre-existing';
+  // A test that ran on neither (head error, base not run) proves nothing: a note.
+  return 'unclear';
 }

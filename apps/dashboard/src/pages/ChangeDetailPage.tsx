@@ -5,7 +5,7 @@ import { Link, useParams } from 'react-router';
 import { isApiError } from '../api/client.ts';
 import { api, keys } from '../api/endpoints.ts';
 import type { ChangeDetail, Incident, RunSummary } from '../api/types.ts';
-import { useProjectContext } from '../auth.tsx';
+import { can, useProjectContext } from '../auth.tsx';
 import { ApprovalBadge, Chip, OriginBadge, OutcomeBadge, ToneBadge } from '../components/Badges.tsx';
 import { Icon } from '../components/Icon.tsx';
 import { Dialog } from '../components/Dialog.tsx';
@@ -27,6 +27,8 @@ import { INTL_TAG } from '../i18n/locale.ts';
 import { shortSha } from '../lib/format.ts';
 import { usd } from '../lib/kpis.ts';
 import { TONE_ICON } from '../lib/outcome.ts';
+import { verifiable } from '../lib/agents.ts';
+import { NewJobDialog } from './agents/NewJobDialog.tsx';
 import { ChangeBadges, ChangeFacts } from './Changes.tsx';
 import { ExternalLink, safeHttpUrl } from './run/RunHeader.tsx';
 
@@ -142,20 +144,31 @@ function HeadPanel({ change, slug }: { change: ChangeDetail; slug: string }) {
       </p>
       <ul className="head-groups">
         {head.groups.map((g) => (
-          <li key={`${g.service ?? ''}|${g.stage}`} className={`head-group head-group--${g.state}`}>
+          <li
+            key={`${g.kind}|${g.service ?? ''}|${g.stage}`}
+            className={`head-group head-group--${g.state}${g.kind === 'verification' ? ' head-group--agent' : ''}`}
+          >
             <ToneBadge tone={GROUP_TONE[g.state]} size="sm">
               {t.changes.groupState[g.state]}
             </ToneBadge>
             <span className="head-group__name">
+              {g.kind === 'verification' && (
+                <span className="chip chip--agent">
+                  <Icon name="agent" size={13} />
+                  {t.changes.agentVerification}
+                </span>
+              )}
               <Chip>{g.service ?? t.runs.projectWide}</Chip>
               <Chip>{g.stage}</Chip>
             </span>
             <span className="head-group__reason" title={g.reason}>
-              {t.changes.groupReason[g.state](`${g.service ?? t.runs.projectWide} · ${g.stage}`)}
+              {(g.kind === 'verification' ? t.changes.agentReason : t.changes.groupReason)[g.state](
+                `${g.service ?? t.runs.projectWide} · ${g.stage}`,
+              )}
             </span>
             {g.runId && (
               <Link className="link head-group__run" to={`/p/${slug}/runs/${g.runId}`}>
-                {t.changes.openDecision}
+                {g.kind === 'verification' ? t.changes.openVerification : t.changes.openDecision}
                 <span className="visually-hidden">
                   {' '}
                   {g.service ?? t.runs.projectWide} {g.stage}
@@ -226,7 +239,8 @@ function HeadPanel({ change, slug }: { change: ChangeDetail; slug: string }) {
 
 export function ChangeDetailPage() {
   const { t, fmt } = useI18n();
-  const { slug } = useProjectContext();
+  const { slug, role, manage } = useProjectContext();
+  const [verifying, setVerifying] = useState(false);
   const { changeId = '' } = useParams();
   const change = useQuery({ queryKey: keys.change(slug, changeId), queryFn: () => api.change(slug, changeId) });
 
@@ -253,6 +267,7 @@ export function ChangeDetailPage() {
   const c = change.data;
   const prUrl = safeHttpUrl(c.pullRequest?.url);
   const incidents = c.incidents ?? [];
+  const target = can.runAgents(role ?? manage) ? verifiable(c) : null;
   return (
     <div className="page">
       {back}
@@ -290,7 +305,23 @@ export function ChangeDetailPage() {
             </div>
           )}
         </dl>
+        {target && (
+          <div className="change-head__actions">
+            <Button icon="agent" onClick={() => setVerifying(true)}>
+              {t.agents.verifyTitle}
+            </Button>
+          </div>
+        )}
       </header>
+      {target && (
+        <NewJobDialog
+          slug={slug}
+          open={verifying}
+          onClose={() => setVerifying(false)}
+          preset={{ kind: 'verify-pr', ...target }}
+          lockKind
+        />
+      )}
       <HeadPanel change={c} slug={slug} />
       <Section title={t.changes.timeline} lead={t.changes.timelineLead}>
         <ol className="timeline">

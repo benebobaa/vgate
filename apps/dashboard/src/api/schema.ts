@@ -1017,6 +1017,185 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/runners/jobs/claim": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A runner asks for work (docs/agents.md). Signed like POST /bundles (X-Vgate-Runner, X-Vgate-Date, X-Vgate-Content-SHA256, X-Vgate-Runner-Signature over `POST /api/v1/runners/jobs/claim <date> <sha256>`).
+         * @description Hands out the oldest queued job of the runner's project whose kind the runner accepts, unless the project's
+         *     agent work is stopped, agent policy is disabled, or today's spend plus the remaining budgets reserved by
+         *     currently running jobs (`sum(max(0, budget_usd - spent_usd))`) plus the job's budget would exceed `dailyUsdCap`
+         *     (204 then; the policy row is locked `FOR UPDATE` so parallel claims cannot race the cap).
+         *     `agent.family` is cross-checked against `agent.harness`/`agent.model` (400 on mismatch). A `verify-pr` job is
+         *     never handed to a runner whose agent family matches the change's known author family (persisted even when the
+         *     authoring decision/claim document exceeded 256 KiB), nor to an opaque family (`multi`, `cursor`, `unknown`) when
+         *     the change's author family is known.
+         *     The job is leased for `leaseSeconds`; the runner must heartbeat before it expires.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ClaimRequest"];
+                };
+            };
+            responses: {
+                /** @description a job */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ClaimedJob"];
+                    };
+                };
+                /** @description nothing to do (or stopped */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                400: components["responses"]["Error"];
+                401: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/runners/jobs/{jobId}/heartbeat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                jobId: components["parameters"]["JobId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Extends the lease and reports cumulative spend so far. Signed like claim. Answers whether to continue.
+         * @description Refused (409) when another runner holds the job (or nobody does: its lease expired and it went back to the queue).
+         *     The reported spend is always recorded first, monotonic and cumulative up to a hard ceiling of $1,000 per job (not
+         *     clamped to the job budget, so overruns count against `dailyUsdCap` and show in KPIs), even when the job was
+         *     cancelled meanwhile. When the job is no longer `running`, its lease has expired, or the project's agent policy is
+         *     disabled or stopped, the answer is `continue: false` with `leaseSeconds: 0` and the lease is not extended.
+         *     Otherwise the lease is extended and the answer is `continue: false` once the job's dollar or time budget or the
+         *     project's daily cap is spent.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    jobId: components["parameters"]["JobId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        costUsd?: number;
+                        note?: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description continue or stop */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description false once the job's dollar or time budget or the day's cap is spent */
+                            continue: boolean;
+                            reason?: string;
+                            leaseSeconds: number;
+                        };
+                    };
+                };
+                400: components["responses"]["Error"];
+                401: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/runners/jobs/{jobId}/finish": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                jobId: components["parameters"]["JobId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reports the end of a job. Signed like claim. Every bundle id must be a completed bundle pushed by this runner with manifest job.id = this job.
+         * @description Refused (409) unless the job is `running`, claimed by this runner, its lease has not expired
+         *     (`lease_until >= now()`), and the project's agent policy is enabled and not stopped.
+         *     Spend is recorded monotonically up to $1,000 per job (not clamped to the job budget).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    jobId: components["parameters"]["JobId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["JobFinish"];
+                };
+            };
+            responses: {
+                /** @description recorded */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Job"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                401: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+                422: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/runners/self": {
         parameters: {
             query?: never;
@@ -1158,6 +1337,9 @@ export interface paths {
          *     than 5 minutes off, or a signature that does not verify is 401 without reading a byte. The body (at most
          *     4 MB) must hash to `X-Vgate-Content-SHA256` (else 400) and its envelope must name the same `keyId`.
          *     A manifest holds at most 64 documents, totalling at most 32 MB, each file listed once among them (422).
+         *     A manifest naming `job.id` is accepted only while that job of the runner's project is `running`, claimed by
+         *     this runner, with an active lease (`lease_until >= now()`), and the project's agent policy enabled and not
+         *     stopped (422 otherwise).
          *     A new bundle must fit the project's storage quota (413) and its runner's limit of pending bundles (429).
          */
         post: {
@@ -1279,7 +1461,14 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Step 3. Turn a pending bundle whose blobs are all present into a run */
+        /**
+         * Step 3. Turn a pending bundle whose blobs are all present into a run
+         * @description For a job-linked bundle (`manifest.job.id`), locks the job row inside the completion transaction and refuses
+         *     (409, creating no run) unless the job is `running`, claimed by this runner, its lease has not expired, and the
+         *     project's agent policy is enabled and not stopped. For `verification` and `reproduction` bundles, the run
+         *     outcome is derived solely from the required evidence document (`vgate.verification/1` or
+         *     `vgate.reproduction/1`), never from `manifest.outcome`.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -1587,7 +1776,13 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Sign off a run (stakeholder, qa_lead or admin of its project). The uploader of a manual run cannot sign it off. */
+        /**
+         * Sign off a run (stakeholder, qa_lead or admin of its project). The uploader of a manual run cannot sign it off.
+         * @description Approving a failed `verification` run is an explicit human overrule of an agent finding: allowed only for a
+         *     project `qa_lead` or `admin` (403 for other roles) with a required non-empty `comment` (400 without one), and
+         *     audited as `approval.recorded` with `overrulesAgent: true`. Deterministic `decision` runs that failed can still
+         *     never be lifted by approval.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -2265,6 +2460,287 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/projects/{slug}/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        /** The project's agent jobs, newest first */
+        get: {
+            parameters: {
+                query?: {
+                    state?: components["schemas"]["JobState"];
+                    kind?: components["schemas"]["JobKind"];
+                    cursor?: components["parameters"]["Cursor"];
+                    limit?: components["parameters"]["Limit"];
+                };
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description jobs */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["JobPage"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        /** Queue a job (engineer, qa_lead or admin). Budget defaults come from the agent policy and may only be lowered. Audited. */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["JobRequest"];
+                };
+            };
+            responses: {
+                /** @description queued */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Job"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/jobs/{jobId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                jobId: components["parameters"]["JobId"];
+            };
+            cookie?: never;
+        };
+        /** One job with its result and the runs it produced */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    jobId: components["parameters"]["JobId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description the job */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Job"];
+                    };
+                };
+                404: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/jobs/{jobId}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                jobId: components["parameters"]["JobId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel a queued or running job (engineer, qa_lead or admin). A running job stops at its next heartbeat. Audited. */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    jobId: components["parameters"]["JobId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description cancelled */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Job"];
+                    };
+                };
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/agent-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        /** The project's agent policy, today's spend and the stop switch (members) */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description policy */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AgentPolicy"];
+                    };
+                };
+                404: components["responses"]["Error"];
+            };
+        };
+        /** Set it (project admin). Audited. */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["AgentPolicyInput"];
+                };
+            };
+            responses: {
+                /** @description policy */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AgentPolicy"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/agent-stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stop or resume all agent work in the project (qa_lead or admin; a reason is required). Stopping refuses claims (204), bundle creation (422), and bundle completion, heartbeats and finishes (409). Audited. */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        stopped: boolean;
+                        reason: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description policy */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AgentPolicy"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/projects/{slug}/stats": {
         parameters: {
             query?: never;
@@ -2428,7 +2904,7 @@ export interface components {
             revokedAt?: string | null;
         };
         /** @enum {string} */
-        BundleKind: "gate" | "guard" | "decision" | "resources" | "mutation" | "migrations" | "smoke" | "canary" | "manual" | "other";
+        BundleKind: "gate" | "guard" | "decision" | "resources" | "mutation" | "migrations" | "smoke" | "canary" | "verification" | "reproduction" | "manual" | "other";
         /** @enum {string} */
         Outcome: "passed" | "failed" | "attention" | "neutral";
         /** @enum {string} */
@@ -2573,6 +3049,11 @@ export interface components {
             screenshots?: number;
             change?: components["schemas"]["ChangeRef"] | null;
             cost?: components["schemas"]["Cost"] | null;
+            /** @description the agent job this run answers (docs/agents.md) */
+            job?: {
+                /** Format: uuid */
+                id: string;
+            } | null;
         };
         RunPage: {
             items: components["schemas"]["RunSummary"][];
@@ -2611,7 +3092,7 @@ export interface components {
             };
             /** @description disagreements between the manifest and its documents the server found (empty when consistent) */
             consistency?: string[];
-            /** @description paths of documents larger than 256 KiB: not in `documents`; read them through /runs/{runId}/files/{sha256} (their verdicts were still checked) */
+            /** @description paths of documents larger than 256 KiB: not in `documents`; read them through /runs/{runId}/files/{sha256} (their verdicts and, for decision/claim documents, author family were still recorded before truncation) */
             documentsTruncated: string[];
         };
         EnrollmentToken: {
@@ -2636,6 +3117,7 @@ export interface components {
         ApprovalRequest: {
             /** @enum {string} */
             decision: "approve" | "reject";
+            /** @description required when acknowledging missing decisions or overruling a failed verification run */
             comment?: string;
             /** @description qa_lead or admin only, with decision approve, a comment saying why, on the latest decision for its commit (else 409): the services and stages that decided on an earlier commit of the change but will not decide on this one (removed for good) no longer hold it. Audited. */
             acknowledgeMissing?: boolean;
@@ -2764,6 +3246,11 @@ export interface components {
             head?: {
                 sha: string;
                 groups: {
+                    /**
+                     * @description verification: an agent verification run (docs/agents.md) - an evidence-backed regression holds the group blocked on that commit (a later verification PASS never clears it) until a new head commit or a qa_lead/admin approval with comment overruling it; notes wait for a person; a pass is only clear
+                     * @enum {string}
+                     */
+                    kind: "decision" | "verification";
                     service: string | null;
                     stage: string;
                     /**
@@ -2878,7 +3365,11 @@ export interface components {
          *     that run's latest sign-off: failed or rejected is `failure`; passed, or approved after it needed a person
          *     (`attention` or `neutral`), is `success`; else `pending`. A rejection holds the group at `failure` ("Rejected in
          *     vgate by <name>; sign off the new run") until a newer decision of the group is approved or the rejected run
-         *     itself is approved again; a pass on its own does not lift it, and approving a failed run never does. Every
+         *     itself is approved again; a pass on its own does not lift it, and approving a failed decision run never does.
+         *     For a `verification` group, an evidence-backed `failed` verification on a commit holds the group at `failure`
+         *     even if a later verification passes on the same commit; the hold is lifted only by a new head commit or by a
+         *     `qa_lead` or `admin` approving that failed verification run with a required comment (`overrulesAgent: true`).
+         *     Every
          *     (service, stage) that decided on any commit of the same change or pull request is expected: one that has not
          *     decided on this commit is `pending` ("Waiting for <group> on this commit") unless a qa_lead or admin
          *     acknowledged it (ApprovalRequest.acknowledgeMissing). Groups combine: any `failure` fails; else any `pending`
@@ -2896,6 +3387,137 @@ export interface components {
             lastDeliveredAt?: string | null;
             /** @description the last delivery failure, as GitHub answered (no token), or "repository moved or renamed: <location>" */
             lastError?: string | null;
+        };
+        /** @enum {string} */
+        JobKind: "verify-pr" | "reproduce-bug";
+        /** @enum {string} */
+        JobState: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+        JobBudget: {
+            maxUsd: number;
+            maxMinutes: number;
+        };
+        VerifyPrInput: {
+            pullRequest: number;
+            headSha: string;
+            /** @description the merge base to compare against (must differ from headSha, else 400); the runner computes it when absent */
+            baseSha?: string;
+            /** @description what to look at hardest */
+            focus?: string;
+        };
+        ReproduceBugInput: {
+            title: string;
+            /** @description the bug report as people wrote it (untrusted data for the agent) */
+            report: string;
+            service?: string;
+            /** Format: uuid */
+            incidentId?: string;
+            /** @description where to reproduce; the default branch's head when absent */
+            commitSha?: string;
+        };
+        JobRequest: {
+            kind: components["schemas"]["JobKind"];
+            input: components["schemas"]["VerifyPrInput"] | components["schemas"]["ReproduceBugInput"];
+            budget?: components["schemas"]["JobBudget"];
+        };
+        JobResult: {
+            outcome: components["schemas"]["Outcome"];
+            summary: string;
+            costUsd?: number | null;
+            /** @description reproduce-bug only */
+            reproduced?: boolean | null;
+            /** @description verify-pr only - the FAIL is backed by a test the runner re-ran */
+            evidenceBacked?: boolean | null;
+            runIds?: string[];
+        };
+        JobFinish: {
+            /** @enum {string} */
+            state: "succeeded" | "failed";
+            outcome: components["schemas"]["Outcome"];
+            summary: string;
+            costUsd?: number;
+            reproduced?: boolean;
+            evidenceBacked?: boolean;
+            bundleIds: string[];
+        };
+        Job: {
+            /** Format: uuid */
+            id: string;
+            project: string;
+            kind: components["schemas"]["JobKind"];
+            state: components["schemas"]["JobState"];
+            input: {
+                [key: string]: unknown;
+            };
+            budget: components["schemas"]["JobBudget"];
+            attempts: number;
+            createdBy: {
+                /** @enum {string} */
+                type: "user" | "system";
+                name?: string;
+            };
+            runner?: {
+                id?: string;
+                name?: string;
+                agent?: string;
+                family?: string;
+                /** @enum {string} */
+                sandbox?: "docker" | "unsafe-worktree";
+            } | null;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            startedAt?: string | null;
+            /** Format: date-time */
+            finishedAt?: string | null;
+            /** Format: date-time */
+            leaseUntil?: string | null;
+            spentUsd?: number | null;
+            result?: components["schemas"]["JobResult"] | null;
+            /** @description why it failed or was stopped (a lease expired */
+            error?: string | null;
+        };
+        JobPage: {
+            items: components["schemas"]["Job"][];
+            nextCursor: string | null;
+        };
+        ClaimRequest: {
+            kinds: components["schemas"]["JobKind"][];
+            agent: {
+                harness: string;
+                model?: string;
+                /** @description anthropic, openai, google, ... (cross-checked against harness/model, else 400; opaque families multi, cursor, unknown cannot claim verify-pr when the author family is known) */
+                family: string;
+                /**
+                 * @description docker: the agent and every run of the code under test happen in containers that never see the runner key. unsafe-worktree: they run as the runner's own user and could read its key; recorded on the job and shown as unsandboxed
+                 * @enum {string}
+                 */
+                sandbox: "docker" | "unsafe-worktree";
+            };
+        };
+        ClaimedJob: components["schemas"]["Job"] & {
+            leaseSeconds: number;
+            /** @description the project's repository URL */
+            repo: string | null;
+        };
+        AgentPolicyInput: {
+            enabled: boolean;
+            /** @description 0 = no agent spend allowed */
+            dailyUsdCap: number;
+            defaults: {
+                "verify-pr": components["schemas"]["JobBudget"];
+                "reproduce-bug": components["schemas"]["JobBudget"];
+            };
+            /** @description queue a verify-pr job for every PR head that gets a decision run */
+            autoVerifyPullRequests?: boolean;
+            /** @description queue a reproduce-bug job for every new incident */
+            autoReproduceIncidents?: boolean;
+        };
+        AgentPolicy: components["schemas"]["AgentPolicyInput"] & {
+            stopped: boolean;
+            stoppedReason?: string | null;
+            stoppedBy?: string | null;
+            /** @description since 00:00 UTC */
+            spentTodayUsd: number;
         };
         Stats: {
             days: number;
@@ -2954,6 +3576,7 @@ export interface components {
         BundleId: string;
         Sha256: string;
         ChangeId: string;
+        JobId: string;
         Cursor: string;
         Limit: number;
     };

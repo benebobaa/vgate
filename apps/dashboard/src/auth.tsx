@@ -128,6 +128,12 @@ export const can = {
   manageMembers: (role: ProjectRole | null) => role === 'admin',
   manageNotifications: (role: ProjectRole | null) => role === 'admin',
   readAudit: (role: ProjectRole | null) => role === 'admin' || role === 'qa_lead',
+  /** Queue and cancel agent jobs (docs/agents.md). */
+  runAgents: (role: ProjectRole | null) => role === 'engineer' || role === 'qa_lead' || role === 'admin',
+  /** The stop switch: stop or resume all agent work. */
+  stopAgents: (role: ProjectRole | null) => role === 'qa_lead' || role === 'admin',
+  /** The agent policy: enabled, daily cap, default budgets, automatic jobs. */
+  manageAgentPolicy: (role: ProjectRole | null) => role === 'admin',
 };
 
 /** The signed-in person inside the app shell (the router passes `Me` down as outlet context). */

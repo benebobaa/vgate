@@ -8,6 +8,7 @@ import { ErrorState, Notice, Skeleton } from '../../components/ui.tsx';
 import { gallery } from '../../evidence/files.ts';
 import { orderedDocuments, truncatedDocuments } from '../../evidence/documents.ts';
 import { useI18n } from '../../i18n/index.tsx';
+import { runJobId, unsandboxed } from '../../lib/agents.ts';
 import { RawDocuments, SummaryDocuments } from './Documents.tsx';
 import { Evidence } from './Evidence.tsx';
 import { RunHeader } from './RunHeader.tsx';
@@ -25,6 +26,14 @@ export function RunDetailPage() {
     ? (params.get('tab') as Tab)
     : 'summary';
   const run = useQuery({ queryKey: keys.run(runId), queryFn: () => api.run(runId) });
+  // The agent job this evidence answers, as the server recorded it.
+  const jobId = run.data ? runJobId(run.data) : null;
+  const job = useQuery({
+    queryKey: keys.job(jobId ?? ''),
+    queryFn: () => api.job(jobId ?? ''),
+    enabled: !!jobId,
+    retry: false,
+  });
 
   const back = (
     <Link className="back-link" to={`/p/${slug}/runs`}>
@@ -66,7 +75,7 @@ export function RunDetailPage() {
   return (
     <div className="page page--run">
       {back}
-      <RunHeader run={data} />
+      <RunHeader run={data} jobId={jobId} unsandboxed={unsandboxed(job.data)} />
       {consistency.length > 0 && (
         <Notice tone="failed" title={t.run.consistencyTitle}>
           <p>{t.run.consistencyLead}</p>

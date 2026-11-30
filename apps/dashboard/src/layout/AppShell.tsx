@@ -150,6 +150,9 @@ function Sidebar({ me, onNavigate }: { me: Me; onNavigate?: () => void }) {
               <Item to={`/p/${slug}/incidents`} icon="alert">
                 {t.nav.incidents}
               </Item>
+              <Item to={`/p/${slug}/agents`} icon="agent">
+                {t.nav.agents}
+              </Item>
               {can.upload(role) && (
                 <Item to={`/p/${slug}/upload`} icon="upload">
                   {t.nav.upload}
@@ -166,6 +169,11 @@ function Sidebar({ me, onNavigate }: { me: Me; onNavigate?: () => void }) {
                   {can.manageRunners(manage) && (
                     <Item to={`/p/${slug}/settings/runners`} icon="server">
                       {t.nav.runners}
+                    </Item>
+                  )}
+                  {can.stopAgents(manage) && (
+                    <Item to={`/p/${slug}/settings/agents`} icon="stop">
+                      {t.nav.agentSettings}
                     </Item>
                   )}
                   {can.manageRunners(manage) && (

@@ -13,6 +13,8 @@
 !eslint.config.js
 !framework/
 !cli/
+!packages/
+!skills/
 !ci/
 !.claude/skills/
 !services/example/

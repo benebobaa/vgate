@@ -237,6 +237,15 @@ export class NetworkError extends Error {
 /** The request body could not be read as promised (a file that changed, shrank or vanished): never retried. */
 export class BodyError extends Error {}
 
+/** The request was aborted through an AbortSignal: never retried. */
+export class AbortedError extends Error {}
+
+function abortErrorOf(signal: AbortSignal): AbortedError {
+  const reason: unknown = signal.reason;
+  const msg = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : 'aborted';
+  return new AbortedError(msg);
+}
+
 export interface HttpInit {
   method: string;
   headers?: Record<string, string>;
@@ -245,9 +254,12 @@ export interface HttpInit {
   stream?: () => Readable;
   /** Idle timeout of the socket. */
   timeoutMs?: number;
+  /** Cancels the request immediately when aborted. */
+  signal?: AbortSignal;
 }
 
 export function httpRequest(url: string, init: HttpInit): Promise<HttpResponse> {
+  if (init.signal?.aborted) return Promise.reject(abortErrorOf(init.signal));
   // Opened before the request exists: a body that cannot be read must not leave a request half-sent.
   let body: Readable | undefined;
   try {
@@ -263,10 +275,17 @@ export function httpRequest(url: string, init: HttpInit): Promise<HttpResponse> 
     let settled = false;
     let sent = false;
     let bodyError: BodyError | undefined;
+    let abortedError: AbortedError | undefined;
+    const cleanup = () => {
+      init.signal?.removeEventListener('abort', onAbort);
+    };
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;
-      if (bodyError) reject(bodyError);
+      cleanup();
+      if (abortedError) reject(abortedError);
+      else if (bodyError) reject(bodyError);
+      else if (error instanceof AbortedError) reject(error);
       else reject(error instanceof NetworkError ? error : new NetworkError(error.message, sent));
     };
     const req = send(target, { method: init.method, headers }, (res) => {
@@ -276,9 +295,16 @@ export function httpRequest(url: string, init: HttpInit): Promise<HttpResponse> 
       res.on('end', () => {
         if (settled) return;
         settled = true;
+        cleanup();
         resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') });
       });
     });
+    const onAbort = () => {
+      abortedError = abortErrorOf(init.signal!);
+      body?.destroy(abortedError);
+      req.destroy(abortedError);
+    };
+    init.signal?.addEventListener('abort', onAbort, { once: true });
     req.on('finish', () => (sent = true));
     req.setTimeout(init.timeoutMs ?? 60_000, () =>
       req.destroy(new NetworkError(`no answer from ${target.host}`, sent)),
@@ -286,6 +312,7 @@ export function httpRequest(url: string, init: HttpInit): Promise<HttpResponse> 
     req.on('error', fail);
     if (body) {
       body.on('error', (error) => {
+        if (abortedError) return;
         bodyError = error instanceof BodyError ? error : new BodyError(error.message);
         req.destroy(bodyError);
       });
@@ -304,7 +331,17 @@ export interface RetryPolicy {
 
 export const DEFAULT_RETRY: RetryPolicy = { attempts: 5, baseMs: 500, maxMs: 8_000 };
 
-const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((done) => {
+    if (signal?.aborted) return done();
+    const timer = setTimeout(finish, ms);
+    function finish() {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      done();
+    }
+    signal?.addEventListener('abort', finish, { once: true });
+  });
 
 /** The default: network errors, 5xx and 429. A 4xx is the server's answer. */
 export const retryable = (outcome: HttpResponse | NetworkError): boolean =>
@@ -313,27 +350,31 @@ export const retryable = (outcome: HttpResponse | NetworkError): boolean =>
 /**
  * `call` until `shouldRetry` says the outcome is final, or the attempts run out, backing off exponentially (and by
  * Retry-After, capped at `maxMs`). Throws the last NetworkError when no attempt got an answer; returns the last answer
- * otherwise. Any other error (a BodyError) is thrown at once.
+ * otherwise. Any other error (a BodyError or AbortedError) is thrown at once.
  */
 export async function withRetry(
   call: () => Promise<HttpResponse>,
   policy: RetryPolicy,
   shouldRetry: (outcome: HttpResponse | NetworkError) => boolean = retryable,
+  signal?: AbortSignal,
 ): Promise<HttpResponse> {
   let last: HttpResponse | NetworkError | undefined;
   for (let attempt = 1; attempt <= policy.attempts; attempt++) {
+    if (signal?.aborted) throw abortErrorOf(signal);
     try {
       last = await call();
     } catch (error) {
       if (!(error instanceof NetworkError)) throw error;
       last = error;
     }
+    if (signal?.aborted) throw abortErrorOf(signal);
     if (!shouldRetry(last) || attempt === policy.attempts) break;
     let wait = Math.min(policy.baseMs * 2 ** (attempt - 1), policy.maxMs);
     const after = last instanceof NetworkError ? undefined : Number(last.headers['retry-after']);
     if (after !== undefined && Number.isFinite(after) && after > 0) wait = Math.min(after * 1000, policy.maxMs);
-    await sleep(wait);
+    await sleep(wait, signal);
   }
+  if (signal?.aborted) throw abortErrorOf(signal);
   if (last instanceof NetworkError || last === undefined) throw last ?? new NetworkError('no attempt was made');
   return last;
 }

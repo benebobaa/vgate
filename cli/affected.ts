@@ -11,8 +11,8 @@
  * A service that exists at the base but not any more is `deleted`: it cannot be gated, and its expectations are gone,
  * so `vgate decide` sends it to a human.
  */
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, join, relative, sep } from 'node:path';
 import { parse } from 'yaml';
 import { parsePaths } from '../framework/config.ts';
 import { migrationDirsOf } from '../framework/env/migrate.ts';
@@ -95,10 +95,85 @@ export interface AffectedReport {
   deleted: string[];
 }
 
+const MAX_YAML_BYTES = 1024 * 1024;
+
+/**
+ * Formats a YAML/JSON parse error without echoing any file contents:
+ * `"file <label> is not valid YAML (line N)"` (or without `(line N)` when unavailable).
+ */
+export function formatYamlError(error: unknown, label: string): string {
+  const pos = (error as { linePos?: Array<{ line?: unknown }> } | undefined)?.linePos;
+  const line = Array.isArray(pos) && typeof pos[0]?.line === 'number' ? pos[0].line : undefined;
+  return `file ${label} is not valid YAML${line !== undefined ? ` (line ${line})` : ''}`;
+}
+
+/** Parses YAML safely, throwing a sanitized error that never echoes file contents. */
+export function parseYamlSafe(text: string, label: string): unknown {
+  try {
+    return parse(text);
+  } catch (error) {
+    // eslint-disable-next-line preserve-caught-error -- intentionally drop raw YAMLParseError so file contents cannot leak
+    throw new Error(formatYamlError(error, label));
+  }
+}
+
+/**
+ * Reads a regular UTF-8 file confined inside `root` without following symlinks (`O_NOFOLLOW` + parent realpath check)
+ * and enforces a byte size limit. Returns `undefined` when the file does not exist.
+ */
+export function readRegularFileInside(
+  root: string,
+  file: string,
+  label: string,
+  maxBytes = MAX_YAML_BYTES,
+): string | undefined {
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    return undefined;
+  }
+  let realParent: string;
+  try {
+    realParent = realpathSync(dirname(file));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw new UsageError(`file ${label} cannot be read: refused`);
+  }
+  if (realParent !== realRoot && !realParent.startsWith(realRoot + sep)) {
+    throw new UsageError(`file ${label} escapes the project directory: refused`);
+  }
+  let fd: number;
+  try {
+    fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+    if (code === 'ELOOP' || code === 'EMLINK') throw new UsageError(`file ${label} is a symlink: refused`);
+    throw new UsageError(`file ${label} cannot be read: refused`);
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new UsageError(`file ${label} is not a regular file: refused`);
+    if (stat.size > maxBytes) throw new UsageError(`file ${label} is too large (${stat.size} bytes): refused`);
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function servicePaths(project: ProjectConfig, name: string): string[] | undefined {
   const file = join(project.servicesDir, name, 'service.yaml');
-  if (!existsSync(file)) return undefined;
-  const raw = (parse(readFileSync(file, 'utf8')) ?? {}) as Record<string, unknown>;
+  const label = `${name}/service.yaml`;
+  const text = readRegularFileInside(project.root, file, label);
+  if (text === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = parseYamlSafe(text, label);
+  } catch (error) {
+    throw new UsageError((error as Error).message);
+  }
+  const raw = (parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}) as Record<string, unknown>;
   try {
     return parsePaths(raw.paths, `${name} service.yaml`);
   } catch (error) {
@@ -163,16 +238,21 @@ export function affectedServices(
  */
 export function serviceMigrationDirs(project: ProjectConfig, change: ChangeSet, name: string): string[] {
   // Real paths, as changeSet measures `top`: /var vs /private/var would match nothing.
-  const file = join(realpathSync(project.servicesDir), name, 'service.yaml');
   const root = realpathSync(project.root);
-  const rel = relative(change.top, file).split('\\').join('/');
-  const atBase = git(change.top, ['show', `${change.mergeBase}:${rel}`]);
-  return [
-    ...new Set([
-      ...migrationDirsOf(existsSync(file) ? readFileSync(file, 'utf8') : undefined, root, change.top),
-      ...migrationDirsOf(atBase.code === 0 ? atBase.out : undefined, root, change.top),
-    ]),
-  ];
+  const file = join(project.servicesDir, name, 'service.yaml');
+  const headText = readRegularFileInside(project.root, file, `${name}/service.yaml`);
+  const rel = `${change.prefix}${project.servicesDirName}/${name}/service.yaml`;
+  let baseText: string | undefined;
+  const entry = git(change.top, ['ls-tree', '-z', change.mergeBase, '--', rel]);
+  if (entry.code === 0 && entry.out !== '') {
+    const first = entry.out.split('\0')[0] ?? '';
+    const m = /^(\d+) blob ([0-9a-f]+)\t/.exec(first);
+    if (m && (m[1] === '100644' || m[1] === '100755')) {
+      const shown = git(change.top, ['cat-file', 'blob', m[2]]);
+      if (shown.code === 0) baseText = shown.out;
+    }
+  }
+  return [...new Set([...migrationDirsOf(headText, root, change.top), ...migrationDirsOf(baseText, root, change.top)])];
 }
 
 export function computeAffected(project: ProjectConfig, change: ChangeSet): AffectedReport {

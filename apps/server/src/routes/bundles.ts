@@ -3,6 +3,7 @@ import { verify } from 'node:crypto';
 import type { Hono } from 'hono';
 import { validateManifest, type BundleManifest } from '../../../../packages/schema/bundle.ts';
 import { verifyEvidenceSignature, type SignedEnvelope } from '../../../../packages/verification/signing.ts';
+import { loadPolicy } from '../agents.ts';
 import type { Actor } from '../audit.ts';
 import { projectAccess, projectFor, requireUser } from '../auth.ts';
 import {
@@ -12,6 +13,8 @@ import {
   createBundle,
   documentProblems,
   receiveBlob,
+  REPRODUCTION_SCHEMA,
+  VERIFICATION_SCHEMA,
   type BundleRow,
 } from '../bundles.ts';
 import { badRequest, forbidden, HttpError, notFound, unauthorized, unprocessable } from '../errors.ts';
@@ -58,6 +61,46 @@ export const bundleRequestString = (date: string, bodySha256: string): string =>
 
 export function bundleRoutes(api: Hono<AppEnv>, deps: Deps): void {
   const { db, storage, notifier, config } = deps;
+
+  /**
+   * Agent evidence (docs/agents.md): a manifest naming `job.id` is accepted only while that job of the runner's project
+   * is running under this runner's claim. A verification or reproduction bundle must answer a job of its kind and carry
+   * exactly one document of its schema; a verification must be about the job's pull request head.
+   */
+  async function jobProblems(m: BundleManifest, runner: Record<string, any>): Promise<string[]> {
+    const agentKind = m.kind === 'verification' || m.kind === 'reproduction';
+    if (!m.job) return agentKind ? [`a ${m.kind} bundle must name the job it answers (job.id)`] : [];
+    const job = (
+      await db.query(
+        `SELECT kind, state, runner_id, input, (lease_until IS NOT NULL AND lease_until >= now()) AS lease_active
+           FROM jobs WHERE id = $1 AND project_id = $2`,
+        [m.job.id, runner.project_id],
+      )
+    ).rows[0];
+    if (!job) return [`job ${m.job.id} is not a job of ${runner.project_slug}`];
+    if (job.state !== 'running') return [`job ${m.job.id} is ${job.state}, not running`];
+    if (job.runner_id !== runner.id) return [`job ${m.job.id} is claimed by another runner`];
+    if (!job.lease_active) return [`job ${m.job.id}'s lease has expired`];
+    const policy = await loadPolicy(db, runner.project_id);
+    if (!policy.enabled) return [`agent work is disabled for ${runner.project_slug}`];
+    if (policy.stopped) return [`agent work is stopped for ${runner.project_slug}`];
+    const problems: string[] = [];
+    const want = { verification: 'verify-pr', reproduction: 'reproduce-bug' } as Record<string, string>;
+    if (agentKind && want[m.kind] !== job.kind) problems.push(`a ${m.kind} bundle cannot answer a ${job.kind} job`);
+    if (agentKind) {
+      const schema = m.kind === 'verification' ? VERIFICATION_SCHEMA : REPRODUCTION_SCHEMA;
+      const n = m.documents.filter((d) => d.schema === schema).length;
+      if (n !== 1) problems.push(`a ${m.kind} bundle carries exactly one ${schema} document (found ${n})`);
+    }
+    if (m.kind === 'verification') {
+      const input = job.input as { pullRequest: number; headSha: string };
+      if (m.pullRequest?.number !== input.pullRequest || m.pullRequest?.headSha !== input.headSha)
+        problems.push(
+          `a verification is about the job's pull request: pullRequest.number ${input.pullRequest} and pullRequest.headSha ${input.headSha}`,
+        );
+    }
+    return problems;
+  }
   const limits = { projectQuotaBytes: config.projectQuotaBytes, maxPendingBundles: config.maxPendingBundles };
 
   api.post('/bundles', async (c) => {
@@ -119,7 +162,7 @@ export function bundleRoutes(api: Hono<AppEnv>, deps: Deps): void {
     if (manifest.project !== runner.project_slug)
       throw forbidden(`This runner is enrolled in ${runner.project_slug}, not ${manifest.project}.`);
     if (manifest.kind === 'manual') throw unprocessable('A runner cannot push a manual bundle.');
-    const more = documentProblems(manifest);
+    const more = [...documentProblems(manifest), ...(await jobProblems(manifest, runner))];
     if (more.length > 0) throw unprocessable('The manifest is not valid.', more);
 
     const { created, state } = await createBundle(
@@ -149,6 +192,7 @@ export function bundleRoutes(api: Hono<AppEnv>, deps: Deps): void {
     if (m.kind !== 'manual') throw unprocessable('A manual bundle must have kind manual.');
     // Agent cost is a runner's measurement; a person typing one in would only distort cost per accepted change.
     if (m.cost !== undefined) throw unprocessable('A manual result cannot report an agent cost.');
+    if (m.job !== undefined) throw unprocessable('A manual result cannot answer an agent job.');
     if (!MANUAL_OUTCOMES.includes(m.outcome))
       throw unprocessable('A manual result must be passed, failed or attention.');
     if (m.project !== project.slug) throw unprocessable(`manifest.project must be ${project.slug}.`);

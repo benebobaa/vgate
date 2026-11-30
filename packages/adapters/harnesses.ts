@@ -51,6 +51,12 @@ export interface HarnessSpec {
   headless: HeadlessSpec;
   vendorFamily: VendorFamily;
   capabilities?: HarnessCapabilities;
+  /**
+   * Extra headless arguments for an agent runner's unattended job (`--flag value` pairs replace the same flag's value,
+   * others are appended): a machine-readable result with the spend, and leave to edit files and run vgate. Never
+   * `--dangerously-skip-permissions` (refused for every harness).
+   */
+  runnerArgs?: readonly string[];
 }
 
 export const HARNESSES: Record<BuiltinHarness, HarnessSpec> = {
@@ -81,6 +87,16 @@ export const HARNESSES: Record<BuiltinHarness, HarnessSpec> = {
       promptMode: 'arg',
       modelFlag: '--model',
     },
+    // `--output-format json` gives `total_cost_usd` (docs/agents.md rule 4). Edits are accepted and only vgate, the
+    // test runner and read-only git may run: the agent writes tests and runs the gate, nothing else.
+    runnerArgs: [
+      '--output-format',
+      'json',
+      '--permission-mode',
+      'acceptEdits',
+      '--allowedTools',
+      'Read,Edit,Write,Glob,Grep,Bash(vgate:*),Bash(npx playwright:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*)',
+    ],
     vendorFamily: 'anthropic',
     capabilities: { skills: true, mcp: true, hooks: true, structuredOutput: true, subagents: true },
   },

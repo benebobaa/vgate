@@ -73,6 +73,8 @@ export function runSummaryJson(r: any) {
     screenshots: r.screenshots,
     change: r.change_id ? { id: r.change_id, ...(r.change_revert ? { revert: true } : {}) } : null,
     cost: costJson(r),
+    // The agent job this run answers (docs/agents.md), from the manifest's job.id the server checked at upload.
+    job: r.job_id ? { id: r.job_id } : null,
   };
 }
 
@@ -322,6 +324,13 @@ export function runRoutes(api: Hono<AppEnv>, deps: Deps): void {
         throw badRequest('Missing decisions are acknowledged with an approval of a decision run.');
       if (!comment) throw badRequest('Say why the missing decisions will not come (the comment is required).');
     }
+    const overrulesAgent = input.decision === 'approve' && run.kind === 'verification' && run.outcome === 'failed';
+    if (overrulesAgent) {
+      // Explicit human overrule of an agent's evidence-backed finding (C2): qa_lead or admin only, comment required.
+      if (project.role !== 'admin' && project.role !== 'qa_lead')
+        throw forbidden('Only a project admin or QA lead can overrule a failed agent verification.');
+      if (!comment) throw badRequest('Say why the failed agent verification is overruled (the comment is required).');
+    }
     const approval = await transaction(db, async (tx) => {
       // Sign-offs of one run are serialized: each is stamped after the one before it committed, and the run's approval
       // is always its latest sign-off, never the last writer of two racing requests.
@@ -362,9 +371,10 @@ export function runRoutes(api: Hono<AppEnv>, deps: Deps): void {
           comment,
           session: user.sessionLabel,
           ...(acknowledge ? { acknowledgesMissing: true } : {}),
+          ...(overrulesAgent ? { overrulesAgent: true } : {}),
         },
       });
-      if (run.kind === 'decision') await enqueueGithubStatus(tx, project.id, run.id);
+      if (run.kind === 'decision' || run.kind === 'verification') await enqueueGithubStatus(tx, project.id, run.id);
       await notifier.enqueue(tx, project.id, {
         event: 'approval.recorded',
         project: { slug: project.slug, name: project.name },

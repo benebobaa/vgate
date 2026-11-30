@@ -39,6 +39,8 @@ export const RUNTIME_PATHS = [
   'framework',
   'cli',
   'packages',
+  // The agent playbooks (skills/vgate-agent-*): read from disk when the CLI runs from this runtime's source.
+  'skills',
   'package.json',
   'pnpm-lock.yaml',
   'tsconfig.json',

@@ -5,7 +5,20 @@ import { afterAll as after, beforeAll as before, describe, test } from 'bun:test
 import { describeCommit, describeDecision, plainDescription, type DecisionGroup } from '../src/github.ts';
 import { createNotifier } from '../src/notify.ts';
 import { createSecretBox, parseSecretKey } from '../src/secrets.ts';
-import { artifact, assertStatus, enrollRunner, PNG, push, world, type Runner, type World } from './helpers.ts';
+import {
+  artifact,
+  assertStatus,
+  claimedVerifyJob,
+  enableAgents,
+  enrollRunner,
+  PNG,
+  push,
+  verificationDoc,
+  verificationManifest,
+  world,
+  type Runner,
+  type World,
+} from './helpers.ts';
 
 const SHA = 'c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00';
 const TOKEN = 'github_pat_11ABCDEFG0123456789_examplefinegrainedtokenvalue';
@@ -52,6 +65,7 @@ describe('secrets at rest', () => {
     assert.equal(describeDecision('failed', 'approved', 'Sari', 'tests'), 'Blocked: tests');
     const g = (over: Partial<DecisionGroup>): DecisionGroup => ({
       lastId: 'run-1',
+      kind: 'decision',
       service: '',
       stage: 'pr',
       state: 'success',
@@ -475,6 +489,73 @@ describe('GitHub statuses stay right under races, outages and setting changes', 
     assert.equal(final(head)?.state, 'success');
   });
 
+  test("an agent's verification takes part (docs/agents.md): a proven regression blocks, notes wait, alone it decides nothing", async () => {
+    await enableAgents(w);
+    const verify = async (head: string, verdict: 'PASS' | 'PASS+NOTES' | 'FAIL') => {
+      const pr = { number: prOf.get(head)!, headSha: head };
+      const job = await claimedVerifyJob(w, runner, pr);
+      const outcome = ({ PASS: 'passed', 'PASS+NOTES': 'attention', FAIL: 'failed' } as const)[verdict];
+      const pushed = await push(
+        w,
+        runner,
+        [verificationDoc(job.id, verdict)],
+        verificationManifest(job.id, pr, outcome),
+      );
+      await w.server.sql.query(`UPDATE jobs SET state = 'succeeded', finished_at = now() WHERE id = $1`, [job.id]);
+      return pushed;
+    };
+    const blocked = newHead();
+    await decision('passed', blocked);
+    await deliver();
+    assert.equal(final(blocked)?.state, 'success');
+    await verify(blocked, 'FAIL');
+    await deliver();
+    assert.equal(final(blocked)?.state, 'failure');
+    assert.match(final(blocked)!.description, /^agent verification · example-orders · pr: Blocked: /);
+    // C2: a later verification PASS on the same head never turns vgate/sign-off green; only a qa_lead/admin overrule does.
+    const failedRunId = (
+      await w.server.sql.query(
+        `SELECT id FROM runs WHERE pr_head_sha = $1 AND kind = 'verification' AND outcome = 'failed'`,
+        [blocked],
+      )
+    ).rows[0].id as string;
+    await verify(blocked, 'PASS');
+    await deliver();
+    assert.equal(final(blocked)?.state, 'failure');
+    assert.match(final(blocked)!.description, /Blocked by an earlier failed verification/);
+    const lead = await w.person('qa_lead');
+    assertStatus(
+      await lead.client.post(`/runs/${failedRunId}/approvals`, {
+        decision: 'approve',
+        comment: 'Overruled after reviewing the test.',
+      }),
+      201,
+    );
+    await deliver();
+    assert.equal(final(blocked)?.state, 'success');
+
+    const notes = newHead();
+    await decision('passed', notes);
+    const { runId } = await verify(notes, 'PASS+NOTES');
+    await deliver();
+    assert.equal(final(notes)?.state, 'pending');
+    assert.match(final(notes)!.description, /^agent verification · example-orders · pr: Waiting for sign-off/);
+    assertStatus(await w.admin.post(`/runs/${runId}/approvals`, { decision: 'approve' }), 201);
+    await deliver();
+    assert.equal(final(notes)?.state, 'success');
+
+    // A pass never stands in for a decision, and never turns a failed decision green.
+    const alone = newHead();
+    await verify(alone, 'PASS');
+    await deliver();
+    assert.deepEqual(final(alone), { state: 'pending', description: 'Waiting for a vgate decision on this commit' });
+    const red = newHead();
+    await decision('failed', red);
+    await verify(red, 'PASS');
+    await deliver();
+    assert.equal(final(red)?.state, 'failure');
+  });
+
   test('a rejection holds over a passing re-run on the same commit until the new run is signed off', async () => {
     const head = newHead();
     const { runId } = await decision('attention', head);
@@ -506,8 +587,9 @@ describe('GitHub statuses stay right under races, outages and setting changes', 
     assert.deepEqual(waiting.head, {
       sha: head,
       groups: [
-        { service: 'payments', stage: 'pr', state: 'clear', runId, reason: 'passed' },
+        { kind: 'decision', service: 'payments', stage: 'pr', state: 'clear', runId, reason: 'passed' },
         {
+          kind: 'decision',
           service: 'orders',
           stage: 'pr',
           state: 'missing',
@@ -574,8 +656,9 @@ describe('GitHub statuses stay right under races, outages and setting changes', 
     assert.equal(detail.state, 'rejected');
     assert.equal(detail.head.sha, head);
     assert.deepEqual(detail.head.groups, [
-      { service: 'search', stage: 'pr', state: 'waiting', runId: search, reason: 'needs a sign-off' },
+      { kind: 'decision', service: 'search', stage: 'pr', state: 'waiting', runId: search, reason: 'needs a sign-off' },
       {
+        kind: 'decision',
         service: 'payments',
         stage: 'pr',
         state: 'blocked',
@@ -583,6 +666,7 @@ describe('GitHub statuses stay right under races, outages and setting changes', 
         reason: `rejected by ${leadName}; sign off the new run`,
       },
       {
+        kind: 'decision',
         service: 'orders',
         stage: 'pr',
         state: 'missing',

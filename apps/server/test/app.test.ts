@@ -96,7 +96,13 @@ describe('dashboard and headers', () => {
     const { rows } = await server.sql.query('SELECT name FROM schema_migrations');
     assert.deepEqual(
       rows.map((r) => r.name),
-      ['0001_init.sql', '0002_changes_incidents_github.sql'],
+      [
+        '0001_init.sql',
+        '0002_changes_incidents_github.sql',
+        '0003_agent_jobs.sql',
+        '0004_agent_sandbox.sql',
+        '0005_run_author_family.sql',
+      ],
     );
   });
 });
@@ -106,6 +112,17 @@ describe('configuration', () => {
     const c = loadConfig({ VGATE_DATABASE_URL: 'postgres://x/y' });
     assert.equal(c.port, 8080);
     assert.equal(c.sessionTtlHours, 168);
+    assert.equal(c.agentAuditIntervalMs, 3_600_000);
+    assert.equal(c.agentLeaseSeconds, 120);
+    assert.equal(
+      loadConfig({ VGATE_DATABASE_URL: 'postgres://x/y', VGATE_AGENT_LEASE_SECONDS: '600' }).agentLeaseSeconds,
+      600,
+    );
+    for (const bad of ['29', '3601', 'soon'])
+      assert.throws(
+        () => loadConfig({ VGATE_DATABASE_URL: 'postgres://x/y', VGATE_AGENT_LEASE_SECONDS: bad }),
+        /VGATE_AGENT_LEASE_SECONDS/,
+      );
     assert.equal(c.secureCookies, false);
     assert.equal(c.storage.kind, 'fs');
     assert.equal(c.oidc, undefined);

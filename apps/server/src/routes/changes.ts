@@ -2,6 +2,7 @@
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import { CHANGE_ID } from '../../../../packages/schema/bundle.ts';
+import { autoReproduce } from '../agents.ts';
 import { appendAudit } from '../audit.ts';
 import { projectFor, requireUser } from '../auth.ts';
 import {
@@ -192,6 +193,13 @@ export function changeRoutes(api: Hono<AppEnv>, deps: Deps): void {
         target: `incident:${rows[0].id}`,
         details: { title: input.title, severity: input.severity, changeId: input.changeId ?? null },
       });
+      // autoReproduceIncidents: an agent tries to reproduce it (the report is untrusted data for the agent).
+      await autoReproduce(tx, project.id, {
+        id: rows[0].id,
+        title: input.title,
+        description: input.description ?? null,
+        service: input.service ?? null,
+      });
       return (await tx.query(`${INCIDENT_SELECT} WHERE i.id = $1`, [rows[0].id])).rows[0];
     });
     return c.json(incidentJson(row), 201);
@@ -322,7 +330,7 @@ export function changeRoutes(api: Hono<AppEnv>, deps: Deps): void {
       // integration was missing, broken or pointing elsewhere when it was decided), gets its current status.
       const { rows: heads } = await tx.query(
         `SELECT DISTINCT pr_head_sha AS sha FROM runs
-          WHERE project_id = $1 AND kind = 'decision' AND pr_head_sha IS NOT NULL
+          WHERE project_id = $1 AND kind IN ('decision', 'verification') AND pr_head_sha IS NOT NULL
             AND received_at >= now() - interval '30 days'
          UNION
          SELECT DISTINCT payload ->> 'headSha' FROM notification_outbox

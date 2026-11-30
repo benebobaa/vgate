@@ -376,6 +376,8 @@ export async function runTests(
     only?: Array<{ file: string; title: string }>;
     /** Playwright --grep: only the tests whose title matches. */
     grep?: string;
+    /** Only these spec files (relative to the service's tests directory), every test in them. */
+    files?: string[];
   },
 ): Promise<TestRun> {
   const junit = join(scratch.reportsDir, 'junit', 'playwright-api.xml');
@@ -393,6 +395,7 @@ export async function runTests(
       ...(options.stopAtFirstFailure ? ['--max-failures', '1'] : []),
       ...(options.only ? filtersFor(options.only) : []),
       ...(options.grep !== undefined ? ['--grep', options.grep] : []),
+      ...(options.files ?? []).map((file) => `(^|/)${escapeRegex(file)}$`),
     ],
     {
       cwd: runtime.root,

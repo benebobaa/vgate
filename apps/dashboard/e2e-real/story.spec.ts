@@ -9,7 +9,18 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
-import type { ChangeDetail, GithubIntegration, Kpis, Me, RunDetail, SetupState, Stats } from '../src/api/types.ts';
+import type {
+  AgentPolicy,
+  ChangeDetail,
+  GithubIntegration,
+  Job,
+  JobPage,
+  Kpis,
+  Me,
+  RunDetail,
+  SetupState,
+  Stats,
+} from '../src/api/types.ts';
 import { shopScreenshot } from '../e2e/support/png.ts';
 import {
   decisionEvidence,
@@ -20,7 +31,8 @@ import {
   pullRequestEnv,
   SCREENSHOTS,
 } from './support/evidence.ts';
-import { githubRequests, readState, vgate, webhookReceiver, type Delivery } from './support/stack.ts';
+import { agentFixture } from './support/agent-fixture.ts';
+import { freePort, githubRequests, readState, vgate, webhookReceiver, type Delivery } from './support/stack.ts';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -620,6 +632,211 @@ test('a two-service change waits for the service missing on its new head until a
     .click();
   await expect(engineer.locator('.history')).toContainText('Acknowledged missing services');
   await expect(engineer.locator('.history')).toContainText('Refunds moved into payments');
+});
+
+// ------------------------------------------------------------------------------------------------ M2b: agent runners
+// The server's agent endpoints (docs/agents.md), driven from the dashboard, and one job run end to end by the real
+// `vgate runner serve`. VGATE_E2E_M2B=0 skips them (a server and CLI built before M2b).
+const M2B = process.env.VGATE_E2E_M2B !== '0';
+let agentJobId = '';
+
+test('agents: the admin sets the policy; the overview shows today’s agent spend', async () => {
+  test.skip(!M2B, 'VGATE_E2E_M2B=0: a server without agent endpoints');
+  await admin.goto(`/p/${SLUG}/settings/agents`);
+  await expect(admin.locator('.stop-switch')).toBeVisible();
+  await expect(admin.getByText('Agents never hold a key.')).toBeVisible();
+  await expectAccessible(admin);
+  await admin.getByLabel('Let agents work in this project').check();
+  await admin.getByLabel('Daily cap (US$)').fill('20');
+  const verify = admin.getByRole('group', { name: 'Verify a pull request' });
+  await verify.getByLabel('Up to (US$)').fill('4');
+  await verify.getByLabel('Up to (minutes)').fill('30');
+  // Automatic verification off: the only verify-pr jobs are the ones this story queues.
+  await admin.getByLabel('Verify every pull request').uncheck();
+  await admin.getByRole('button', { name: 'Save policy' }).click();
+  await expect(admin.getByText('Agent policy saved.')).toBeVisible();
+  const policy = await get<AgentPolicy>(admin, `/api/v1/projects/${SLUG}/agent-policy`);
+  expect(policy).toMatchObject({ enabled: true, dailyUsdCap: 20, stopped: false, autoVerifyPullRequests: false });
+  expect(policy.defaults['verify-pr']).toEqual({ maxUsd: 4, maxMinutes: 30 });
+  await admin.goto(`/p/${SLUG}`);
+  await expect(admin.locator('.agent-spend')).toContainText('Agent spend today');
+});
+
+test('agents: the engineer queues a verification from the change, budget lowered; it shows on the Agents page', async () => {
+  test.skip(!M2B, 'VGATE_E2E_M2B=0: a server without agent endpoints');
+  await engineer.goto(`/p/${SLUG}/changes/pr-77`);
+  await engineer.getByRole('button', { name: 'Verify this pull request with an agent' }).click();
+  const dialog = engineer.getByRole('dialog', { name: 'Verify this pull request with an agent' });
+  await expect(dialog.getByLabel('Pull request number')).toHaveValue('77');
+  await expect(dialog.getByLabel('Head commit')).toHaveValue(FIX_SHA);
+  await dialog.getByLabel('Up to (US$)').fill('9');
+  await dialog.getByRole('button', { name: 'Queue job' }).click();
+  await expect(dialog.getByText('Only lower than the project’s default.')).toBeVisible();
+  await dialog.getByLabel('Up to (US$)').fill('2');
+  await dialog.getByRole('button', { name: 'Queue job' }).click();
+  await expect(engineer.getByText('Job queued.')).toBeVisible();
+  await expect(engineer).toHaveURL(/\/agents\/[0-9a-f-]{36}$/);
+  agentJobId = engineer.url().split('/').at(-1) ?? '';
+  const job = await get<Job>(engineer, `/api/v1/jobs/${agentJobId}`);
+  expect(job).toMatchObject({
+    kind: 'verify-pr',
+    state: 'queued',
+    input: { pullRequest: 77, headSha: FIX_SHA },
+    budget: { maxUsd: 2, maxMinutes: 30 },
+  });
+  await engineer.goto(`/p/${SLUG}/agents`);
+  await expect(engineer.locator('.job', { hasText: 'Pull request #77' })).toContainText('Queued');
+  await expectAccessible(engineer);
+});
+
+test('agents: the server refuses a raised budget even when the page is bypassed', async () => {
+  test.skip(!M2B, 'VGATE_E2E_M2B=0: a server without agent endpoints');
+  const me = await get<Me>(engineer, '/api/v1/auth/me');
+  const response = await engineer.request.post(`/api/v1/projects/${SLUG}/jobs`, {
+    headers: { 'X-Vgate-CSRF': me.csrfToken },
+    data: { kind: 'verify-pr', input: { pullRequest: 77, headSha: FIX_SHA }, budget: { maxUsd: 50, maxMinutes: 30 } },
+  });
+  expect(response.status()).toBe(400);
+});
+
+test('agents: the admin stops all agent work with a reason, everyone sees it, and resumes with a reason', async () => {
+  test.skip(!M2B, 'VGATE_E2E_M2B=0: a server without agent endpoints');
+  await admin.goto(`/p/${SLUG}/settings/agents`);
+  await admin.getByRole('button', { name: 'Stop all agent work' }).click();
+  const dialog = admin.getByRole('dialog', { name: 'Stop all agent work?' });
+  await dialog.getByRole('button', { name: 'Stop all agent work' }).click();
+  await expect(dialog.getByText('Say why.')).toBeVisible();
+  await dialog.getByLabel('Why').fill('Pausing agents while the runner moves to its own VM.');
+  await dialog.getByRole('button', { name: 'Stop all agent work' }).click();
+  await expect(admin.locator('.stop-switch')).toContainText('All agent work is stopped');
+  await expect(admin.locator('.stop-switch')).toContainText(ADMIN.name);
+  await engineer.goto(`/p/${SLUG}/agents`);
+  await expect(engineer.locator('.stop-banner')).toContainText('Pausing agents while the runner moves');
+  await admin.getByRole('button', { name: 'Resume agent work' }).click();
+  const resume = admin.getByRole('dialog', { name: 'Resume agent work?' });
+  await resume.getByLabel('Why').fill('Runner moved.');
+  await resume.getByRole('button', { name: 'Resume' }).click();
+  await expect(admin.locator('.stop-switch')).toContainText('Agents may work');
+  expect((await get<AgentPolicy>(admin, `/api/v1/projects/${SLUG}/agent-policy`)).stopped).toBe(false);
+});
+
+test('agents: the engineer cancels the queued job; the stakeholder cannot cancel or start one', async () => {
+  test.skip(!M2B, 'VGATE_E2E_M2B=0: a server without agent endpoints');
+  // The stakeholder chose Bahasa Indonesia earlier in the story.
+  await stakeholder.goto(`/p/${SLUG}/agents/${agentJobId}`);
+  await expect(stakeholder.locator('.job-head')).toContainText('Dalam antrean');
+  await expect(stakeholder.getByRole('button', { name: 'Batalkan pekerjaan' })).toHaveCount(0);
+  await stakeholder.goto(`/p/${SLUG}/agents`);
+  await expect(stakeholder.getByText('Engineer, QA lead, dan admin yang memulai pekerjaan agen.')).toBeVisible();
+  await expect(stakeholder.getByRole('button', { name: 'Pekerjaan baru' })).toHaveCount(0);
+  await engineer.goto(`/p/${SLUG}/agents/${agentJobId}`);
+  await engineer.getByRole('button', { name: 'Cancel job' }).click();
+  await engineer.getByRole('dialog', { name: 'Cancel this job?' }).getByRole('button', { name: 'Cancel job' }).click();
+  await expect(engineer.getByText('Job cancelled.')).toBeVisible();
+  await expect(engineer.locator('.job-head')).toContainText('Cancelled');
+  const page = await get<JobPage>(engineer, `/api/v1/projects/${SLUG}/jobs?state=cancelled`);
+  expect(page.items.map((j) => j.id)).toContain(agentJobId);
+});
+
+test('agents: `vgate runner serve --once --unsafe-worktree` verifies a pull request end to end; its regression blocks the change', async () => {
+  test.skip(!M2B, 'VGATE_E2E_M2B=0: a server without agent endpoints');
+  test.setTimeout(300_000);
+  const fixture = agentFixture(join(state.tmp, 'agent-job'), await freePort());
+  const pr = { number: 91, branch: 'feat/value-two' };
+
+  // The pull request already has a passing decision on its head: on its own, the change would be accepted.
+  const decided = join(state.tmp, 'pr91-decision');
+  decisionEvidence(decided, fixture.head, { service: 'tiny', decision: 'merge' });
+  const pushed = vgate(
+    ['push', '--root', decided, '--project', SLUG, '--stage', 'pr'],
+    home,
+    pullRequestEnv(fixture.head, state.tmp, pr),
+  );
+  expect(pushed.code, `${pushed.stdout}\n${pushed.stderr}`).toBe(0);
+  const statuses = () =>
+    githubRequests(state).filter((r) => r.path === `/repos/toko-kopi/shop/statuses/${fixture.head}`);
+  await expect.poll(() => statuses().at(-1)?.body.state, { timeout: 20_000 }).toBe('success');
+
+  // The QA lead queues the verification from the Agents page.
+  await engineer.goto(`/p/${SLUG}/agents`);
+  await engineer.getByRole('button', { name: 'New job' }).click();
+  const dialog = engineer.getByRole('dialog', { name: 'New agent job' });
+  await dialog.getByLabel('Pull request number').fill(String(pr.number));
+  await dialog.getByLabel('Head commit').fill(fixture.head);
+  await dialog.getByLabel(/Base commit/).fill(fixture.base);
+  await dialog.getByRole('button', { name: 'Queue job' }).click();
+  await expect(engineer).toHaveURL(/\/agents\/[0-9a-f-]{36}$/);
+  const jobId = engineer.url().split('/').at(-1) ?? '';
+  await expect(engineer.locator('.job-head')).toContainText('Queued');
+
+  // The real runner claims it, runs the fake harness in a worktree, re-checks head and base itself, pushes, finishes.
+  const served = vgate(
+    [
+      'runner',
+      'serve',
+      '--once',
+      '--unsafe-worktree',
+      '--kinds',
+      'verify-pr',
+      '--harness',
+      'fake',
+      '--harness-file',
+      fixture.harnessFile,
+      '--repo',
+      fixture.repo,
+    ],
+    home,
+    { TINY_PORT: String(fixture.port) },
+    // A whole job (agent, re-check on head and base, push): about a minute, more on a loaded machine.
+    270_000,
+  );
+  expect(served.code, `${served.stdout}\n${served.stderr}`).toBe(0);
+  const job = await get<Job>(engineer, `/api/v1/jobs/${jobId}`);
+  expect(job, JSON.stringify(job)).toMatchObject({
+    state: 'succeeded',
+    runner: { sandbox: 'unsafe-worktree' },
+    result: { outcome: 'failed', evidenceBacked: true },
+  });
+  expect(job.result?.runIds).toHaveLength(1);
+  const runId = job.result?.runIds?.[0] ?? '';
+  const run = await get<RunDetail>(engineer, `/api/v1/runs/${runId}`);
+  expect(run).toMatchObject({ kind: 'verification', outcome: 'failed', job: { id: jobId } });
+
+  // The job page: done, a proven regression, evidence-backed, and flagged as unsandboxed.
+  await engineer.reload();
+  const head = engineer.locator('.job-head');
+  await expect(head).toContainText('Succeeded');
+  await expect(head).toContainText('Unsandboxed');
+  await expect(
+    engineer.locator('.notice', { hasText: 'could read its key: treat this evidence with care' }),
+  ).toBeVisible();
+  const result = engineer.locator('section', { has: engineer.getByRole('heading', { name: 'Result' }) });
+  await expect(result).toContainText('Failed');
+  await expect(result).toContainText('Evidence-backed');
+  await expectAccessible(engineer);
+
+  // Its evidence: the runner's own verification, linked back to the job, unsandboxed too.
+  await engineer.locator('.job-run').getByRole('link').click();
+  await expect(engineer).toHaveURL(new RegExp(`/runs/${runId}$`));
+  await expect(engineer.locator('.run-head .badge--unsandboxed')).toBeVisible();
+  await expect(engineer.locator('.run-head').getByRole('link', { name: 'Open the job' })).toHaveAttribute(
+    'href',
+    `/p/${SLUG}/agents/${jobId}`,
+  );
+  const doc = engineer.locator('.doc', { hasText: 'Agent verification' });
+  await expect(doc.locator('.doc__head')).toContainText('Regression proven');
+  const row = doc.locator('tbody tr', { hasText: 'the value stays 1' });
+  await expect(row).toContainText('Regression: blocks');
+  await expectAccessible(engineer);
+
+  // The change: the agent's verification is a group of its own on the head, and it blocks.
+  await engineer.goto(`/p/${SLUG}/changes/pr-${pr.number}`);
+  const group = engineer.locator('.head-group--agent');
+  await expect(group).toContainText('Agent verification');
+  await expect(group).toContainText('Blocked');
+  await expect(engineer.locator('.change-head')).toContainText('Rejected');
+  // And GitHub hears it on the pull request's head commit.
+  await expect.poll(() => statuses().at(-1)?.body.state, { timeout: 20_000 }).toBe('failure');
 });
 
 test('the server log has no errors', () => {

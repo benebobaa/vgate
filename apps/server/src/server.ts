@@ -2,6 +2,7 @@
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runAgentAudit } from './agents.ts';
 import { createApp } from './app.ts';
 import { collectGarbage, purgeExpired } from './bundles.ts';
 import type { Config } from './config.ts';
@@ -63,6 +64,8 @@ export async function startServer(
 
   let gcTimer: ReturnType<typeof setTimeout> | null = null;
   let gcRunning: Promise<unknown> | null = null;
+  let auditTimer: ReturnType<typeof setTimeout> | null = null;
+  let auditRunning: Promise<unknown> | null = null;
   let stopped = false;
   if (options.workers !== false) {
     notifier.start();
@@ -76,6 +79,16 @@ export async function startServer(
         });
     };
     gcTimer = setTimeout(gc, Math.min(config.gcIntervalMs, 60_000));
+    // The agent audit (docs/agents.md rule 7): at startup, then every VGATE_AGENT_AUDIT_INTERVAL_MS.
+    const agentAudit = () => {
+      auditRunning = runAgentAudit(db)
+        .catch((error) => log('error', 'agent audit failed', { error: (error as Error).message }))
+        .finally(() => {
+          auditRunning = null;
+          if (!stopped) auditTimer = setTimeout(agentAudit, config.agentAuditIntervalMs);
+        });
+    };
+    agentAudit();
   }
 
   let closing: Promise<void> | null = null;
@@ -88,6 +101,9 @@ export async function startServer(
         stopped = true;
         if (gcTimer) clearTimeout(gcTimer);
         gcTimer = null;
+        if (auditTimer) clearTimeout(auditTimer);
+        auditTimer = null;
+        await auditRunning;
         // A collection pass in flight finishes first: it never stops between deleting rows and their objects.
         await gcRunning;
         // Stops accepting connections and gives in-flight requests SHUTDOWN_GRACE_MS to finish; then closes whatever is

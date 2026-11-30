@@ -20,6 +20,8 @@ import { resources } from './resources.ts';
 import { drift } from './drift.ts';
 import { push } from './push.ts';
 import { enroll, runnerStatus } from './runner.ts';
+import { parseKinds, serve } from './runner-serve.ts';
+import { runnerCheck } from './runner-checks.ts';
 import { incidentAdd, incidentReport } from './incident.ts';
 import { canary, parseDuration } from './canary.ts';
 import { smoke } from './smoke.ts';
@@ -76,6 +78,8 @@ const BOOLEANS = [
   'print-env',
   'token-stdin',
   'allow-insecure-http',
+  'once',
+  'unsafe-worktree',
 ] as const;
 
 /** Everything `help` says, as data: `help --json` is how an agent discovers the tool. */
@@ -305,15 +309,15 @@ const CATALOGUE = {
     },
     {
       name: 'runner',
-      usage: `[VGATE_ENROLL_TOKEN=<token>] ${CLI} runner enroll --server <url> [--token-stdin | --token <token>] [--name <name>] [--print-env] [--force] [--allow-insecure-http] | ${CLI} runner status [--server <url>]`,
+      usage: `[VGATE_ENROLL_TOKEN=<token>] ${CLI} runner enroll --server <url> [--token-stdin | --token <token>] [--name <name>] [--print-env] [--force] [--allow-insecure-http] | ${CLI} runner status [--server <url>] | ${CLI} runner serve --harness <id> [--model <m>] [--kinds verify-pr,reproduce-bug] [--max-parallel 1] --image <image> [--network <mode>] [--pass-env A,B] [--docker-host tcp://<dedicated daemon>] [--unsafe-worktree] [--repo <path>] [--harness-file <yaml>] [--once] [--server <url>]`,
       about:
-        'Make this machine (or a CI job) a runner of a vgate server. enroll generates an Ed25519 key pair, sends only the public key with a one-time enrolment token (from VGATE_ENROLL_TOKEN or --token-stdin; --token works but shows in ps and shell history), and keeps the private key in ~/.config/vgate/runners/<host>.json (0600); --print-env stores nothing and prints VGATE_SERVER, VGATE_PROJECT_SLUG, VGATE_RUNNER_KEY_ID and VGATE_RUNNER_KEY for CI secrets. status checks the key with the server (signed request): runner, project, revoked. https only, except to localhost or with --allow-insecure-http. Works outside a project.',
+        "Make this machine (or a CI job) a runner of a vgate server. enroll generates an Ed25519 key pair, sends only the public key with a one-time enrolment token (from VGATE_ENROLL_TOKEN or --token-stdin; --token works but shows in ps and shell history), and keeps the private key in ~/.config/vgate/runners/<host>.json (0600); --print-env stores nothing and prints VGATE_SERVER, VGATE_PROJECT_SLUG, VGATE_RUNNER_KEY_ID and VGATE_RUNNER_KEY for CI secrets. status checks the key with the server (signed request): runner, project, revoked. serve is an agent runner (docs/agents.md): it claims verify-pr and reproduce-bug jobs, lets the harness's agent write tests in a checkout of the commit, and re-runs only the agent's new tests itself (head and base, or the commit); the agent and every re-check run in containers of --image (deploy/runner.Dockerfile) that see only the checkout and get no key, judge secret or coordinator token (--sandbox worktree is refused; --unsafe-worktree runs them as this user and warns); heartbeats every 30 s (stopping the agent when told), and pushes signed vgate.verification/1 or vgate.reproduction/1 evidence with the job's id; --once claims at most one job; SIGINT/SIGTERM finish the current job as failed and remove its checkouts. https only, except to localhost or with --allow-insecure-http. Works outside a project.",
     },
     {
       name: 'push',
-      usage: `${CLI} push [--reports <dir>] [--server <url>] [--project <slug>] [--stage <name>] [--kind <kind>] [--service <name>] [--build-digest <digest>] [--change <id>] [--cost-usd <n>] [--cost-input-tokens <n>] [--cost-output-tokens <n>] [--cost-agent <name>] [--dry-run] [--allow-insecure-http]`,
+      usage: `${CLI} push [--reports <dir>] [--server <url>] [--project <slug>] [--stage <name>] [--kind <kind>] [--service <name>] [--build-digest <digest>] [--change <id>] [--cost-usd <n>] [--cost-input-tokens <n>] [--cost-output-tokens <n>] [--cost-agent <name>] [--job <id>] [--dry-run] [--allow-insecure-http]`,
       about:
-        "Send the evidence vgate wrote to the reports directory to a vgate server: one bundle per document (verdict, guard, decision, resources, mutation, migrations, smoke, canary) with its screenshots, videos, traces, logs and JUnit, signed with the runner key; only the blobs the server lacks are uploaded, and pushing the same document again keeps one run. Reads only the files vgate writes, never a symlink or a file git tracks. Each bundle names its change (pr-<n>, mr-<n> or the branch; --change overrides) and whether it is a revert; --cost-* (or VGATE_AGENT_COST_USD, _INPUT_TOKENS, _OUTPUT_TOKENS, VGATE_AGENT_NAME) records what the agent's work cost, on one bundle of the push. --reports pushes a downloaded artifact and needs no project. Push from a separate job that never runs the pull request's code (docs/push.md). --dry-run prints the manifests and sends nothing. Exit 1 when a bundle was refused, 3 without credentials or a reachable server.",
+        "Send the evidence vgate wrote to the reports directory to a vgate server: one bundle per document (verdict, guard, decision, resources, mutation, migrations, smoke, canary, verification, reproduction) with its screenshots, videos, traces, logs and JUnit, signed with the runner key; only the blobs the server lacks are uploaded, and pushing the same document again keeps one run. Reads only the files vgate writes, never a symlink or a file git tracks. Each bundle names its change (pr-<n>, mr-<n> or the branch; --change overrides) and whether it is a revert; --cost-* (or VGATE_AGENT_COST_USD, _INPUT_TOKENS, _OUTPUT_TOKENS, VGATE_AGENT_NAME) records what the agent's work cost, on one bundle of the push; --job <id> names the agent job the evidence answers. --reports pushes a downloaded artifact and needs no project. Push from a separate job that never runs the pull request's code (docs/push.md). --dry-run prints the manifests and sends nothing. Exit 1 when a bundle was refused, 3 without credentials or a reachable server.",
     },
     { name: 'help', usage: `${CLI} help`, about: 'This catalogue.' },
     { name: 'version', usage: `${CLI} version`, about: 'The version of this build.' },
@@ -437,7 +441,96 @@ async function run(argv: string[]): Promise<Result> {
         allowInsecureHttp,
       });
     if (rest[0] === 'status') return runnerStatus({ server: str(args.server), allowInsecureHttp });
-    throw new UsageError(`Usage: ${CLI} runner enroll|status (see ${CLI} help)`);
+    if (rest[0] === 'serve') {
+      for (const flag of [
+        'harness',
+        'model',
+        'kinds',
+        'max-parallel',
+        'sandbox',
+        'image',
+        'network',
+        'repo',
+        'harness-file',
+        'pass-env',
+        'docker-host',
+      ] as const)
+        if (args[flag] === true) throw new UsageError(`--${flag} needs a value`);
+      const harness = str(args.harness);
+      if (harness === undefined) throw new UsageError('--harness is required, e.g. --harness claude');
+      const maxParallel = str(args['max-parallel']) ?? '1';
+      if (!/^\d{1,2}$/.test(maxParallel)) throw new UsageError('--max-parallel must be a number from 1 to 16');
+      // Docker is the default and the only trusted mode (docs/agents.md "Sandbox"); a worktree only when asked for by
+      // its name, --unsafe-worktree.
+      const sandboxFlag = str(args.sandbox) ?? 'docker';
+      if (sandboxFlag === 'worktree' && args['unsafe-worktree'] !== true)
+        throw new UsageError(
+          "--sandbox worktree is refused: the agent and the pull request's code (its tests, app and stack script) would run as this user and could read the runner's key. Use the default --sandbox docker with --image (deploy/runner.Dockerfile), or pass --unsafe-worktree on a throwaway machine with a throwaway key",
+        );
+      if (sandboxFlag !== 'docker' && sandboxFlag !== 'worktree')
+        throw new UsageError('--sandbox must be docker (or worktree, with --unsafe-worktree)');
+      if (sandboxFlag === 'docker' && args['unsafe-worktree'] === true && str(args.sandbox) === 'docker')
+        throw new UsageError('--sandbox docker and --unsafe-worktree contradict each other');
+      const sandbox = args['unsafe-worktree'] === true ? 'unsafe-worktree' : 'docker';
+      // SIGINT/SIGTERM: the current job is finished as failed ("runner stopped") and its checkouts removed; a second
+      // signal exits at once.
+      const stop = new AbortController();
+      const onSignal = (signal: NodeJS.Signals) => {
+        if (stop.signal.aborted) process.exit(signal === 'SIGINT' ? 130 : 143);
+        process.stderr.write(`runner serve: ${signal}: stopping the current job and cleaning up\n`);
+        stop.abort();
+      };
+      process.on('SIGINT', onSignal);
+      process.on('SIGTERM', onSignal);
+      return serve({
+        server: str(args.server),
+        allowInsecureHttp,
+        kinds: parseKinds(str(args.kinds)),
+        harness,
+        model: str(args.model),
+        maxParallel: Number(maxParallel),
+        sandbox,
+        image: str(args.image),
+        network: str(args.network),
+        once: args.once === true,
+        repo: str(args.repo),
+        harnessFile: str(args['harness-file']),
+        passEnv: (str(args['pass-env']) ?? '').split(',').filter(Boolean),
+        dockerHost: str(args['docker-host']),
+        signal: stop.signal,
+        log: live ? (line) => process.stderr.write(`${line}\n`) : undefined,
+        // Always on stderr, --json or not: nobody runs --unsafe-worktree without seeing what it gives away.
+        warn: (line) => process.stderr.write(`\n${'!'.repeat(100)}\n${line}\n${'!'.repeat(100)}\n\n`),
+      });
+    }
+    // Inside the runner's container only (cli/runner-docker.ts): one re-check on the mounted checkout.
+    if (rest[0] === 'check') {
+      for (const flag of ['service', 'root', 'out', 'files'] as const)
+        if (args[flag] === true) throw new UsageError(`--${flag} needs a value`);
+      let checked: Awaited<ReturnType<typeof runnerCheck>>;
+      try {
+        checked = await runnerCheck({
+          kind: rest[1],
+          service: str(args.service),
+          root: str(args.root),
+          out: str(args.out),
+          files: str(args.files),
+          testEnv: envName,
+          runtime: currentRuntime(),
+        });
+      } catch (error) {
+        throw new UsageError((error as Error).message);
+      }
+      return {
+        command: 'runner check',
+        ok: checked.ok,
+        exitCode: checked.ok ? EXIT.ok : EXIT.failed,
+        summary: checked.summary,
+        data: checked.result,
+        next: [],
+      };
+    }
+    throw new UsageError(`Usage: ${CLI} runner enroll|status|serve|check (see ${CLI} help)`);
   }
 
   // Pushing judges nothing: it sends evidence already written, whichever vgate wrote it. With --reports (a downloaded
@@ -456,6 +549,7 @@ async function run(argv: string[]): Promise<Result> {
       'cost-input-tokens',
       'cost-output-tokens',
       'cost-agent',
+      'job',
     ] as const)
       if (args[flag] === true) throw new UsageError(`--${flag} needs a value`);
     let pushProject: ProjectConfig | undefined;
@@ -473,6 +567,7 @@ async function run(argv: string[]): Promise<Result> {
       buildDigest: str(args['build-digest']),
       change: str(args.change),
       reports: str(args.reports),
+      job: str(args.job),
       cost: {
         usd: str(args['cost-usd']),
         inputTokens: str(args['cost-input-tokens']),

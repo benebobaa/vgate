@@ -234,7 +234,7 @@ export interface CliResult {
 }
 
 /** Runs the real vgate CLI from the repository (tsx cli/main.ts), with HOME and XDG_CONFIG_HOME in a temp dir. */
-export function vgate(args: string[], home: string, env: Record<string, string> = {}): CliResult {
+export function vgate(args: string[], home: string, env: Record<string, string> = {}, timeoutMs = 120_000): CliResult {
   const run = (): CliResult => {
     try {
       const stdout = execFileSync(join(REPO, 'node_modules/.bin/tsx'), [join(REPO, 'cli/main.ts'), ...args, '--json'], {
@@ -248,7 +248,7 @@ export function vgate(args: string[], home: string, env: Record<string, string> 
           ...env,
         },
         stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 120_000,
+        timeout: timeoutMs,
       });
       return { code: 0, stdout, stderr: '' };
     } catch (error) {

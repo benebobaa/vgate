@@ -68,7 +68,7 @@ function signingKey(): string | undefined {
  * How this vgate runs a command, as argv: the compiled binary runs itself, a source checkout goes through the
  * runtime's `tsx` (a bare `node cli/main.ts` cannot parse the parameter properties this codebase uses).
  */
-function invocation(): string[] {
+export function invocation(): string[] {
   const entry = process.argv[1];
   const source = VERSION === 'dev' && entry !== undefined && entry.endsWith('.ts');
   if (!source) return [process.execPath];

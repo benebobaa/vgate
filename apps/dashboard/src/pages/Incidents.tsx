@@ -28,6 +28,7 @@ import {
 } from '../components/ui.tsx';
 import { useI18n } from '../i18n/index.tsx';
 import { ExternalLink, safeHttpUrl } from './run/RunHeader.tsx';
+import { NewJobDialog } from './agents/NewJobDialog.tsx';
 
 export const SEVERITIES: readonly IncidentSeverity[] = ['critical', 'high', 'medium', 'low'];
 const SEVERITY_TONE = { critical: 'failed', high: 'failed', medium: 'attention', low: 'neutral' } as const;
@@ -237,6 +238,7 @@ function IncidentItem({ incident, slug, canEdit }: { incident: Incident; slug: s
     },
     onError: (error) => toast(errorMessage(error, t), 'failed'),
   });
+  const [reproducing, setReproducing] = useState(false);
   const link = safeHttpUrl(incident.link);
   const resolved = incident.status === 'resolved';
   return (
@@ -303,7 +305,28 @@ function IncidentItem({ incident, slug, canEdit }: { incident: Incident; slug: s
               {resolved ? t.incidents.reopen : t.incidents.resolve}
               <span className="visually-hidden"> {incident.title}</span>
             </Button>
+            {!resolved && (
+              <Button size="sm" icon="agent" onClick={() => setReproducing(true)}>
+                {t.agents.reproduceTitle}
+                <span className="visually-hidden"> {incident.title}</span>
+              </Button>
+            )}
           </div>
+        )}
+        {canEdit && !resolved && (
+          <NewJobDialog
+            slug={slug}
+            open={reproducing}
+            onClose={() => setReproducing(false)}
+            preset={{
+              kind: 'reproduce-bug',
+              title: incident.title,
+              report: incident.description?.trim() || incident.title,
+              service: incident.service,
+              incidentId: incident.id,
+            }}
+            lockKind
+          />
         )}
       </div>
     </li>

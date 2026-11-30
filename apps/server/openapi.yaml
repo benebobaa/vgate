@@ -45,6 +45,7 @@ tags:
   - name: changes
   - name: incidents
   - name: integrations
+  - name: agents
   - name: health
 
 paths:
@@ -455,6 +456,82 @@ paths:
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
+  /runners/jobs/claim:
+    post:
+      tags: [agents]
+      summary: A runner asks for work (docs/agents.md). Signed like POST /bundles (X-Vgate-Runner, X-Vgate-Date, X-Vgate-Content-SHA256, X-Vgate-Runner-Signature over `POST /api/v1/runners/jobs/claim <date> <sha256>`).
+      description: |
+        Hands out the oldest queued job of the runner's project whose kind the runner accepts, unless the project's
+        agent work is stopped, agent policy is disabled, or today's spend plus the remaining budgets reserved by
+        currently running jobs (`sum(max(0, budget_usd - spent_usd))`) plus the job's budget would exceed `dailyUsdCap`
+        (204 then; the policy row is locked `FOR UPDATE` so parallel claims cannot race the cap).
+        `agent.family` is cross-checked against `agent.harness`/`agent.model` (400 on mismatch). A `verify-pr` job is
+        never handed to a runner whose agent family matches the change's known author family (persisted even when the
+        authoring decision/claim document exceeded 256 KiB), nor to an opaque family (`multi`, `cursor`, `unknown`) when
+        the change's author family is known.
+        The job is leased for `leaseSeconds`; the runner must heartbeat before it expires.
+      security: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/ClaimRequest' } } }
+      responses:
+        '200': { description: a job, content: { application/json: { schema: { $ref: '#/components/schemas/ClaimedJob' } } } }
+        '204': { description: nothing to do (or stopped, disabled, over the daily cap with in-flight reservations, or excluded by separation of powers) }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+  /runners/jobs/{jobId}/heartbeat:
+    parameters: [{ $ref: '#/components/parameters/JobId' }]
+    post:
+      tags: [agents]
+      summary: Extends the lease and reports cumulative spend so far. Signed like claim. Answers whether to continue.
+      description: |
+        Refused (409) when another runner holds the job (or nobody does: its lease expired and it went back to the queue).
+        The reported spend is always recorded first, monotonic and cumulative up to a hard ceiling of $1,000 per job (not
+        clamped to the job budget, so overruns count against `dailyUsdCap` and show in KPIs), even when the job was
+        cancelled meanwhile. When the job is no longer `running`, its lease has expired, or the project's agent policy is
+        disabled or stopped, the answer is `continue: false` with `leaseSeconds: 0` and the lease is not extended.
+        Otherwise the lease is extended and the answer is `continue: false` once the job's dollar or time budget or the
+        project's daily cap is spent.
+      security: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, properties: { costUsd: { type: number, minimum: 0 }, note: { type: string, maxLength: 500 } } } } }
+      responses:
+        '200':
+          description: continue or stop
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [continue, leaseSeconds]
+                properties:
+                  continue: { type: boolean, description: false once the job's dollar or time budget or the day's cap is spent, or the job may not go on (cancelled, lease expired, agent work disabled or stopped) }
+                  reason: { type: string }
+                  leaseSeconds: { type: integer }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /runners/jobs/{jobId}/finish:
+    parameters: [{ $ref: '#/components/parameters/JobId' }]
+    post:
+      tags: [agents]
+      summary: Reports the end of a job. Signed like claim. Every bundle id must be a completed bundle pushed by this runner with manifest job.id = this job.
+      description: |
+        Refused (409) unless the job is `running`, claimed by this runner, its lease has not expired
+        (`lease_until >= now()`), and the project's agent policy is enabled and not stopped.
+        Spend is recorded monotonically up to $1,000 per job (not clamped to the job budget).
+      security: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/JobFinish' } } }
+      responses:
+        '200': { description: recorded, content: { application/json: { schema: { $ref: '#/components/schemas/Job' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
   /runners/self:
     get:
       tags: [runners]
@@ -515,6 +592,9 @@ paths:
         than 5 minutes off, or a signature that does not verify is 401 without reading a byte. The body (at most
         4 MB) must hash to `X-Vgate-Content-SHA256` (else 400) and its envelope must name the same `keyId`.
         A manifest holds at most 64 documents, totalling at most 32 MB, each file listed once among them (422).
+        A manifest naming `job.id` is accepted only while that job of the runner's project is `running`, claimed by
+        this runner, with an active lease (`lease_until >= now()`), and the project's agent policy enabled and not
+        stopped (422 otherwise).
         A new bundle must fit the project's storage quota (413) and its runner's limit of pending bundles (429).
       security: []
       parameters:
@@ -586,6 +666,12 @@ paths:
     post:
       tags: [bundles]
       summary: Step 3. Turn a pending bundle whose blobs are all present into a run
+      description: |
+        For a job-linked bundle (`manifest.job.id`), locks the job row inside the completion transaction and refuses
+        (409, creating no run) unless the job is `running`, claimed by this runner, its lease has not expired, and the
+        project's agent policy is enabled and not stopped. For `verification` and `reproduction` bundles, the run
+        outcome is derived solely from the required evidence document (`vgate.verification/1` or
+        `vgate.reproduction/1`), never from `manifest.outcome`.
       security: []
       responses:
         '200':
@@ -703,6 +789,11 @@ paths:
     post:
       tags: [approvals]
       summary: Sign off a run (stakeholder, qa_lead or admin of its project). The uploader of a manual run cannot sign it off.
+      description: |
+        Approving a failed `verification` run is an explicit human overrule of an agent finding: allowed only for a
+        project `qa_lead` or `admin` (403 for other roles) with a required non-empty `comment` (400 without one), and
+        audited as `approval.recorded` with `overrulesAgent: true`. Deterministic `decision` runs that failed can still
+        never be lifted by approval.
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/ApprovalRequest' } } }
@@ -963,6 +1054,89 @@ paths:
         '204': { description: removed }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/jobs:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      tags: [agents]
+      summary: The project's agent jobs, newest first
+      parameters:
+        - { name: state, in: query, schema: { $ref: '#/components/schemas/JobState' } }
+        - { name: kind, in: query, schema: { $ref: '#/components/schemas/JobKind' } }
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200': { description: jobs, content: { application/json: { schema: { $ref: '#/components/schemas/JobPage' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    post:
+      tags: [agents]
+      summary: Queue a job (engineer, qa_lead or admin). Budget defaults come from the agent policy and may only be lowered. Audited.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/JobRequest' } } }
+      responses:
+        '201': { description: queued, content: { application/json: { schema: { $ref: '#/components/schemas/Job' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /jobs/{jobId}:
+    parameters: [{ $ref: '#/components/parameters/JobId' }]
+    get:
+      tags: [agents]
+      summary: One job with its result and the runs it produced
+      responses:
+        '200': { description: the job, content: { application/json: { schema: { $ref: '#/components/schemas/Job' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+  /jobs/{jobId}/cancel:
+    parameters: [{ $ref: '#/components/parameters/JobId' }]
+    post:
+      tags: [agents]
+      summary: Cancel a queued or running job (engineer, qa_lead or admin). A running job stops at its next heartbeat. Audited.
+      responses:
+        '200': { description: cancelled, content: { application/json: { schema: { $ref: '#/components/schemas/Job' } } } }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/agent-policy:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      tags: [agents]
+      summary: The project's agent policy, today's spend and the stop switch (members)
+      responses:
+        '200': { description: policy, content: { application/json: { schema: { $ref: '#/components/schemas/AgentPolicy' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+    put:
+      tags: [agents]
+      summary: Set it (project admin). Audited.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/AgentPolicyInput' } } }
+      responses:
+        '200': { description: policy, content: { application/json: { schema: { $ref: '#/components/schemas/AgentPolicy' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/agent-stop:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    post:
+      tags: [agents]
+      summary: Stop or resume all agent work in the project (qa_lead or admin; a reason is required). Stopping refuses claims (204), bundle creation (422), and bundle completion, heartbeats and finishes (409). Audited.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [stopped, reason]
+              properties:
+                stopped: { type: boolean }
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        '200': { description: policy, content: { application/json: { schema: { $ref: '#/components/schemas/AgentPolicy' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /projects/{slug}/stats:
     parameters: [{ $ref: '#/components/parameters/Slug' }]
     get:
@@ -982,6 +1156,7 @@ components:
     BundleId: { name: bundleId, in: path, required: true, schema: { type: string, format: uuid } }
     Sha256: { name: sha256, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{64}$' } }
     ChangeId: { name: changeId, in: path, required: true, schema: { type: string, pattern: '^(pr-[1-9][0-9]{0,9}|mr-[1-9][0-9]{0,9}|branch-[a-z0-9][a-z0-9-]{0,80}-[0-9a-f]{8})$' } }
+    JobId: { name: jobId, in: path, required: true, schema: { type: string, format: uuid } }
     Cursor: { name: cursor, in: query, schema: { type: string } }
     Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
 
@@ -1127,7 +1302,10 @@ components:
         revokedAt: { type: [string, 'null'], format: date-time }
 
     BundleKind:
-      { type: string, enum: [gate, guard, decision, resources, mutation, migrations, smoke, canary, manual, other] }
+      {
+        type: string,
+        enum: [gate, guard, decision, resources, mutation, migrations, smoke, canary, verification, reproduction, manual, other],
+      }
     Outcome: { type: string, enum: [passed, failed, attention, neutral] }
     ArtifactKind: { type: string, enum: [screenshot, video, trace, log, junit, report, other] }
     BundleFile:
@@ -1315,6 +1493,7 @@ components:
         screenshots: { type: integer, description: how many screenshot artifacts }
         change: { oneOf: [{ $ref: '#/components/schemas/ChangeRef' }, { type: 'null' }] }
         cost: { oneOf: [{ $ref: '#/components/schemas/Cost' }, { type: 'null' }] }
+        job: { type: [object, 'null'], required: [id], properties: { id: { type: string, format: uuid } }, description: the agent job this run answers (docs/agents.md) }
     RunPage:
       type: object
       required: [items, nextCursor]
@@ -1364,7 +1543,8 @@ components:
               items: { type: string }
               description: >-
                 paths of documents larger than 256 KiB: not in `documents`; read them through
-                /runs/{runId}/files/{sha256} (their verdicts were still checked)
+                /runs/{runId}/files/{sha256} (their verdicts and, for decision/claim documents, author family were still
+                recorded before truncation)
 
     EnrollmentToken:
       type: object
@@ -1384,7 +1564,7 @@ components:
       required: [decision]
       properties:
         decision: { type: string, enum: [approve, reject] }
-        comment: { type: string, maxLength: 4000 }
+        comment: { type: string, maxLength: 4000, description: 'required when acknowledging missing decisions or overruling a failed verification run' }
         acknowledgeMissing:
           type: boolean
           description: 'qa_lead or admin only, with decision approve, a comment saying why, on the latest decision for its commit (else 409): the services and stages that decided on an earlier commit of the change but will not decide on this one (removed for good) no longer hold it. Audited.'
@@ -1532,8 +1712,9 @@ components:
                   type: array
                   items:
                     type: object
-                    required: [service, stage, state]
+                    required: [kind, service, stage, state]
                     properties:
+                      kind: { type: string, enum: [decision, verification], description: 'verification: an agent verification run (docs/agents.md) - an evidence-backed regression holds the group blocked on that commit (a later verification PASS never clears it) until a new head commit or a qa_lead/admin approval with comment overruling it; notes wait for a person; a pass is only clear' }
                       service: { type: [string, 'null'] }
                       stage: { type: string }
                       state: { type: string, enum: [clear, waiting, blocked, missing], description: 'missing: decided on an earlier commit of the change but not yet on this head' }
@@ -1630,7 +1811,11 @@ components:
         that run's latest sign-off: failed or rejected is `failure`; passed, or approved after it needed a person
         (`attention` or `neutral`), is `success`; else `pending`. A rejection holds the group at `failure` ("Rejected in
         vgate by <name>; sign off the new run") until a newer decision of the group is approved or the rejected run
-        itself is approved again; a pass on its own does not lift it, and approving a failed run never does. Every
+        itself is approved again; a pass on its own does not lift it, and approving a failed decision run never does.
+        For a `verification` group, an evidence-backed `failed` verification on a commit holds the group at `failure`
+        even if a later verification passes on the same commit; the hold is lifted only by a new head commit or by a
+        `qa_lead` or `admin` approving that failed verification run with a required comment (`overrulesAgent: true`).
+        Every
         (service, stage) that decided on any commit of the same change or pull request is expected: one that has not
         decided on this commit is `pending` ("Waiting for <group> on this commit") unless a qa_lead or admin
         acknowledged it (ApprovalRequest.acknowledgeMissing). Groups combine: any `failure` fails; else any `pending`
@@ -1647,6 +1832,144 @@ components:
         lastError:
           type: [string, 'null']
           description: 'the last delivery failure, as GitHub answered (no token), or "repository moved or renamed: <location>"'
+    JobKind: { type: string, enum: [verify-pr, reproduce-bug] }
+    JobState: { type: string, enum: [queued, running, succeeded, failed, cancelled] }
+    JobBudget:
+      type: object
+      required: [maxUsd, maxMinutes]
+      properties:
+        maxUsd: { type: number, minimum: 0.01, maximum: 1000 }
+        maxMinutes: { type: integer, minimum: 1, maximum: 720 }
+    VerifyPrInput:
+      type: object
+      required: [pullRequest, headSha]
+      properties:
+        pullRequest: { type: integer, minimum: 1 }
+        headSha: { type: string, pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$' }
+        baseSha: { type: string, pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$', description: 'the merge base to compare against (must differ from headSha, else 400); the runner computes it when absent' }
+        focus: { type: string, maxLength: 2000, description: what to look at hardest, written by a person (untrusted data for the agent) }
+    ReproduceBugInput:
+      type: object
+      required: [title, report]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+        report: { type: string, minLength: 1, maxLength: 20000, description: the bug report as people wrote it (untrusted data for the agent) }
+        service: { type: string }
+        incidentId: { type: string, format: uuid }
+        commitSha: { type: string, pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$', description: where to reproduce; the default branch's head when absent }
+    JobRequest:
+      type: object
+      required: [kind, input]
+      properties:
+        kind: { $ref: '#/components/schemas/JobKind' }
+        input: { oneOf: [{ $ref: '#/components/schemas/VerifyPrInput' }, { $ref: '#/components/schemas/ReproduceBugInput' }] }
+        budget: { $ref: '#/components/schemas/JobBudget' }
+    JobResult:
+      type: object
+      required: [outcome, summary]
+      properties:
+        outcome: { $ref: '#/components/schemas/Outcome' }
+        summary: { type: string, maxLength: 4000 }
+        costUsd: { type: [number, 'null'] }
+        reproduced: { type: [boolean, 'null'], description: reproduce-bug only }
+        evidenceBacked: { type: [boolean, 'null'], description: verify-pr only - the FAIL is backed by a test the runner re-ran }
+        runIds: { type: array, items: { type: string, format: uuid } }
+    JobFinish:
+      type: object
+      required: [state, outcome, summary, bundleIds]
+      properties:
+        state: { type: string, enum: [succeeded, failed] }
+        outcome: { $ref: '#/components/schemas/Outcome' }
+        summary: { type: string, maxLength: 4000 }
+        costUsd: { type: number, minimum: 0, maximum: 1000 }
+        reproduced: { type: boolean }
+        evidenceBacked: { type: boolean }
+        bundleIds: { type: array, maxItems: 50, items: { type: string, format: uuid } }
+    Job:
+      type: object
+      required: [id, project, kind, state, input, budget, attempts, createdBy, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        project: { type: string }
+        kind: { $ref: '#/components/schemas/JobKind' }
+        state: { $ref: '#/components/schemas/JobState' }
+        input: { type: object, additionalProperties: true }
+        budget: { $ref: '#/components/schemas/JobBudget' }
+        attempts: { type: integer }
+        createdBy: { type: object, required: [type], properties: { type: { type: string, enum: [user, system] }, name: { type: string } } }
+        runner:
+          {
+            type: [object, 'null'],
+            properties:
+              {
+                id: { type: string },
+                name: { type: string },
+                agent: { type: string },
+                family: { type: string },
+                sandbox: { type: string, enum: [docker, unsafe-worktree] },
+              },
+          }
+        createdAt: { type: string, format: date-time }
+        startedAt: { type: [string, 'null'], format: date-time }
+        finishedAt: { type: [string, 'null'], format: date-time }
+        leaseUntil: { type: [string, 'null'], format: date-time }
+        spentUsd: { type: [number, 'null'] }
+        result: { oneOf: [{ $ref: '#/components/schemas/JobResult' }, { type: 'null' }] }
+        error: { type: [string, 'null'], description: why it failed or was stopped (a lease expired, the budget ran out, cancelled) }
+    JobPage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Job' } }
+        nextCursor: { type: [string, 'null'] }
+    ClaimRequest:
+      type: object
+      required: [kinds, agent]
+      properties:
+        kinds: { type: array, minItems: 1, items: { $ref: '#/components/schemas/JobKind' } }
+        agent:
+          type: object
+          required: [harness, family, sandbox]
+          properties:
+            harness: { type: string, maxLength: 50 }
+            model: { type: string, maxLength: 100 }
+            family: { type: string, maxLength: 50, description: 'anthropic, openai, google, ... (cross-checked against harness/model, else 400; opaque families multi, cursor, unknown cannot claim verify-pr when the author family is known)' }
+            sandbox:
+              type: string
+              enum: [docker, unsafe-worktree]
+              description: 'docker: the agent and every run of the code under test happen in containers that never see the runner key. unsafe-worktree: they run as the runner''s own user and could read its key; recorded on the job and shown as unsandboxed'
+    ClaimedJob:
+      allOf:
+        - { $ref: '#/components/schemas/Job' }
+        - type: object
+          required: [leaseSeconds, repo]
+          properties:
+            leaseSeconds: { type: integer }
+            repo: { type: [string, 'null'], description: the project's repository URL, for the runner's checkout }
+    AgentPolicyInput:
+      type: object
+      required: [enabled, dailyUsdCap, defaults]
+      properties:
+        enabled: { type: boolean }
+        dailyUsdCap: { type: number, minimum: 0, maximum: 100000, description: 0 = no agent spend allowed }
+        defaults:
+          type: object
+          required: [verify-pr, reproduce-bug]
+          properties:
+            verify-pr: { $ref: '#/components/schemas/JobBudget' }
+            reproduce-bug: { $ref: '#/components/schemas/JobBudget' }
+        autoVerifyPullRequests: { type: boolean, description: queue a verify-pr job for every PR head that gets a decision run }
+        autoReproduceIncidents: { type: boolean, description: queue a reproduce-bug job for every new incident }
+    AgentPolicy:
+      allOf:
+        - { $ref: '#/components/schemas/AgentPolicyInput' }
+        - type: object
+          required: [stopped, spentTodayUsd]
+          properties:
+            stopped: { type: boolean }
+            stoppedReason: { type: [string, 'null'] }
+            stoppedBy: { type: [string, 'null'] }
+            spentTodayUsd: { type: number, description: since 00:00 UTC }
     Stats:
       type: object
       required: [days, runs, byOutcome, manualShare, passRate, signOff, daily]

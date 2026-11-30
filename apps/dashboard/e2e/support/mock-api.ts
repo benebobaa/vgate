@@ -7,6 +7,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Page, Route } from '@playwright/test';
 import { servedAs } from '../../../../packages/schema/bundle.ts';
 import type {
+  AgentPolicy,
+  Job,
+  JobBudget,
+  JobKind,
   Approval,
   AuditEntry,
   BundleManifest,
@@ -27,6 +31,9 @@ import type {
   User,
 } from '../../src/api/types.ts';
 import {
+  AGENT_POLICY,
+  agentRuns,
+  jobsFixture,
   auditEntries as AUDIT,
   INCIDENTS,
   kpisFixture,
@@ -101,7 +108,13 @@ export function decisionState(runs: RunDetail[]): {
     if (!latest) {
       // Acknowledged missing groups drop off the head; the approval carries the trail.
       if (!acknowledged)
-        groups.push({ ...g, state: 'missing', runId: null, reason: `Waiting for ${where} on this commit` });
+        groups.push({
+          ...g,
+          kind: 'decision',
+          state: 'missing',
+          runId: null,
+          reason: `Waiting for ${where} on this commit`,
+        });
       continue;
     }
     const rejectedAt = group
@@ -121,7 +134,23 @@ export function decisionState(runs: RunDetail[]): {
       const cleared = latest.outcome === 'passed' ? latest.receivedAt : lastSignOff(latest);
       if (cleared > clearedAt) clearedAt = cleared;
     } else [state, reason] = ['waiting', `${where} needs a person`];
-    groups.push({ ...g, state, runId: latest.id, reason });
+    groups.push({ ...g, kind: 'decision', state, runId: latest.id, reason });
+  }
+  // Agent verification runs on the head are groups of their own (docs/agents.md): a failed one blocks, attention
+  // waits for a sign-off, passed is clear. They are never expected on a new head.
+  const verifications = runs.filter((r) => r.kind === 'verification' && code(r) === headSha);
+  const vgroups = new Map<string, RunDetail[]>();
+  for (const r of verifications.sort((a, b) => a.receivedAt.localeCompare(b.receivedAt)))
+    vgroups.set(key(r), [...(vgroups.get(key(r)) ?? []), r]);
+  for (const group of vgroups.values()) {
+    const latest = group.at(-1) as RunDetail;
+    const where = `${latest.service ?? 'project'} · ${latest.stage}`;
+    const g = { kind: 'verification' as const, service: latest.service ?? null, stage: latest.stage, runId: latest.id };
+    if (latest.outcome === 'failed' || latest.approval === 'rejected')
+      groups.push({ ...g, state: 'blocked', reason: `The agent verification of ${where} proved a regression` });
+    else if (latest.outcome === 'passed' || latest.approval === 'approved')
+      groups.push({ ...g, state: 'clear', reason: `The agent verification of ${where} is clear` });
+    else groups.push({ ...g, state: 'waiting', reason: `The agent verification of ${where} has notes for a person` });
   }
   const blocked = groups.some((x) => x.state === 'blocked');
   const waiting = groups.some((x) => x.state === 'waiting');
@@ -180,6 +209,11 @@ export class MockApi {
   secretKeyMissing = false;
   /** Statuses the next blob uploads answer with before succeeding. */
   blobFailures: number[] = [];
+  /** Agent jobs, newest first, and the project's agent policy (docs/agents.md). */
+  jobs: Job[] = structuredClone(jobsFixture());
+  agentPolicy: AgentPolicy | null = structuredClone(AGENT_POLICY);
+  /** Runs agent jobs produced: GET /runs/{id} finds them; the runs list does not count them. */
+  agentRuns: RunDetail[] = agentRuns();
 
   static fresh(): MockApi {
     const api = new MockApi();
@@ -191,6 +225,7 @@ export class MockApi {
     api.runs = [];
     api.rules = [];
     api.audit = [];
+    api.jobs = [];
     return api;
   }
 
@@ -604,6 +639,89 @@ export class MockApi {
           return json(204);
         }
       }
+
+      // ---------------------------------------------------------------- agents
+      const runsAgents = role === 'engineer' || role === 'qa_lead' || manage;
+      if (rest === '/jobs' && method === 'GET') {
+        let items = this.jobs;
+        const state = url.searchParams.get('state');
+        const kind = url.searchParams.get('kind');
+        if (state) items = items.filter((j) => j.state === state);
+        if (kind) items = items.filter((j) => j.kind === kind);
+        const limit = Number(url.searchParams.get('limit') ?? 50);
+        const offset = Number(url.searchParams.get('cursor') ?? 0);
+        return json(200, {
+          items: items.slice(offset, offset + limit),
+          nextCursor: offset + limit < items.length ? String(offset + limit) : null,
+        });
+      }
+      if (rest === '/jobs' && method === 'POST') {
+        if (!runsAgents) return error(403, 'forbidden', 'Engineers, QA leads and admins queue agent jobs.');
+        const b = body() as { kind?: JobKind; input?: Record<string, unknown>; budget?: JobBudget };
+        if (b.kind !== 'verify-pr' && b.kind !== 'reproduce-bug') return error(400, 'bad_request', 'Unknown kind.');
+        const input = b.input ?? {};
+        const sha = (v: unknown) => typeof v === 'string' && /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
+        if (b.kind === 'verify-pr' && !(Number.isInteger(input.pullRequest) && sha(input.headSha)))
+          return error(400, 'bad_request', 'input needs pullRequest and a full headSha.');
+        if (b.kind === 'reproduce-bug' && !(typeof input.title === 'string' && typeof input.report === 'string'))
+          return error(400, 'bad_request', 'input needs title and report.');
+        const ceiling = (this.agentPolicy ?? AGENT_POLICY).defaults[b.kind];
+        if (b.budget && (b.budget.maxUsd > ceiling.maxUsd || b.budget.maxMinutes > ceiling.maxMinutes))
+          return error(400, 'bad_request', 'A job budget may only lower the policy default.');
+        const job: Job = {
+          id: randomUUID(),
+          project: slug,
+          kind: b.kind,
+          state: 'queued',
+          input,
+          budget: b.budget ?? ceiling,
+          attempts: 0,
+          createdBy: { type: 'user', name: me.name },
+          runner: null,
+          createdAt: new Date().toISOString(),
+          startedAt: null,
+          finishedAt: null,
+          leaseUntil: null,
+          spentUsd: null,
+          result: null,
+          error: null,
+        };
+        this.jobs.unshift(job);
+        return json(201, job);
+      }
+      if (rest === '/agent-policy') {
+        if (!this.agentPolicy) return error(404, 'not_found', 'No agent policy.');
+        if (method === 'GET') return json(200, this.agentPolicy);
+        if (method === 'PUT') {
+          if (!manage) return error(403, 'forbidden', 'Project admins only.');
+          const b = body() as Partial<AgentPolicy>;
+          if (typeof b.dailyUsdCap !== 'number' || b.dailyUsdCap < 0 || !b.defaults)
+            return error(400, 'bad_request', 'dailyUsdCap and defaults are required.');
+          this.agentPolicy = {
+            ...this.agentPolicy,
+            enabled: !!b.enabled,
+            dailyUsdCap: b.dailyUsdCap,
+            defaults: b.defaults,
+            autoVerifyPullRequests: !!b.autoVerifyPullRequests,
+            autoReproduceIncidents: !!b.autoReproduceIncidents,
+          };
+          return json(200, this.agentPolicy);
+        }
+      }
+      if (rest === '/agent-stop' && method === 'POST') {
+        if (!(manage || role === 'qa_lead')) return error(403, 'forbidden', 'QA leads and admins only.');
+        if (!this.agentPolicy) return error(404, 'not_found', 'No agent policy.');
+        const b = body() as { stopped?: boolean; reason?: string };
+        if (typeof b.stopped !== 'boolean' || typeof b.reason !== 'string' || !b.reason.trim())
+          return error(400, 'bad_request', 'stopped and a reason are required.');
+        this.agentPolicy = {
+          ...this.agentPolicy,
+          stopped: b.stopped,
+          stoppedReason: b.stopped ? b.reason : null,
+          stoppedBy: b.stopped ? me.name : null,
+        };
+        return json(200, this.agentPolicy);
+      }
       if (rest === '/stats' && method === 'GET')
         return json(
           200,
@@ -679,10 +797,29 @@ export class MockApi {
       return json(200, { bundleId: mf.id, state: 'complete', missing: [], runId: run.id });
     }
 
+    // ---------------------------------------------------------------- jobs
+    m = /^\/jobs\/([^/]+)(\/cancel)?$/.exec(path);
+    if (m) {
+      const job = this.jobs.find((j) => j.id === m?.[1]);
+      const jobRole = job ? this.memberRole(me, job.project) : null;
+      if (!job || (!jobRole && !admin)) return error(404, 'not_found', 'No such job.');
+      if (!m[2] && method === 'GET') return json(200, job);
+      if (m[2] && method === 'POST') {
+        if (!(jobRole === 'engineer' || jobRole === 'qa_lead' || jobRole === 'admin' || (admin && !jobRole)))
+          return error(403, 'forbidden', 'Engineers, QA leads and admins cancel agent jobs.');
+        if (job.state !== 'queued' && job.state !== 'running') return error(409, 'conflict', 'The job already ended.');
+        job.state = 'cancelled';
+        job.finishedAt = new Date().toISOString();
+        job.leaseUntil = null;
+        job.error = `Cancelled by ${me.name}.`;
+        return json(200, job);
+      }
+    }
+
     // ---------------------------------------------------------------- runs
     m = /^\/runs\/([^/]+)(\/.*)?$/.exec(path);
     if (m) {
-      const run = this.runs.find((r) => r.id === m?.[1]);
+      const run = this.runs.find((r) => r.id === m?.[1]) ?? this.agentRuns.find((r) => r.id === m?.[1]);
       if (!run) return error(404, 'not_found', 'No such run.');
       const rest = m[2] ?? '';
       if (rest === '' && method === 'GET') return json(200, run);
@@ -727,6 +864,17 @@ export class MockApi {
           );
           if (run.kind !== 'decision' || newer)
             return error(409, 'conflict', 'Acknowledge on the latest decision for its commit.');
+        }
+        const overrulesAgent = b.decision === 'approve' && run.kind === 'verification' && run.outcome === 'failed';
+        if (overrulesAgent) {
+          if (!(role === 'qa_lead' || role === 'admin'))
+            return error(403, 'forbidden', 'Only a project admin or QA lead can overrule a failed agent verification.');
+          if (typeof b.comment !== 'string' || !b.comment.trim())
+            return error(
+              400,
+              'bad_request',
+              'Say why the failed agent verification is overruled (the comment is required).',
+            );
         }
         const approval: Approval = {
           id: randomUUID(),
