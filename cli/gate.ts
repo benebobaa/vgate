@@ -3,6 +3,7 @@
  * answer in a form a caller can act on without reading logs: which step failed, which tests, which documented
  * responses are still unreached, and where the evidence is. The same verdict is written to reports/verdict.json.
  */
+import type { MobileFacts } from '../framework/mobile/types.ts';
 import { createHash } from 'node:crypto';
 import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
@@ -97,6 +98,8 @@ export interface Verdict {
   sandbox: EnvironmentFacts;
   /** A UI service's browser facts (framework/ui): what the tests' pages did. Each problem also failed its test. */
   ui?: UiFacts;
+  /** A mobile service's device facts (docs/mobile.md): devices, flows per device, crashes, ANRs, accessibility. */
+  mobile?: MobileFacts;
   evidence: Record<string, string | string[]>;
 }
 
