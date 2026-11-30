@@ -55,6 +55,8 @@ export interface DriverOptions {
   pollMs: number;
   /** Where iOS writes crash reports (`~/Library/Logs/DiagnosticReports`). */
   diagnosticsDir: string;
+  /** Whether a process vgate started is still running (an emulator that died is not waited for). */
+  alive: (pid: number) => boolean;
 }
 
 export function driverOptions(exec: Executor, overrides: Partial<DriverOptions> = {}): DriverOptions {
@@ -68,6 +70,14 @@ export function driverOptions(exec: Executor, overrides: Partial<DriverOptions> 
     bootTimeoutMs: 5 * 60_000,
     pollMs: 2_000,
     diagnosticsDir: join(env.HOME ?? homedir(), 'Library', 'Logs', 'DiagnosticReports'),
+    alive: (pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'EPERM';
+      }
+    },
     ...overrides,
   };
 }

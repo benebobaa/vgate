@@ -2,7 +2,8 @@
  * Android devices: emulators driven through adb, emulator, avdmanager and sdkmanager (docs/mobile.md, `vgate up`).
  * The Android SDK is `ANDROID_HOME`; a system image is `system-images;android-<api>;google_apis;<arch>`.
  */
-import { existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   escapeRegExp,
@@ -23,6 +24,30 @@ export interface AndroidTools {
   emulator: string;
   avdmanager: string;
   sdkmanager: string;
+}
+
+/**
+ * Where AVDs live: `ANDROID_AVD_HOME`, else `~/.android/avd`. Passed to avdmanager and the emulator alike: their own
+ * defaults differ between versions (a new avdmanager may write elsewhere than the emulator looks).
+ */
+export function avdHome(env: NodeJS.ProcessEnv): string {
+  return env.ANDROID_AVD_HOME || join(env.HOME ?? homedir(), '.android', 'avd');
+}
+
+/** The last error lines of an emulator log (or why there are none), one line, for an error message. */
+export function emulatorLogTail(log: string | undefined): string {
+  if (!log) return 'no emulator log (an attached device)';
+  try {
+    const lines = readFileSync(log, 'utf8')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const errors = lines.filter((l) => /ERROR|FATAL|PANIC/i.test(l));
+    const pick = (errors.length > 0 ? errors : lines).slice(-2).join(' | ');
+    return pick === '' ? `the emulator log ${log} is empty` : pick.slice(0, 400);
+  } catch {
+    return `no emulator log at ${log}`;
+  }
 }
 
 /** The SDK's tools under ANDROID_HOME (or ANDROID_SDK_ROOT); undefined parts are missing. */
@@ -147,14 +172,21 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
     return this.adb(device, 'shell', command);
   }
 
-  private async waitBooted(serial: string): Promise<boolean> {
+  /** The AVD directory for every avdmanager and emulator call (see avdHome). */
+  private avdEnv(): NodeJS.ProcessEnv {
+    return { ANDROID_AVD_HOME: avdHome(this.o.env) };
+  }
+
+  /** Booted, timed out, or the emulator process vgate started is gone (it never boots then: no point waiting). */
+  private async waitBooted(serial: string, pid?: number): Promise<'booted' | 'timeout' | 'exited'> {
     const tries = Math.max(1, Math.ceil(this.o.bootTimeoutMs / this.o.pollMs));
     for (let i = 0; i < tries; i++) {
+      if (pid !== undefined && !this.o.alive(pid)) return 'exited';
       const out = await this.shell(serial, 'getprop sys.boot_completed');
-      if (out.code === 0 && out.stdout.trim() === '1') return true;
+      if (out.code === 0 && out.stdout.trim() === '1') return 'booted';
       await this.o.sleep(this.o.pollMs);
     }
-    return false;
+    return 'timeout';
   }
 
   private async freePort(): Promise<number> {
@@ -165,7 +197,10 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
   }
 
   private async avdExists(name: string): Promise<boolean> {
-    const list = await this.o.exec.run(this.tools().avdmanager, ['list', 'avd', '-c'], { timeoutMs: 60_000 });
+    const list = await this.o.exec.run(this.tools().avdmanager, ['list', 'avd', '-c'], {
+      timeoutMs: 60_000,
+      env: this.avdEnv(),
+    });
     return list.stdout.split('\n').some((line) => line.trim() === name);
   }
 
@@ -175,6 +210,7 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
     let serial = context.attach;
     let created = false;
     let pid: number | undefined;
+    let log: string | undefined;
     if (serial) {
       const state = parseAdbDevices((await this.o.exec.run(tools.adb, ['devices'], { timeoutMs: 30_000 })).stdout).get(
         serial,
@@ -203,7 +239,7 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
             '-d',
             device.profile,
           ],
-          { input: 'no\n', timeoutMs: 120_000 },
+          { input: 'no\n', timeoutMs: 120_000, env: this.avdEnv() },
         );
         if (made.code !== 0) throw new Error(`avdmanager could not create ${resource}: ${firstLine(outputOf(made))}`);
         context.log(`android ${device.name}: created AVD ${resource}`);
@@ -213,7 +249,7 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
       created = true;
       const port = await this.freePort();
       serial = `emulator-${port}`;
-      const log = `${context.reportsDir}/stack/${context.service}.${device.name}.emulator.log`;
+      log = `${context.reportsDir}/stack/${context.service}.${device.name}.emulator.log`;
       mkdirSync(dirname(log), { recursive: true });
       pid = this.o.exec.start(
         tools.emulator,
@@ -231,13 +267,19 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
           '-prop',
           `persist.sys.locale=${bcp47(context.locale)}`,
         ],
-        { logFile: log },
+        { logFile: log, env: this.avdEnv() },
       ).pid;
       context.log(`android ${device.name}: booting ${serial}`);
     }
-    await this.adb(serial, 'wait-for-device');
-    if (!(await this.waitBooted(serial)))
-      throw new Error(`${device.name} did not finish booting within ${Math.round(this.o.bootTimeoutMs / 1000)}s`);
+    // No `adb wait-for-device`: it would block on an emulator that died. The loop below waits for the device and
+    // notices when the emulator vgate started is gone.
+    const booted = await this.waitBooted(serial, pid);
+    if (booted === 'exited')
+      throw new Error(`the emulator for ${device.name} exited before booting: ${emulatorLogTail(log)}`);
+    if (booted === 'timeout')
+      throw new Error(
+        `${device.name} did not finish booting within ${Math.round(this.o.bootTimeoutMs / 1000)}s: ${emulatorLogTail(log)}`,
+      );
 
     const notes: string[] = [];
     // Deterministic: no animations (all three scales), the screen on, the locale and the time zone.
@@ -291,6 +333,7 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
     removed.push(`emulator ${device.id}`);
     const deleted = await this.o.exec.run(this.tools().avdmanager, ['delete', 'avd', '-n', device.resource], {
       timeoutMs: 60_000,
+      env: this.avdEnv(),
     });
     if (deleted.code !== 0)
       throw new Error(`avdmanager could not delete ${device.resource}: ${firstLine(outputOf(deleted))}`);

@@ -129,6 +129,7 @@ environments:
       pollMs: 1,
       bootTimeoutMs: 20,
       diagnosticsDir: diagnostics,
+      alive: world.alive,
     },
     maestro: options.findMaestro ? undefined : { path: 'maestro', source: 'path', version: '2.12.1' },
     maestroHome: join(root, 'maestro-cache'),
@@ -605,6 +606,20 @@ describe('mobile: vgate gate', () => {
     assert.equal(verdict.steps[1].status, 'fail');
     assert.deepEqual(verdict.coverage?.untested, ['order [android pixel-34]: no screenshot']);
     assert.equal(verdict.verdict, 'fail');
+  });
+
+  it('an emulator that exits before booting fails up at once, with the reason from its log', async () => {
+    const s = scenario({ ios: false });
+    s.world.emulatorDies = true;
+    const sleeps: number[] = [];
+    s.hooks.driver = {
+      ...s.hooks.driver,
+      bootTimeoutMs: 60_000,
+      sleep: (ms: number) => (sleeps.push(ms), Promise.resolve()),
+    };
+    const up = await stackAction(s, 'up');
+    assert.match(up.summary, /exited before booting: ERROR +\| Unknown AVD name/);
+    assert.ok(sleeps.length < 3, `waited ${sleeps.length} polls for a dead emulator`);
   });
 
   it('VGATE_MOBILE_PLATFORMS runs only the platforms named: the others are not run, and the verdict is never complete', async () => {

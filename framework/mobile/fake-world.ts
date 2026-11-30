@@ -118,14 +118,31 @@ export class FakeWorld {
     return { code: null, stdout: '', stderr: `${command}: not found`, missing: true, timedOut: false };
   }
 
-  private start(command: string, args: string[], _options?: StartOptions): { pid?: number } {
+  /** The next emulator started exits at once, its log saying why (as a real one does with an AVD it cannot find). */
+  emulatorDies = false;
+  private readonly dead = new Set<number>();
+
+  /** DriverOptions.alive for this world: every process it started runs, except an emulator that died. */
+  readonly alive = (pid: number): boolean => !this.dead.has(pid);
+
+  private start(command: string, args: string[], options?: StartOptions): { pid?: number } {
     this.calls.push([command, ...args].join(' '));
+    const pid = this.nextPid++;
     if (basename(command) === 'emulator') {
       const avd = args[args.indexOf('-avd') + 1];
       const port = args[args.indexOf('-port') + 1];
-      if (this.avds.has(avd)) this.emulators.set(`emulator-${port}`, this.newEmulator(avd));
+      if (this.emulatorDies || !this.avds.has(avd)) {
+        this.dead.add(pid);
+        if (options?.logFile) {
+          mkdirSync(dirname(options.logFile), { recursive: true });
+          writeFileSync(
+            options.logFile,
+            `ERROR        | Unknown AVD name [${avd}], use -list-avds to see valid list.\n`,
+          );
+        }
+      } else this.emulators.set(`emulator-${port}`, this.newEmulator(avd));
     }
-    return { pid: this.nextPid++ };
+    return { pid };
   }
 
   private run(command: string, args: string[], options: ExecOptions = {}): Promise<ExecResult> {
