@@ -2785,6 +2785,631 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/projects/{slug}/stages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        /** The project's stage ladder (docs/stages.md), empty when it has none */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description the ladder */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StageLadder"];
+                    };
+                };
+                404: components["responses"]["Error"];
+            };
+        };
+        /**
+         * Replace the ladder (project admin). Audited as `stages.updated` with the old and the new ladder.
+         * @description 1 to 10 stages with unique names, in ladder order. The ladder lives on the server, never in vgate.yaml: the
+         *     repository is the code under review. Promotions already recorded stand; eligibility is always computed
+         *     against the ladder as it is now.
+         */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StageLadderInput"];
+                };
+            };
+            responses: {
+                /** @description the new ladder */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StageLadder"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/releases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        /** The project's releases, newest first, each with its ladder status */
+        get: {
+            parameters: {
+                query?: {
+                    cursor?: components["parameters"]["Cursor"];
+                    limit?: components["parameters"]["Limit"];
+                };
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description releases */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ReleasePage"];
+                    };
+                };
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        /**
+         * Create a release (signed runner request, like POST /bundles, over `POST /api/v1/projects/{slug}/releases <date> <sha256>`). Audited as `release.created`.
+         * @description A release names a version, its commit and one build digest per service, and never changes afterwards. It is on
+         *     the ladder's first stage from creation. An enrolled runner may always create one; a CI credential only when its
+         *     identity has `canCreateReleases` (403 otherwise). People never create releases. The same version with the same
+         *     content answers 200 with the release; with different content 409. 409 as well when the project has no ladder.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ReleaseInput"];
+                };
+            };
+            responses: {
+                /** @description the identical release already exists */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Release"];
+                    };
+                };
+                /** @description created */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Release"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                401: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/releases/{version}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+                version: components["parameters"]["ReleaseVersion"];
+            };
+            cookie?: never;
+        };
+        /** One release with its ladder status, computed now from the evidence (docs/stages.md) */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                    version: components["parameters"]["ReleaseVersion"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description the release */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Release"];
+                    };
+                };
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/releases/{version}/signoffs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+                version: components["parameters"]["ReleaseVersion"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sign off a release at a stage (a person, whose project role is in that stage's `signOff.roles`). Audited as `release.signed_off`.
+         * @description 403 when the role may not sign off at that stage; 400 for a reject without a comment or an unknown stage; 409
+         *     when the release has not reached the stage (its state there is not `promoted`). Each person's latest sign-off
+         *     at a stage counts; a current rejection blocks the next promotion. Serialized with promotion per release.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                    version: components["parameters"]["ReleaseVersion"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ReleaseSignOffInput"];
+                };
+            };
+            responses: {
+                /** @description recorded */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ReleaseSignOff"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/releases/{version}/promotions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+                version: components["parameters"]["ReleaseVersion"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Promote a release to the next stage, only when it is eligible. Audited as `release.promoted` with the evidence snapshot.
+         * @description A person (session; project `qa_lead` or `admin`) or a CI credential whose identity lists the target stage in
+         *     `canPromote` (a signed runner request over `POST /api/v1/projects/{slug}/releases/{version}/promotions <date>
+         *     <sha256>`); 403 otherwise. `to` must be the stage right after the release's highest promoted stage and the
+         *     release must be eligible for it, else 409 `PromotionRefusal` with the reasons. Promoting to a stage already
+         *     reached answers 200 with that promotion. The release row is locked for the check and the write.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                    version: components["parameters"]["ReleaseVersion"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["PromotionInput"];
+                };
+            };
+            responses: {
+                /** @description already promoted to that stage */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Promotion"];
+                    };
+                };
+                /** @description promoted */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Promotion"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                401: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+                /** @description not eligible */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PromotionRefusal"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/ci-identities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        /** The project's CI identities (project admin) */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description identities */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CiIdentity"][];
+                    };
+                };
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        /**
+         * Register a CI identity (project admin). Audited as `ci_identity.created`.
+         * @description The issuer must be one of the server's `VGATE_CI_OIDC_ISSUERS` (400 otherwise). Claims are matched exactly
+         *     (no patterns); `repository` is required. `canPromote` must name stages of the ladder (400); `pushStages` may name any
+         *     stage (CI usually pushes `pr` runs, which are rarely on the ladder). The repository's numeric id is pinned at the
+         *     first successful exchange, and a token without one never matches.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["CiIdentityInput"];
+                };
+            };
+            responses: {
+                /** @description registered */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CiIdentity"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/ci-identities/{identityId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+                identityId: components["parameters"]["IdentityId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove a CI identity (project admin); its ephemeral runners stop working at once. Audited as `ci_identity.deleted`. */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                    identityId: components["parameters"]["IdentityId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description removed */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ci/token-exchange": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Exchange a CI job's OIDC ID token and a fresh Ed25519 public key for a short-lived runner credential. No session; the body is the proof.
+         * @description The token is verified before any claim is trusted: RS256 or ES256 against the issuer's JWKS (discovered over
+         *     https from `<issuer>/.well-known/openid-configuration`, cached 10 minutes, refetched once on an unknown `kid`);
+         *     `iss` in `VGATE_CI_OIDC_ISSUERS`; `aud` equal to `VGATE_CI_OIDC_AUDIENCE` (default the public URL); `exp`, `nbf`,
+         *     `iat` within 60 s of skew; `iat` at most 10 minutes old; `jti` never exchanged before (kept until the token
+         *     expires). The claims must match exactly one CI identity of the project, else 403 with one message for "no
+         *     identity" and "no match" (also for a token without a repository id, or of another repository id than the
+         *     identity pinned). The ephemeral runner expires at `min(token exp + 50 min, now + 1 h)`. Audited as
+         *     `ci_token.exchanged`. Anonymous body limits and rate limits apply.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["TokenExchangeInput"];
+                };
+            };
+            responses: {
+                /** @description the credential */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TokenExchangeResult"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                401: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                429: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        /** The project's read tokens, without their secrets (project admin) */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description tokens */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ReadToken"][];
+                    };
+                };
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        /** Create a read token (project admin). The token is in this answer only. Audited as `read_token.created`. */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ReadTokenInput"];
+                };
+            };
+            responses: {
+                /** @description created */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ReadTokenCreated"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/tokens/{tokenId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+                tokenId: components["parameters"]["TokenId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke a read token (project admin). Audited as `read_token.revoked`. */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                    tokenId: components["parameters"]["TokenId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description revoked */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -2994,8 +3619,8 @@ export interface components {
         };
         RunOrigin: {
             /** @enum {string} */
-            type: "runner" | "manual";
-            /** @description runner name (type runner) */
+            type: "runner" | "manual" | "ci";
+            /** @description runner name (type runner or ci) */
             runner?: string;
             runnerRevoked?: boolean;
             /** @description uploader's name (type manual) */
@@ -3005,6 +3630,22 @@ export interface components {
              * @description uploader's id (type manual)
              */
             userId?: string;
+            /** @description the CI identity and the OIDC claims of the job that pushed it (type ci, docs/stages.md) */
+            ci?: {
+                identity: {
+                    /** Format: uuid */
+                    id: string;
+                    name: string;
+                };
+                claims: {
+                    repository?: string;
+                    ref?: string;
+                    sha?: string;
+                    workflow?: string;
+                    runId?: string;
+                    actor?: string;
+                };
+            };
         };
         RunSummary: {
             /** Format: uuid */
@@ -3548,6 +4189,231 @@ export interface components {
                 manual: number;
             }[];
         };
+        StageName: string;
+        /** @enum {string} */
+        SignOffRole: "stakeholder" | "qa_lead" | "admin";
+        SignOffPolicy: {
+            /** @description distinct people who must approve at this stage */
+            required: number;
+            /** @description who may sign off here; at least one when `required` > 0 */
+            roles: components["schemas"]["SignOffRole"][];
+        };
+        Stage: {
+            name: components["schemas"]["StageName"];
+            signOff: components["schemas"]["SignOffPolicy"];
+        };
+        StageInput: {
+            name: components["schemas"]["StageName"];
+            signOff?: components["schemas"]["SignOffPolicy"];
+        };
+        StageLadderInput: {
+            /** @description ladder order; names unique */
+            stages: components["schemas"]["StageInput"][];
+        };
+        StageLadder: {
+            /** @description empty when the project has no ladder */
+            stages: components["schemas"]["Stage"][];
+            /** Format: date-time */
+            updatedAt: string | null;
+            /** @description the admin's name */
+            updatedBy: string | null;
+        };
+        ReleaseVersionString: string;
+        BuildDigest: string;
+        BuildRef: {
+            service: string;
+            digest: components["schemas"]["BuildDigest"];
+        };
+        ReleaseInput: {
+            version: components["schemas"]["ReleaseVersionString"];
+            commitSha: string;
+            changeId?: string;
+            /** @description one per service */
+            builds: components["schemas"]["BuildRef"][];
+        };
+        Actor: {
+            /** @enum {string} */
+            type: "user" | "runner" | "ci";
+            name: string;
+        };
+        ReleaseServiceStatus: {
+            service: string;
+            digest: components["schemas"]["BuildDigest"];
+            /**
+             * @description the shared decision rule over this stage's decision runs on this digest
+             * @enum {string}
+             */
+            state: "success" | "failure" | "pending";
+            /** Format: uuid */
+            lastRunId?: string | null;
+            reason: string;
+        };
+        ReleaseSignOff: {
+            /** Format: uuid */
+            id: string;
+            stage: components["schemas"]["StageName"];
+            /** @description the person's name */
+            user: string;
+            role: components["schemas"]["SignOffRole"];
+            /** @enum {string} */
+            decision: "approve" | "reject";
+            comment: string | null;
+            /** Format: date-time */
+            at: string;
+        };
+        /**
+         * @description `state` is about entering this stage: promoted (on it; the first stage always), eligible (may be promoted now),
+         *     blocked (a failure or a rejection at the previous stage), waiting (decisions or sign-offs missing at the previous
+         *     stage), not-reached (the previous stage is not promoted). `services` and `signOffs` are this stage's own
+         *     evidence: what it takes to leave it.
+         */
+        ReleaseStageStatus: {
+            stage: components["schemas"]["StageName"];
+            /** @enum {string} */
+            state: "promoted" | "eligible" | "blocked" | "waiting" | "not-reached";
+            /** Format: date-time */
+            promotedAt?: string | null;
+            promotedBy?: components["schemas"]["Actor"] | null;
+            services: components["schemas"]["ReleaseServiceStatus"][];
+            /** @description each person's latest sign-off at this stage */
+            signOffs: components["schemas"]["ReleaseSignOff"][];
+            signOffRequired: number;
+            signOffMet: boolean;
+            /** @description why the release may not enter this stage (empty when promoted or eligible) */
+            reasons: string[];
+        };
+        Release: {
+            /** Format: uuid */
+            id: string;
+            version: components["schemas"]["ReleaseVersionString"];
+            commitSha: string;
+            changeId: string | null;
+            builds: components["schemas"]["BuildRef"][];
+            /** Format: date-time */
+            createdAt: string;
+            createdBy: components["schemas"]["Actor"];
+            /** @description one entry per stage of the ladder as it is now */
+            ladder: components["schemas"]["ReleaseStageStatus"][];
+        };
+        ReleasePage: {
+            items: components["schemas"]["Release"][];
+            nextCursor: string | null;
+        };
+        ReleaseSignOffInput: {
+            stage: components["schemas"]["StageName"];
+            /** @enum {string} */
+            decision: "approve" | "reject";
+            /** @description required to reject */
+            comment?: string;
+        };
+        PromotionInput: {
+            to: components["schemas"]["StageName"];
+        };
+        Promotion: {
+            /** Format: uuid */
+            id: string;
+            stage: components["schemas"]["StageName"];
+            /** Format: date-time */
+            at: string;
+            by: components["schemas"]["Actor"];
+            /** @description what made the release eligible, frozen at promotion */
+            evidence: {
+                runIds: string[];
+                signOffIds: string[];
+            };
+        };
+        PromotionRefusal: components["schemas"]["Error"] & {
+            reasons: string[];
+        };
+        /** @description matched exactly; an omitted claim is not checked */
+        CiClaims: {
+            /** @description GitHub `repository` */
+            repository: string;
+            /** @description `ref` */
+            ref?: string;
+            /** @description GitHub `job_workflow_ref` */
+            workflowRef?: string;
+            /** @description `environment` */
+            environment?: string;
+        };
+        CiIdentityInput: {
+            name: string;
+            /**
+             * Format: uri
+             * @description one of VGATE_CI_OIDC_ISSUERS
+             */
+            issuer: string;
+            claims: components["schemas"]["CiClaims"];
+            /** @default [] */
+            pushStages: components["schemas"]["StageName"][];
+            /** @default false */
+            canCreateReleases: boolean;
+            /** @default [] */
+            canPromote: components["schemas"]["StageName"][];
+        };
+        CiIdentity: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            issuer: string;
+            claims: components["schemas"]["CiClaims"];
+            pushStages: components["schemas"]["StageName"][];
+            canCreateReleases: boolean;
+            canPromote: components["schemas"]["StageName"][];
+            /** Format: date-time */
+            createdAt: string;
+            createdBy: string;
+            /** Format: date-time */
+            lastExchangedAt?: string | null;
+            /** @description the repository's numeric id (GitHub `repository_id`, GitLab `project_id`), pinned at the first successful exchange; a token of another repository with the same name never matches again */
+            repositoryId?: string | null;
+        };
+        TokenExchangeInput: {
+            project: string;
+            /** @description the CI job's OIDC ID token (a JWT) */
+            idToken: string;
+            /** @description base64 DER SPKI of a fresh Ed25519 key */
+            publicKey: string;
+        };
+        TokenExchangeResult: {
+            /**
+             * Format: uuid
+             * @description sent as X-Vgate-Runner on signed requests
+             */
+            runnerId: string;
+            /** Format: date-time */
+            expiresAt: string;
+            identity: {
+                /** Format: uuid */
+                id: string;
+                name: string;
+            };
+            pushStages: components["schemas"]["StageName"][];
+            canCreateReleases: boolean;
+            canPromote: components["schemas"]["StageName"][];
+        };
+        ReadTokenInput: {
+            name: string;
+            expiresInDays: number;
+        };
+        ReadToken: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            createdBy: string;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            expiresAt: string;
+            /** Format: date-time */
+            lastUsedAt: string | null;
+            /** Format: date-time */
+            revokedAt: string | null;
+        };
+        ReadTokenCreated: components["schemas"]["ReadToken"] & {
+            /** @description shown once */
+            token: string;
+        };
     };
     responses: {
         /** @description an error */
@@ -3577,6 +4443,9 @@ export interface components {
         Sha256: string;
         ChangeId: string;
         JobId: string;
+        ReleaseVersion: string;
+        IdentityId: string;
+        TokenId: string;
         Cursor: string;
         Limit: number;
     };

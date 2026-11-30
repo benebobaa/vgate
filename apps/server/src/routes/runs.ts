@@ -28,9 +28,10 @@ import { log } from '../log.ts';
 export const FILE_CSP = "sandbox; default-src 'none'";
 
 export const RUN_SELECT = `SELECT r.*, p.slug AS project_slug, rn.name AS runner_name, rn.revoked_at AS runner_revoked_at,
-       u.name AS uploader_name
+       rn.ci_identity_id, rn.ci_claims, cid.name AS ci_identity_name, u.name AS uploader_name
   FROM runs r JOIN projects p ON p.id = r.project_id
   LEFT JOIN runners rn ON rn.id = r.runner_id
+  LEFT JOIN ci_identities cid ON cid.id = rn.ci_identity_id
   LEFT JOIN users u ON u.id = r.uploader_id`;
 
 export function costJson(r: any) {
@@ -67,7 +68,15 @@ export function runSummaryJson(r: any) {
     startedAt: iso(r.started_at),
     receivedAt: iso(r.received_at),
     origin: r.runner_id
-      ? { type: 'runner', runner: r.runner_name, runnerRevoked: r.runner_revoked_at !== null }
+      ? r.ci_identity_id
+        ? // Pushed with a CI credential (docs/stages.md): the identity and the claims of the job's own token.
+          {
+            type: 'ci',
+            runner: r.runner_name,
+            runnerRevoked: r.runner_revoked_at !== null,
+            ci: { identity: { id: r.ci_identity_id, name: r.ci_identity_name }, claims: r.ci_claims },
+          }
+        : { type: 'runner', runner: r.runner_name, runnerRevoked: r.runner_revoked_at !== null }
       : { type: 'manual', user: r.uploader_name, userId: r.uploader_id },
     approval: r.approval,
     screenshots: r.screenshots,

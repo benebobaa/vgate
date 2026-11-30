@@ -83,6 +83,8 @@ notification worker, and exits.
 | `VGATE_GC_INTERVAL_MS`          | `900000`                  | How often abandoned bundles, unreferenced blobs and expired sessions are cleaned up                                                                                             |
 | `VGATE_AGENT_AUDIT_INTERVAL_MS` | `3600000`                 | How often the agent audit runs (also at startup): expired job leases, silent runners, finished jobs whose evidence no longer resolves (docs/agents.md)                          |
 | `VGATE_AGENT_LEASE_SECONDS`     | `120`                     | How long a runner's claim on an agent job lasts without a heartbeat, in seconds (30 to 3600; longer for runners on slow CI)                                                     |
+| `VGATE_CI_OIDC_ISSUERS`         | GitHub, gitlab.com        | OIDC issuers (comma-separated, https only) whose CI job tokens may be exchanged for a runner credential (docs/stages.md)                                                        |
+| `VGATE_CI_OIDC_AUDIENCE`        | `VGATE_PUBLIC_URL`        | The `aud` a CI job token must carry                                                                                                                                             |
 | `VGATE_MIGRATIONS_DIR`          | next to the bundle        | Where the SQL migrations are                                                                                                                                                    |
 | `VGATE_LOG_LEVEL`               | `info`                    | `debug` also logs health probes                                                                                                                                                 |
 
@@ -102,6 +104,29 @@ Logs are JSON lines on stdout (errors on stderr), one per request with its id (a
 An unknown or revoked key, a stale date or a bad signature is 401 without a byte of the body read. The body (at most
 4 MB, at most four read at once) must hash to the header, and its `vgate.signature/1` envelope must name the same key
 and verify as Ed25519. `GET /runners/self` uses the same scheme over `GET /api/v1/runners/self <X-Vgate-Date>`.
+
+## Stage ladder, CI identities and read tokens
+
+The ladder, releases, sign-offs and promotions (docs/stages.md) live in `src/stages.ts` and `src/routes/stages.ts`. A
+release is judged by the one shared decision rule (`releaseDecisionCtes` in `src/decisions.ts`, the same
+`decisionStateCtes` the GitHub status uses) over the runs whose `build.digest` is the release's digest, per stage and
+service. Sign-off and promotion of one release are serialized with `SELECT ... FOR UPDATE` on its row.
+
+- **Token exchange** (`src/ci-oidc.ts`): RS256 and ES256 with Web Crypto, no dependency. The issuer must be in
+  `VGATE_CI_OIDC_ISSUERS` (default `https://token.actions.githubusercontent.com,https://gitlab.com`) before any request is made for it; its JWKS comes from
+  `<issuer>/.well-known/openid-configuration` over https (no redirects, 5 s, 256 KB), cached 10 minutes and fetched
+  once more on an unknown `kid`. `aud` is `VGATE_CI_OIDC_AUDIENCE`; `exp`, `nbf` and `iat` have 60 s of skew and a token
+  more than 10 minutes old is refused; each `jti` works once (`oidc_jti`, purged with the other expired rows). The
+  claims must match exactly one CI identity of the project (403 with one message for every other case). The runner it
+  makes expires at `min(exp + 50 min, now + 1 h)` and is refused like a revoked one after that; removing the identity
+  disables its runners at once. Exchanges are limited to 120 per address per 15 minutes (429).
+- **A CI credential** pushes only to its identity's `pushStages` (422 otherwise), creates releases only with
+  `canCreateReleases`, promotes only to `canPromote`, and cannot work agent jobs. Its runs show `origin.type: ci` with the
+  identity and the claims of the job's token.
+- **Read tokens**: `Authorization: Bearer vgr_...` is a read-only stakeholder of one project on `GET` requests (and
+  `GET` of a run or job of that project); any other method, project or instance route is 403, an expired or revoked
+  token 401. Only `sha256(token)` is stored; `last_used_at` moves at most once a minute. A token replaces any session
+  cookie on the request, so it can only narrow what the request may do.
 
 ## Security notes
 

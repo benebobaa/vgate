@@ -152,6 +152,11 @@ POST /api/v1/projects/{slug}/ci-identities          (project admin)
 - Claims are matched exactly, with no patterns: `repository` against `repository` (GitHub) or `project_path` (GitLab);
   `ref` against `ref`; `workflowRef` against `job_workflow_ref` (GitHub) or `ci_config_ref_uri` (GitLab); `environment`
   against `environment`. An omitted claim is not checked. `repository` is required.
+- The repository's numeric id (GitHub `repository_id`, GitLab `project_id`) is pinned at the identity's first
+  successful exchange, and a token without one never matches. A repository renamed or deleted, and another created
+  under the old name, has another id, so it never matches the identity again. The id is shown on the identity.
+- `canPromote` must name stages of the ladder (400). `pushStages` may name any stage, because CI's main job is pushing
+  pull-request evidence (`pr`), and `pr` is rarely on the ladder.
 - Admins only. Audited as `ci_identity.created` and `ci_identity.deleted`. Listed with `GET`, removed with
   `DELETE /ci-identities/{id}`.
 

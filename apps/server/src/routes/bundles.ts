@@ -121,7 +121,7 @@ export function bundleRoutes(api: Hono<AppEnv>, deps: Deps): void {
       throw refused('X-Vgate-Date is not within 5 minutes of the server clock.');
     const runner = await runnerByKeyId(db, keyId);
     if (!runner) throw refused('unknown key.');
-    if (runner.revoked_at) throw refused('the runner has been revoked.');
+    if (runner.revoked_at) throw refused('the runner has been revoked or has expired.');
     let headerOk = false;
     try {
       headerOk = verify(
@@ -162,6 +162,17 @@ export function bundleRoutes(api: Hono<AppEnv>, deps: Deps): void {
     if (manifest.project !== runner.project_slug)
       throw forbidden(`This runner is enrolled in ${runner.project_slug}, not ${manifest.project}.`);
     if (manifest.kind === 'manual') throw unprocessable('A runner cannot push a manual bundle.');
+    // A CI credential pushes only to the stages its identity names (docs/stages.md).
+    if (runner.ci_identity_id) {
+      const identity = (
+        await db.query('SELECT push_stages, deleted_at FROM ci_identities WHERE id = $1', [runner.ci_identity_id])
+      ).rows[0];
+      if (!identity || identity.deleted_at) throw refused('the CI identity was removed.');
+      if (!(identity.push_stages as string[]).includes(manifest.stage))
+        throw unprocessable(`This CI credential may not push to the stage ${manifest.stage}.`, [
+          `its identity may push to: ${(identity.push_stages as string[]).join(', ') || 'no stage'}`,
+        ]);
+    }
     const more = [...documentProblems(manifest), ...(await jobProblems(manifest, runner))];
     if (more.length > 0) throw unprocessable('The manifest is not valid.', more);
 

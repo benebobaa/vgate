@@ -19,6 +19,7 @@ import { mutate } from './mutate.ts';
 import { resources } from './resources.ts';
 import { drift } from './drift.ts';
 import { push } from './push.ts';
+import { promote, releaseCreate, repeatedFlag } from './release.ts';
 import { enroll, runnerStatus } from './runner.ts';
 import { parseKinds, serve } from './runner-serve.ts';
 import { runnerCheck } from './runner-checks.ts';
@@ -80,6 +81,7 @@ const BOOLEANS = [
   'allow-insecure-http',
   'once',
   'unsafe-worktree',
+  'check',
 ] as const;
 
 /** Everything `help` says, as data: `help --json` is how an agent discovers the tool. */
@@ -315,9 +317,21 @@ const CATALOGUE = {
     },
     {
       name: 'push',
-      usage: `${CLI} push [--reports <dir>] [--server <url>] [--project <slug>] [--stage <name>] [--kind <kind>] [--service <name>] [--build-digest <digest>] [--change <id>] [--cost-usd <n>] [--cost-input-tokens <n>] [--cost-output-tokens <n>] [--cost-agent <name>] [--job <id>] [--dry-run] [--allow-insecure-http]`,
+      usage: `${CLI} push [--reports <dir>] [--server <url>] [--project <slug>] [--stage <name>] [--kind <kind>] [--service <name>] [--build-digest <digest>] [--change <id>] [--cost-usd <n>] [--cost-input-tokens <n>] [--cost-output-tokens <n>] [--cost-agent <name>] [--job <id>] [--oidc github|gitlab [--audience <aud>]] [--dry-run] [--allow-insecure-http]`,
       about:
-        "Send the evidence vgate wrote to the reports directory to a vgate server: one bundle per document (verdict, guard, decision, resources, mutation, migrations, smoke, canary, verification, reproduction) with its screenshots, videos, traces, logs and JUnit, signed with the runner key; only the blobs the server lacks are uploaded, and pushing the same document again keeps one run. Reads only the files vgate writes, never a symlink or a file git tracks. Each bundle names its change (pr-<n>, mr-<n> or the branch; --change overrides) and whether it is a revert; --cost-* (or VGATE_AGENT_COST_USD, _INPUT_TOKENS, _OUTPUT_TOKENS, VGATE_AGENT_NAME) records what the agent's work cost, on one bundle of the push; --job <id> names the agent job the evidence answers. --reports pushes a downloaded artifact and needs no project. Push from a separate job that never runs the pull request's code (docs/push.md). --dry-run prints the manifests and sends nothing. Exit 1 when a bundle was refused, 3 without credentials or a reachable server.",
+        "Send the evidence vgate wrote to the reports directory to a vgate server: one bundle per document (verdict, guard, decision, resources, mutation, migrations, smoke, canary, verification, reproduction) with its screenshots, videos, traces, logs and JUnit, signed with the runner key; only the blobs the server lacks are uploaded, and pushing the same document again keeps one run. Reads only the files vgate writes, never a symlink or a file git tracks. Each bundle names its change (pr-<n>, mr-<n> or the branch; --change overrides) and whether it is a revert; --cost-* (or VGATE_AGENT_COST_USD, _INPUT_TOKENS, _OUTPUT_TOKENS, VGATE_AGENT_NAME) records what the agent's work cost, on one bundle of the push; --job <id> names the agent job the evidence answers. --oidc github|gitlab signs with a short-lived credential the server gives for the CI job's own OIDC token (no stored key; needs --server and --project, or VGATE_SERVER and VGATE_PROJECT_SLUG). --reports pushes a downloaded artifact and needs no project. Push from a separate job that never runs the pull request's code (docs/push.md). --dry-run prints the manifests and sends nothing. Exit 1 when a bundle was refused, 3 without credentials or a reachable server.",
+    },
+    {
+      name: 'release',
+      usage: `${CLI} release create --version <v> --build <service>=sha256:<64 hex> [--build ...] [--commit <sha>] [--change <id>] [--oidc github|gitlab [--audience <aud>]] [--server <url>] [--project <slug>] [--allow-insecure-http]`,
+      about:
+        "Record a release on the vgate server: a version, the commit (full length; default HEAD) and one image digest per service (--build is repeatable), with a signed runner request (an enrolled runner's key, VGATE_RUNNER_KEY, or --oidc: the CI job's OIDC token traded for a short-lived credential, docs/push.md). A release never changes: the same content again is a no-op, other content under the same version is refused. The server answers from its stage ladder (docs/stages.md). Exit 1 when refused (a conflict, no ladder, a CI identity without canCreateReleases), 2 for a bad flag, 3 without credentials or a reachable server.",
+    },
+    {
+      name: 'promote',
+      usage: `${CLI} promote --release <v> --to <stage> [--check] [--oidc github|gitlab [--audience <aud>]] [--server <url>] [--project <slug>] [--allow-insecure-http]`,
+      about:
+        "Promote a release to the next stage of the ladder when its evidence allows (docs/stages.md): the server judges from the decisions on the release's digests and the sign-offs, and refuses with the reasons (exit 1) when it is not eligible. --check only reads (GET with VGATE_READ_TOKEN, nothing signed, no key needed): exit 0 when the stage is promoted or eligible, 1 when not (reasons printed), 3 when the server cannot be reached. Without --check it records the promotion with a signed runner request (enrolled key or --oidc). A pipeline deploys only after this exits 0; vgate never deploys.",
     },
     { name: 'help', usage: `${CLI} help`, about: 'This catalogue.' },
     { name: 'version', usage: `${CLI} version`, about: 'The version of this build.' },
@@ -386,12 +400,14 @@ function pinMismatch(command: string, project: ProjectConfig): Result | undefine
 }
 
 async function run(argv: string[]): Promise<Result> {
-  const args = parseArgs(argv, BOOLEANS);
+  // `--version` prints this build's version, except for `release create --version <v>`, where it names the release.
+  const asRelease = parseArgs(argv, BOOLEANS)._[0] === 'release';
+  const args = parseArgs(argv, asRelease ? BOOLEANS.filter((flag) => flag !== 'version') : BOOLEANS);
   const [command, ...rest] = args._;
   const envName = str(args.env, process.env.TEST_ENV ?? 'local') ?? 'local';
   const live = args.json !== true && args.quiet !== true;
 
-  if (args.version === true || command === 'version') {
+  if ((args.version === true && command !== 'release') || command === 'version') {
     return {
       command: 'version',
       ok: true,
@@ -550,6 +566,7 @@ async function run(argv: string[]): Promise<Result> {
       'cost-output-tokens',
       'cost-agent',
       'job',
+      'audience',
     ] as const)
       if (args[flag] === true) throw new UsageError(`--${flag} needs a value`);
     let pushProject: ProjectConfig | undefined;
@@ -568,6 +585,8 @@ async function run(argv: string[]): Promise<Result> {
       change: str(args.change),
       reports: str(args.reports),
       job: str(args.job),
+      oidc: args.oidc,
+      audience: str(args.audience),
       cost: {
         usd: str(args['cost-usd']),
         inputTokens: str(args['cost-input-tokens']),
@@ -576,6 +595,47 @@ async function run(argv: string[]): Promise<Result> {
       },
       dryRun: args['dry-run'] === true,
       allowInsecureHttp: args['allow-insecure-http'] === true,
+    });
+  }
+
+  // Releases and promotions are the pipeline's: signed like a push, they need a checkout only for the default commit.
+  if (command === 'release' || command === 'promote') {
+    for (const flag of [
+      'server',
+      'project',
+      'version',
+      'commit',
+      'change',
+      'release',
+      'to',
+      'oidc',
+      'audience',
+      'root',
+    ] as const)
+      if (args[flag] === true) throw new UsageError(`--${flag} needs a value`);
+    const common = {
+      server: str(args.server),
+      project: str(args.project),
+      oidc: str(args.oidc),
+      audience: str(args.audience),
+      allowInsecureHttp: args['allow-insecure-http'] === true,
+    };
+    if (command === 'promote') {
+      if (rest.length > 0) throw new UsageError(`Usage: ${CLI} promote --release <version> --to <stage> [--check]`);
+      return promote({ ...common, release: str(args.release), to: str(args.to), check: args.check === true });
+    }
+    if (rest[0] !== 'create' || rest.length > 1)
+      throw new UsageError(
+        `Usage: ${CLI} release create --version <v> --build <service>=sha256:<digest> (see ${CLI} help)`,
+      );
+    if (args.check === true) throw new UsageError('--check belongs to promote');
+    return releaseCreate({
+      ...common,
+      version: str(args.version),
+      builds: repeatedFlag(argv, 'build'),
+      commit: str(args.commit),
+      change: str(args.change),
+      cwd: str(args.root) ?? process.cwd(),
     });
   }
 

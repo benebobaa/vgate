@@ -23,6 +23,25 @@ export function parseEd25519PublicKey(pem: string): { pem: string; key: KeyObjec
   return { pem: normalised, key, keyId: `ed25519:${sha256Hex(der).slice(0, 32)}` };
 }
 
+/**
+ * An Ed25519 key sent as base64 DER SubjectPublicKeyInfo (token exchange, docs/stages.md); a PEM is accepted too. Gives
+ * the same normalised result as parseEd25519PublicKey, so one key can never be registered twice in two spellings.
+ */
+export function parseEd25519SpkiBase64(text: string): { pem: string; key: KeyObject; keyId: string } {
+  const value = text.trim();
+  if (value.startsWith('-----BEGIN')) return parseEd25519PublicKey(value);
+  let der: Buffer;
+  try {
+    if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(value)) throw new Error('not base64');
+    der = Buffer.from(value, 'base64');
+    const key = createPublicKey({ key: der, format: 'der', type: 'spki' });
+    return parseEd25519PublicKey(key.export({ type: 'spki', format: 'pem' }).toString());
+  } catch (error) {
+    if (error instanceof Error && 'status' in error) throw error;
+    throw badRequest('publicKey is not a base64 DER public key (SubjectPublicKeyInfo).');
+  }
+}
+
 export function runnerJson(row: any) {
   return {
     id: row.id,
@@ -37,12 +56,21 @@ export function runnerJson(row: any) {
   };
 }
 
-const RUNNER_SELECT = `SELECT r.*, p.slug AS project_slug, u.name AS enrolled_by_name
+const RUNNER_SELECT = `SELECT r.*, p.slug AS project_slug, u.name AS enrolled_by_name,
+       (r.expires_at IS NOT NULL AND r.expires_at <= now()) AS expired
   FROM runners r JOIN projects p ON p.id = r.project_id LEFT JOIN users u ON u.id = r.enrolled_by`;
 
+/**
+ * A runner by its key id, for authenticating a signed request. An ephemeral CI runner (docs/stages.md) past its
+ * `expires_at` comes back with `revoked_at` set to that moment, so every place that refuses a revoked runner refuses an
+ * expired one, with no second check to forget.
+ */
 export async function runnerByKeyId(db: Queryable, keyId: string) {
   const { rows } = await db.query(`${RUNNER_SELECT} WHERE r.key_id = $1`, [keyId]);
-  return rows[0] ?? null;
+  const row = rows[0];
+  if (!row) return null;
+  if (row.expired && !row.revoked_at) row.revoked_at = row.expires_at;
+  return row;
 }
 
 export const SELF_CHECK_WINDOW_MS = 5 * 60 * 1000;
@@ -136,9 +164,11 @@ export function runnerRoutes(api: Hono<AppEnv>, deps: Deps): void {
 
   api.get('/projects/:slug/runners', async (c) => {
     const project = await projectFor(c, db, slugParam(c), 'runners.view');
-    const { rows } = await db.query(`${RUNNER_SELECT} WHERE r.project_id = $1 ORDER BY r.enrolled_at DESC`, [
-      project.id,
-    ]);
+    // Ephemeral CI runners (one per job, docs/stages.md) are not listed: the list is the team's enrolled runners.
+    const { rows } = await db.query(
+      `${RUNNER_SELECT} WHERE r.project_id = $1 AND r.ci_identity_id IS NULL ORDER BY r.enrolled_at DESC`,
+      [project.id],
+    );
     return c.json({ items: rows.map(runnerJson) });
   });
 

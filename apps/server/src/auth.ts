@@ -51,6 +51,15 @@ export const PERMISSIONS = {
   'agents.manage': ['admin'],
   /** The stop switch (and lifting it), with a reason. */
   'agents.stop': ['admin', 'qa_lead'],
+  /** The stage ladder and releases (docs/stages.md). */
+  'stages.view': ['admin', 'qa_lead', 'engineer', 'stakeholder'],
+  'stages.manage': ['admin'],
+  'releases.view': ['admin', 'qa_lead', 'engineer', 'stakeholder'],
+  /** Who may sign a release off at all; each stage's own `signOff.roles` narrows it further. */
+  'releases.signoff': ['admin', 'qa_lead', 'stakeholder'],
+  'releases.promote': ['admin', 'qa_lead'],
+  /** CI identities and read tokens. */
+  'ci.manage': ['admin'],
 } as const satisfies Record<string, readonly ProjectRole[]>;
 
 export type Permission = keyof typeof PERMISSIONS;
@@ -86,12 +95,16 @@ export async function projectFor(c: Ctx, db: Queryable, slug: string, permission
   return projectAccess(db, user, slug, permission);
 }
 
+/** What a read token is: a read-only stakeholder of one project. */
+const READ_TOKEN_ROLE: ProjectRole = 'stakeholder';
+
 export async function projectAccess(
   db: Queryable,
   user: SessionUser,
   slug: string,
   permission: Permission,
 ): Promise<ProjectAccess> {
+  if (user.readToken) return readTokenAccess(db, user.readToken, slug, permission);
   const { rows } = await db.query(
     `SELECT p.id, p.slug, p.name, p.repo_url, p.created_at, m.role
        FROM projects p LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = $2
@@ -106,6 +119,28 @@ export async function projectAccess(
   if (!canSee) throw notFound('No such project.');
   if (!allowed(role, instanceAdmin, permission)) throw forbidden();
   return { id: row.id, slug: row.slug, name: row.name, repoUrl: row.repo_url, createdAt: row.created_at, role };
+}
+
+/** A project as a read token sees it: its own project only, with a stakeholder's permissions. */
+async function readTokenAccess(
+  db: Queryable,
+  token: NonNullable<SessionUser['readToken']>,
+  slug: string,
+  permission: Permission,
+): Promise<ProjectAccess> {
+  const { rows } = await db.query('SELECT id, slug, name, repo_url, created_at FROM projects WHERE slug = $1', [slug]);
+  const row = rows[0];
+  if (!row) throw notFound('No such project.');
+  if (row.id !== token.projectId) throw forbidden('This read token belongs to another project.');
+  if (!allowed(READ_TOKEN_ROLE, false, permission)) throw forbidden();
+  return {
+    id: row.id,
+    slug: row.slug,
+    name: row.name,
+    repoUrl: row.repo_url,
+    createdAt: row.created_at,
+    role: READ_TOKEN_ROLE,
+  };
 }
 
 /** What a user with a temporary password may still do: read who they are, change it, sign out. */
@@ -123,6 +158,11 @@ export function requireUser(c: Ctx): SessionUser {
   const user = c.get('user');
   if (!user) throw unauthorized();
   const method = c.req.method;
+  if (user.readToken) {
+    // No cookie, so no CSRF to check; and nothing but reading, whatever a route would otherwise let a stakeholder do.
+    if (method !== 'GET' && method !== 'HEAD') throw forbidden('A read token can only make GET requests.');
+    return user;
+  }
   if (method !== 'GET' && method !== 'HEAD') {
     const header = c.req.header('x-vgate-csrf') ?? '';
     if (!safeEqual(header, user.csrfToken))
@@ -176,6 +216,65 @@ export function sessionMiddleware(deps: Deps): MiddlewareHandler<AppEnv> {
           sessionLabel: sessionLabel(row.token_hash),
         });
     }
+    await next();
+  };
+}
+
+const READ_TOKEN_RE = /^vgr_[A-Za-z0-9_-]{43}$/;
+const PROJECT_PATH = /^\/api\/v1\/projects\/([^/]+)(?:\/|$)/;
+/** Runs and jobs are addressed by id; which project they belong to is checked by the route (projectAccess). */
+const OBJECT_PATH = /^\/api\/v1\/(?:runs|jobs)\/[0-9a-fA-F-]{36}(?:\/files\/[0-9a-f]{64})?$/;
+
+/**
+ * `Authorization: Bearer vgr_...` (docs/stages.md, "Read tokens"). The token acts as a read-only stakeholder of its one
+ * project: a GET of that project's endpoints (or of a run or job, which its project is then checked for) and nothing
+ * else (403); an unknown, expired or revoked token is a 401. It replaces any session cookie on the request, so it can
+ * only ever narrow what the request may do. Other Authorization headers are not ours and are ignored.
+ */
+export function readTokenMiddleware(deps: Deps): MiddlewareHandler<AppEnv> {
+  return async (c, next) => {
+    const match = /^Bearer +(vgr_\S*)$/i.exec((c.req.header('authorization') ?? '').trim());
+    if (!match) return next();
+    const token = match[1];
+    const refused = () => unauthorized('The read token is unknown, expired or revoked.');
+    if (!READ_TOKEN_RE.test(token)) throw refused();
+    const hash = sha256Hex(token);
+    const row = (
+      await deps.db.query(
+        `SELECT t.id, t.project_id, t.token_sha256, t.name, t.created_at, p.slug,
+                (t.revoked_at IS NOT NULL OR t.expires_at <= now()) AS dead
+           FROM read_tokens t JOIN projects p ON p.id = t.project_id WHERE t.token_sha256 = $1`,
+        [hash],
+      )
+    ).rows[0];
+    if (!row || !safeEqual(row.token_sha256, hash) || row.dead) throw refused();
+    const method = c.req.method;
+    if (method !== 'GET' && method !== 'HEAD') throw forbidden('A read token can only make GET requests.');
+    const project = PROJECT_PATH.exec(c.req.path);
+    if (project ? project[1] !== row.slug : !OBJECT_PATH.test(c.req.path))
+      throw forbidden('A read token reaches GET endpoints of its own project only.');
+    // At most once a minute: the last use is for people to see, not an access log.
+    await deps.db.query(
+      `UPDATE read_tokens SET last_used_at = now()
+        WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')`,
+      [row.id],
+    );
+    c.set('user', {
+      id: '00000000-0000-0000-0000-000000000000',
+      email: 'read-token@vgate.invalid',
+      name: `read token ${row.name}`,
+      role: 'member',
+      disabled: false,
+      hasPassword: false,
+      mustChangePassword: false,
+      oidcLinked: false,
+      locale: null,
+      createdAt: row.created_at,
+      sessionId: '',
+      csrfToken: '',
+      sessionLabel: '',
+      readToken: { id: row.id, projectId: row.project_id, slug: row.slug },
+    });
     await next();
   };
 }

@@ -5,7 +5,7 @@
  */
 import AxeBuilder from '@axe-core/playwright';
 import { test as base, expect, type Page } from '@playwright/test';
-import { MockApi } from './mock-api.ts';
+import { CSRF, MockApi } from './mock-api.ts';
 
 export const REAL_SERVER = process.env.VGATE_E2E_SERVER;
 
@@ -56,4 +56,28 @@ export async function prefer(page: Page, prefs: { locale?: 'id' | 'en'; theme?: 
     if (p.locale) localStorage.setItem('vgate.locale', p.locale);
     if (p.theme) localStorage.setItem('vgate.theme', p.theme);
   }, prefs);
+}
+
+/**
+ * One API call made from the page with the session's CSRF header, as the dashboard itself would make it: to check
+ * that the server (here the mock, which follows the contract) enforces a rule the interface only explains.
+ */
+export async function apiCall(
+  page: Page,
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+  path: string,
+  json?: unknown,
+): Promise<{ status: number; body: Record<string, unknown> | null }> {
+  return page.evaluate(
+    async ({ method, path, json, csrf }) => {
+      const response = await fetch(`/api/v1${path}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'X-Vgate-CSRF': csrf },
+        body: json === undefined ? undefined : JSON.stringify(json),
+      });
+      const text = await response.text();
+      return { status: response.status, body: text ? (JSON.parse(text) as Record<string, unknown>) : null };
+    },
+    { method, path, json, csrf: CSRF },
+  );
 }

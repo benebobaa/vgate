@@ -292,7 +292,8 @@ and exits (a second signal exits at once).
 
 In a container: the allowlist above (Sandbox). With `--unsafe-worktree`: the runner's environment minus the judge's
 secrets (`withoutJudgeSecrets`: `VGATE_SIGNING_*`, `VGATE_RUNNER_KEY*`, `VGATE_ENROLL_TOKEN`, `VGATE_OIDC_*`,
-`VGATE_FACTORY_TOKEN`, `VGATE_WEBHOOK_SECRET*`, `VGATE_ALLOW_AUTONOMY`) and minus the coordinator's tokens
+`VGATE_FACTORY_TOKEN`, `VGATE_WEBHOOK_SECRET*`, `VGATE_ALLOW_AUTONOMY`, `VGATE_READ_TOKEN`, `VGATE_ID_TOKEN`,
+`ACTIONS_ID_TOKEN_REQUEST_TOKEN`) and minus the coordinator's tokens
 (`GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `CI_JOB_TOKEN`, `AWS_*`, `GCP_*`, `GOOGLE_APPLICATION_CREDENTIALS`,
 `SLACK_*`, `LINEAR_*`, `JIRA_*`, `SENTRY_*`, `STRIPE_*`, `*_WEBHOOK_SECRET`, `*_ADMIN_TOKEN`, `*_BOT_TOKEN`); everything
 else passes through. Either way the agent gets `VGATE_AGENT_JOB=<job id>` and `CI=1`, and finds its model key as the

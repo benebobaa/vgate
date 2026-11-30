@@ -144,6 +144,9 @@ function Sidebar({ me, onNavigate }: { me: Me; onNavigate?: () => void }) {
               <Item to={`/p/${slug}/changes`} icon="pr">
                 {t.nav.changes}
               </Item>
+              <Item to={`/p/${slug}/releases`} icon="layers">
+                {t.nav.releases}
+              </Item>
               <Item to={`/p/${slug}/runs`} icon="list">
                 {t.nav.runs}
               </Item>
@@ -179,6 +182,21 @@ function Sidebar({ me, onNavigate }: { me: Me; onNavigate?: () => void }) {
                   {can.manageRunners(manage) && (
                     <Item to={`/p/${slug}/settings/integrations`} icon="external">
                       {t.nav.integrations}
+                    </Item>
+                  )}
+                  {can.manageStages(manage) && (
+                    <Item to={`/p/${slug}/settings/stages`} icon="layers">
+                      {t.nav.stages}
+                    </Item>
+                  )}
+                  {can.manageCi(manage) && (
+                    <Item to={`/p/${slug}/settings/ci`} icon="terminal">
+                      {t.nav.ciIdentities}
+                    </Item>
+                  )}
+                  {can.manageReadTokens(manage) && (
+                    <Item to={`/p/${slug}/settings/tokens`} icon="key">
+                      {t.nav.readTokens}
                     </Item>
                   )}
                   {can.manageNotifications(manage) && (

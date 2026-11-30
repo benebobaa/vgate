@@ -62,10 +62,17 @@ export interface Config {
   agentAuditIntervalMs: number;
   /** How long a runner's claim on a job lasts without a heartbeat, in seconds (runners on slow CI may need longer). */
   agentLeaseSeconds: number;
+  /** The OIDC issuers whose CI job tokens may be exchanged for a runner credential (https only; docs/stages.md). */
+  ciOidcIssuers: string[];
+  /** The `aud` a CI job token must carry (VGATE_CI_OIDC_AUDIENCE; default the public URL). */
+  ciOidcAudience: string;
   version: string;
 }
 
 export class ConfigError extends Error {}
+
+/** Issuers whose job tokens are accepted unless VGATE_CI_OIDC_ISSUERS says otherwise. */
+export const DEFAULT_CI_OIDC_ISSUERS = 'https://token.actions.githubusercontent.com,https://gitlab.com';
 
 /** The longest deadline a delivery may have: it bounds the outbox lease (notify.ts outboxLeaseSeconds). */
 export const MAX_DELIVERY_TIMEOUT_MS = 60_000;
@@ -77,6 +84,21 @@ function int(env: NodeJS.ProcessEnv, name: string, fallback: number, min = 1, ma
   if (!Number.isInteger(value) || value < min) throw new ConfigError(`${name} must be an integer >= ${min}`);
   if (value > max) throw new ConfigError(`${name} must be at most ${max}`);
   return value;
+}
+
+/** One entry of VGATE_CI_OIDC_ISSUERS: an https URL with no credentials, query or fragment (exactly the token's `iss`). */
+function ciIssuer(entry: string): string {
+  let url: URL;
+  try {
+    url = new URL(entry);
+  } catch {
+    throw new ConfigError(`VGATE_CI_OIDC_ISSUERS: ${entry} is not an https URL`);
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash)
+    throw new ConfigError(
+      `VGATE_CI_OIDC_ISSUERS: ${entry} must be an https URL without credentials, query or fragment`,
+    );
+  return entry;
 }
 
 function flag(env: NodeJS.ProcessEnv, name: string): boolean {
@@ -159,6 +181,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new ConfigError('VGATE_GITHUB_API_URL must be an http(s) URL');
   }
 
+  const ciOidcIssuers = [
+    ...new Set(
+      (env.VGATE_CI_OIDC_ISSUERS || DEFAULT_CI_OIDC_ISSUERS)
+        .split(',')
+        .map((entry) => entry.trim().replace(/\/+$/, ''))
+        .filter(Boolean)
+        .map(ciIssuer),
+    ),
+  ];
+  const ciOidcAudience = (env.VGATE_CI_OIDC_AUDIENCE || '').trim() || publicUrl.toString().replace(/\/+$/, '');
+
   return {
     port,
     secretKey,
@@ -185,6 +218,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     gcIntervalMs: int(env, 'VGATE_GC_INTERVAL_MS', 15 * 60 * 1000),
     agentAuditIntervalMs: int(env, 'VGATE_AGENT_AUDIT_INTERVAL_MS', 60 * 60 * 1000),
     agentLeaseSeconds: int(env, 'VGATE_AGENT_LEASE_SECONDS', 120, 30, 3600),
+    ciOidcIssuers,
+    ciOidcAudience,
     version: env.VGATE_VERSION || process.env.npm_package_version || '0.1.1',
   };
 }

@@ -1,4 +1,4 @@
-import { RUN_IDS } from './support/fixtures.ts';
+import { CI_RUN_ID, RUN_IDS } from './support/fixtures.ts';
 import { expect, prefer, test } from './support/test.ts';
 
 const url = (id: string) => `/p/toko-kopi/runs/${id}`;
@@ -160,4 +160,33 @@ test('links the server and the CLI build (/projects/<slug>/runs/<id>) open the r
   await page.goto(`/projects/toko-kopi/runs/${RUN_IDS.storefront}?tab=evidence`);
   await expect(page).toHaveURL(new RegExp(`/p/toko-kopi/runs/${RUN_IDS.storefront}\\?tab=evidence$`));
   await expect(page.getByRole('heading', { name: 'gate storefront/uat', level: 1 })).toBeVisible();
+});
+
+test('a run pushed with a CI credential shows the identity and the OIDC claims of the job', async ({ page, api }) => {
+  api.signInAs('budi@tokokopi.example');
+  await page.goto(url(CI_RUN_ID));
+  await expect(page.getByRole('heading', { name: 'gate orders/sit', level: 1 })).toBeVisible();
+  await expect(
+    page.locator('.run-head__origin').getByText('Pushed by CI identity orders deploy pipeline'),
+  ).toBeVisible();
+  // The signed runner line stays (the credential is a signed runner underneath), the claims are text, never links.
+  const claims = page.getByRole('region', { name: 'Pushed from CI' });
+  await expect(claims).toContainText('orders deploy pipeline');
+  await expect(claims).toContainText('tokokopi/orders');
+  await expect(claims).toContainText('refs/heads/main');
+  await expect(claims).toContainText('tokokopi/orders/.github/workflows/deploy.yml@refs/heads/main');
+  await expect(claims).toContainText('48210377');
+  await expect(claims).toContainText('dewi-lestari');
+  await expect(claims.locator('a')).toHaveCount(0);
+  // A run from an ordinary runner has no such panel.
+  await page.goto(url(RUN_IDS.storefront));
+  await expect(page.getByRole('region', { name: 'Pushed from CI' })).toHaveCount(0);
+});
+
+test('a CI run reads in Bahasa Indonesia', async ({ page, api }) => {
+  api.signInAs('budi@tokokopi.example');
+  await prefer(page, { locale: 'id' });
+  await page.goto(url(CI_RUN_ID));
+  await expect(page.getByRole('region', { name: 'Dikirim dari CI' })).toContainText('Identitas CI');
+  await expect(page.getByText('Dikirim oleh identitas CI orders deploy pipeline')).toBeVisible();
 });

@@ -1,4 +1,4 @@
-import { AGENT_RUN_IDS, JOB_IDS, RUN_IDS } from './support/fixtures.ts';
+import { AGENT_RUN_IDS, CI_RUN_ID, JOB_IDS, RUN_IDS } from './support/fixtures.ts';
 import { expectAccessible, prefer, test } from './support/test.ts';
 
 const screens = [
@@ -29,6 +29,16 @@ const screens = [
   { name: 'agent settings', path: '/p/toko-kopi/settings/agents', ready: '.stop-switch' },
   { name: 'run verification', path: `/p/toko-kopi/runs/${AGENT_RUN_IDS.verification}`, ready: '.verification-table' },
   { name: 'run reproduction', path: `/p/toko-kopi/runs/${AGENT_RUN_IDS.reproduction}`, ready: '.doc' },
+  { name: 'run pushed by CI', path: `/p/toko-kopi/runs/${CI_RUN_ID}`, ready: '.ci-origin' },
+  { name: 'releases', path: '/p/toko-kopi/releases', ready: '.release-list' },
+  { name: 'release waiting', path: '/p/toko-kopi/releases/1.4.0', ready: '.stage-card' },
+  { name: 'release eligible', path: '/p/toko-kopi/releases/1.4.2', ready: '.stage-card' },
+  { name: 'release blocked', path: '/p/toko-kopi/releases/1.4.1', ready: '.stage-card' },
+  { name: 'release pending', path: '/p/toko-kopi/releases/1.5.0-rc2', ready: '.stage-card' },
+  { name: 'release promoted', path: '/p/toko-kopi/releases/1.3.2', ready: '.stage-card' },
+  { name: 'stage ladder settings', path: '/p/toko-kopi/settings/stages', ready: '.stage-editor' },
+  { name: 'CI identities', path: '/p/toko-kopi/settings/ci', ready: 'table' },
+  { name: 'read tokens', path: '/p/toko-kopi/settings/tokens', ready: 'table' },
 ];
 
 for (const theme of ['light', 'dark'] as const) {
@@ -48,6 +58,76 @@ for (const theme of ['light', 'dark'] as const) {
         await expectAccessible(page);
       });
     }
+    test('the stage ladder editor with problems, and a stage to sign off', async ({ page, api }) => {
+      api.signInAs('rina@tokokopi.example');
+      await prefer(page, { theme, locale: 'id' });
+      await page.goto('/p/toko-kopi/settings/stages');
+      await page.locator('.stage-editor').waitFor();
+      await page.getByRole('button', { name: 'Tambah tahap' }).click();
+      await page.getByRole('button', { name: 'Simpan tangga' }).click();
+      await page.getByText('Beri nama pada tahap ini.').waitFor();
+      await expectAccessible(page);
+      api.signInAs('budi@tokokopi.example');
+      await page.goto('/p/toko-kopi/releases/1.4.0');
+      await page.getByRole('radio', { name: 'Tolak' }).click();
+      await page.getByRole('button', { name: 'Tolak rilis ini' }).click();
+      await page.getByText('Tulis apa yang harus diubah sebelum menolak.').waitFor();
+      await expectAccessible(page);
+    });
+
+    test('the promote dialog, with and without the server refusing', async ({ page, api }) => {
+      api.signInAs('dewi@tokokopi.example');
+      await prefer(page, { theme, locale: 'id' });
+      await page.goto('/p/toko-kopi/releases/1.4.2');
+      await page.getByRole('button', { name: 'Promosikan ke uat' }).click();
+      await page.locator('dialog[open]').waitFor();
+      await expectAccessible(page);
+      api.releases
+        .find((r) => r.version === '1.4.2')
+        ?.signOffs.push({
+          id: 'a1000000-0000-4000-8000-000000000002',
+          stage: 'sit',
+          user: 'Dewi Lestari',
+          role: 'qa_lead',
+          decision: 'reject',
+          comment: 'Bug baru.',
+          at: new Date(Date.now() + 5000).toISOString(),
+        });
+      await page.locator('dialog[open]').getByRole('button', { name: 'Promosikan', exact: true }).click();
+      await page.locator('dialog[open] .notice').waitFor();
+      await expectAccessible(page);
+    });
+
+    test('the CI identity form, the new token form and a token shown once', async ({ page, api }) => {
+      api.signInAs('rina@tokokopi.example');
+      await prefer(page, { theme, locale: 'id' });
+      await page.goto('/p/toko-kopi/settings/ci');
+      await page.getByRole('button', { name: 'Identitas CI baru' }).first().click();
+      await page.getByRole('button', { name: 'Daftarkan identitas' }).click();
+      await page.locator('dialog[open] .field--error').first().waitFor();
+      await expectAccessible(page);
+      await page.goto('/p/toko-kopi/settings/tokens');
+      await page.getByRole('button', { name: 'Token baca baru' }).first().click();
+      await page.getByRole('dialog', { name: 'Buat token baca' }).getByLabel('Nama').fill('skrip cek');
+      await page.getByRole('button', { name: 'Buat token' }).click();
+      await page.getByRole('dialog', { name: 'Token baca' }).locator('.copy__value').waitFor();
+      await expectAccessible(page);
+      await page.getByRole('button', { name: 'Selesai' }).click();
+      await page.getByRole('button', { name: 'Cabut skrip cek' }).click();
+      await page.locator('dialog[open]').waitFor();
+      await expectAccessible(page);
+    });
+
+    test('non-admins on the settings pages read a notice', async ({ page, api }) => {
+      api.signInAs('dewi@tokokopi.example');
+      await prefer(page, { theme, locale: 'id' });
+      for (const path of ['ci', 'tokens', 'stages']) {
+        await page.goto(`/p/toko-kopi/settings/${path}`);
+        await page.locator('.notice').first().waitFor();
+        await expectAccessible(page);
+      }
+    });
+
     test('agent settings while stopped, and the stop dialog', async ({ page, api }) => {
       api.signInAs('rina@tokokopi.example');
       if (api.agentPolicy)

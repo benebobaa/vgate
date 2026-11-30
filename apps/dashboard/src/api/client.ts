@@ -11,14 +11,17 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
   readonly details: string[];
+  /** Why a promotion was refused (409 `PromotionRefusal`): one sentence per unmet condition. */
+  readonly reasons: string[];
   /** From a Retry-After header, when the server sent one. */
   retryAfterMs?: number;
-  constructor(status: number, body: Partial<ApiErrorBody> | null) {
+  constructor(status: number, body: (Partial<ApiErrorBody> & { reasons?: string[] }) | null) {
     super(body?.message ?? `The server answered ${status}.`);
     this.name = 'ApiError';
     this.status = status;
     this.code = body?.error ?? (status === 0 ? 'network' : 'unknown');
     this.details = body?.details ?? [];
+    this.reasons = Array.isArray(body?.reasons) ? body.reasons.filter((r) => typeof r === 'string') : [];
   }
 }
 
@@ -88,7 +91,8 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
       // not JSON (a proxy's error page): the status alone describes the failure
     }
   }
-  if (!response.ok) throw new ApiError(response.status, parsed as Partial<ApiErrorBody> | null);
+  if (!response.ok)
+    throw new ApiError(response.status, parsed as (Partial<ApiErrorBody> & { reasons?: string[] }) | null);
   return parsed as T;
 }
 

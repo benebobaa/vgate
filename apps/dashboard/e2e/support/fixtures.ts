@@ -5,8 +5,16 @@
  */
 import { createHash } from 'node:crypto';
 import type {
+  Actor,
   AgentPolicy,
+  BuildRef,
+  CiIdentity,
   Job,
+  ReadToken,
+  ReleaseServiceStatus,
+  ReleaseSignOff,
+  Stage,
+  StageLadder,
   Approval,
   Incident,
   Kpis,
@@ -1327,6 +1335,272 @@ export function jobsFixture(): Job[] {
       },
       error: null,
     },
+  ];
+}
+
+// ------------------------------------------------------------------------------------------------- stages (docs/stages.md)
+
+export const STAGES: Stage[] = [
+  { name: 'sit', signOff: { required: 1, roles: ['qa_lead', 'admin'] } },
+  { name: 'uat', signOff: { required: 1, roles: ['stakeholder'] } },
+  { name: 'production', signOff: { required: 2, roles: ['qa_lead', 'admin'] } },
+];
+
+export const STAGE_LADDER: StageLadder = { stages: STAGES, updatedAt: days(30), updatedBy: 'Rina Wijaya' };
+
+/** The issuers the mocked server trusts (VGATE_CI_OIDC_ISSUERS defaults). */
+export const CI_ISSUERS = ['https://token.actions.githubusercontent.com', 'https://gitlab.com'];
+
+export const CI_IDENTITY_ID = 'c1000000-0000-4000-8000-000000000001';
+export const CI_RUN_ID = '7a1e0c00-0000-4000-8000-0000000000c1';
+
+export const CI_IDENTITIES: CiIdentity[] = [
+  {
+    id: CI_IDENTITY_ID,
+    name: 'orders deploy pipeline',
+    issuer: 'https://token.actions.githubusercontent.com',
+    claims: {
+      repository: 'tokokopi/orders',
+      ref: 'refs/heads/main',
+      workflowRef: 'tokokopi/orders/.github/workflows/deploy.yml@refs/heads/main',
+    },
+    pushStages: ['sit', 'uat'],
+    canCreateReleases: true,
+    canPromote: ['uat'],
+    createdAt: days(20),
+    createdBy: 'Rina Wijaya',
+    lastExchangedAt: minutes(25),
+  },
+];
+
+export const READ_TOKEN_IDS = {
+  active: 'e1000000-0000-4000-8000-000000000001',
+  revoked: 'e1000000-0000-4000-8000-000000000002',
+};
+
+export function readTokensFixture(): ReadToken[] {
+  return [
+    {
+      id: READ_TOKEN_IDS.active,
+      name: 'deploy pipeline',
+      createdBy: 'Rina Wijaya',
+      createdAt: days(10),
+      expiresAt: new Date(Date.now() + 80 * 24 * 3_600_000).toISOString(),
+      lastUsedAt: minutes(90),
+      revokedAt: null,
+    },
+    {
+      id: READ_TOKEN_IDS.revoked,
+      name: 'old dashboard script',
+      createdBy: 'Rina Wijaya',
+      createdAt: days(60),
+      expiresAt: new Date(Date.now() + 30 * 24 * 3_600_000).toISOString(),
+      lastUsedAt: days(40),
+      revokedAt: days(35),
+    },
+  ];
+}
+
+/** What the mock stores of a release: the raw evidence the ladder status is computed from (support/releases.ts). */
+export interface ReleaseRecord {
+  id: string;
+  version: string;
+  commitSha: string;
+  changeId: string | null;
+  builds: BuildRef[];
+  createdAt: string;
+  createdBy: Actor;
+  /** Promotions to stages after the first, in the order recorded. */
+  promotions: Array<{ id: string; stage: string; at: string; by: Actor; runIds: string[]; signOffIds: string[] }>;
+  /** The shared decision rule's answer per stage and service: the mock's stand-in for the decision runs. */
+  evidence: Record<string, Record<string, Pick<ReleaseServiceStatus, 'state' | 'lastRunId' | 'reason'>>>;
+  /** Every sign-off ever recorded, oldest first. Only each person's latest counts. */
+  signOffs: ReleaseSignOff[];
+}
+
+const digestOf = (service: string, version: string) =>
+  `sha256:${createHash('sha256').update(`${service}@${version}`).digest('hex')}`;
+
+function release(
+  n: number,
+  version: string,
+  ageMinutes: number,
+  createdBy: Actor,
+  rest: Partial<ReleaseRecord> = {},
+): ReleaseRecord {
+  return {
+    id: `d1000000-0000-4000-8000-${String(n).padStart(12, '0')}`,
+    version,
+    commitSha: createHash('sha1').update(version).digest('hex'),
+    changeId: n % 2 ? `pr-${300 + n}` : null,
+    builds: [
+      { service: 'orders', digest: digestOf('orders', version) },
+      { service: 'payments', digest: digestOf('payments', version) },
+    ],
+    createdAt: minutes(ageMinutes),
+    createdBy,
+    promotions: [],
+    evidence: {},
+    signOffs: [],
+    ...rest,
+  };
+}
+
+const ok = (runId: string | null, reason = 'Every decision on this build is clear') => ({
+  state: 'success' as const,
+  lastRunId: runId,
+  reason,
+});
+const failed = (runId: string | null, reason: string) => ({ state: 'failure' as const, lastRunId: runId, reason });
+const pending = (reason: string) => ({ state: 'pending' as const, lastRunId: null, reason });
+
+const CI_ACTOR: Actor = { type: 'ci', name: 'orders deploy pipeline' };
+const signOff = (
+  n: number,
+  stage: string,
+  user: User,
+  decision: 'approve' | 'reject',
+  ageMinutes: number,
+  comment: string | null = null,
+): ReleaseSignOff => ({
+  id: `f1000000-0000-4000-8000-${String(n).padStart(12, '0')}`,
+  stage,
+  user: user.name,
+  role: MEMBERS.find((m) => m.user.id === user.id)?.role === 'qa_lead' ? 'qa_lead' : 'admin',
+  decision,
+  comment,
+  at: minutes(ageMinutes),
+});
+
+/** Newest first, as the list shows them: one release in each situation the ladder can be in. */
+export function releasesFixture(): ReleaseRecord[] {
+  return [
+    // sit promoted; payments has no decision yet: waiting at uat
+    release(6, '1.5.0-rc2', 20, CI_ACTOR, {
+      evidence: {
+        sit: {
+          orders: ok(RUN_IDS.pr330orders),
+          payments: pending('No decision run on this build at sit yet'),
+        },
+      },
+    }),
+    // a failed decision on orders: blocked at uat
+    release(
+      5,
+      '1.5.0-rc1',
+      180,
+      { type: 'runner', name: 'ci-linux-1' },
+      {
+        evidence: {
+          sit: {
+            orders: failed(
+              RUN_IDS.decision,
+              'The latest decision for orders at sit failed: the guard found a weakened test',
+            ),
+            payments: ok(RUN_IDS.pr330payments),
+          },
+        },
+      },
+    ),
+    // everything clear and signed off at sit: eligible for uat
+    release(4, '1.4.2', 360, CI_ACTOR, {
+      evidence: { sit: { orders: ok(CI_RUN_ID), payments: ok(RUN_IDS.pr330payments) } },
+      signOffs: [signOff(1, 'sit', DEWI, 'approve', 300, 'Smoke and the refund path look right.')],
+    }),
+    // a QA lead rejected it at sit: blocked at uat until she approves again
+    release(3, '1.4.1', 24 * 60, CI_ACTOR, {
+      evidence: { sit: { orders: ok(CI_RUN_ID), payments: ok(RUN_IDS.pr330payments) } },
+      signOffs: [signOff(2, 'sit', DEWI, 'reject', 1300, 'The refund total is wrong on the receipt.')],
+    }),
+    // on uat; the stakeholder has not signed off there: waiting at production
+    release(2, '1.4.0', 2 * 24 * 60, CI_ACTOR, {
+      evidence: {
+        sit: { orders: ok(CI_RUN_ID), payments: ok(RUN_IDS.pr330payments) },
+        uat: { orders: ok(RUN_IDS.pr330orders), payments: ok(RUN_IDS.pr330payments) },
+      },
+      signOffs: [signOff(3, 'sit', DEWI, 'approve', 2800)],
+      promotions: [
+        {
+          id: 'b1000000-0000-4000-8000-000000000001',
+          stage: 'uat',
+          at: minutes(2700),
+          by: { type: 'user', name: 'Dewi Lestari' },
+          runIds: [CI_RUN_ID, RUN_IDS.pr330payments],
+          signOffIds: ['f1000000-0000-4000-8000-000000000003'],
+        },
+      ],
+    }),
+    // all the way up
+    release(1, '1.3.2', 9 * 24 * 60, CI_ACTOR, {
+      evidence: {
+        sit: { orders: ok(CI_RUN_ID), payments: ok(RUN_IDS.pr330payments) },
+        uat: { orders: ok(RUN_IDS.pr330orders), payments: ok(RUN_IDS.pr330payments) },
+        production: { orders: ok(RUN_IDS.pr330orders), payments: ok(RUN_IDS.pr330payments) },
+      },
+      signOffs: [
+        signOff(4, 'sit', DEWI, 'approve', 12900),
+        signOff(5, 'production', DEWI, 'approve', 12000),
+        signOff(6, 'production', RINA, 'approve', 11900, 'Go.'),
+      ],
+      promotions: [
+        {
+          id: 'b1000000-0000-4000-8000-000000000002',
+          stage: 'uat',
+          at: minutes(12800),
+          by: { type: 'user', name: 'Dewi Lestari' },
+          runIds: [],
+          signOffIds: [],
+        },
+        {
+          id: 'b1000000-0000-4000-8000-000000000003',
+          stage: 'production',
+          at: minutes(11800),
+          by: { type: 'user', name: 'Rina Wijaya' },
+          runIds: [],
+          signOffIds: [],
+        },
+      ],
+    }),
+  ];
+}
+
+/** A run pushed with a CI credential: its origin names the identity and the OIDC claims of the job. */
+export function ciRuns(): RunDetail[] {
+  return [
+    detail(
+      summary({
+        id: CI_RUN_ID,
+        title: 'gate orders/sit',
+        service: 'orders',
+        stage: 'sit',
+        kind: 'gate',
+        outcome: 'passed',
+        verdict: 'pass',
+        summary: '31 of 31 tests passed.',
+        commit: { sha: SHA_A, branch: 'main', dirty: false },
+        pullRequest: null,
+        change: null,
+        receivedAt: minutes(400),
+        startedAt: minutes(410),
+        origin: {
+          type: 'ci',
+          runner: 'ci:orders deploy pipeline',
+          runnerRevoked: false,
+          ci: {
+            identity: { id: CI_IDENTITY_ID, name: 'orders deploy pipeline' },
+            claims: {
+              repository: 'tokokopi/orders',
+              ref: 'refs/heads/main',
+              sha: SHA_A,
+              workflow: 'tokokopi/orders/.github/workflows/deploy.yml@refs/heads/main',
+              runId: '48210377',
+              actor: 'dewi-lestari',
+            },
+          },
+        },
+      }),
+      { files: [], build: { digest: digestOf('orders', '1.4.2') } },
+    ),
   ];
 }
 

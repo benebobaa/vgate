@@ -1,7 +1,7 @@
 /** The HTTP application: middleware, the API under /api/v1, health checks and the dashboard. */
 import { randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
-import { sessionMiddleware } from './auth.ts';
+import { readTokenMiddleware, sessionMiddleware } from './auth.ts';
 import { isUniqueViolation, migrationsCurrent } from './db.ts';
 import { HttpError } from './errors.ts';
 import type { AppEnv, Deps } from './http.ts';
@@ -10,10 +10,12 @@ import { agentRoutes } from './routes/agents.ts';
 import { authRoutes } from './routes/auth.ts';
 import { bundleRoutes } from './routes/bundles.ts';
 import { changeRoutes } from './routes/changes.ts';
+import { ciRoutes } from './routes/ci.ts';
 import { notificationRoutes } from './routes/notifications.ts';
 import { projectRoutes } from './routes/projects.ts';
 import { runRoutes } from './routes/runs.ts';
 import { runnerRoutes } from './routes/runners.ts';
+import { stageRoutes } from './routes/stages.ts';
 import { statsAndAuditRoutes } from './routes/stats.ts';
 import { userRoutes } from './routes/users.ts';
 import { dashboardHandler } from './static.ts';
@@ -100,6 +102,7 @@ export function createApp(deps: Deps): Hono<AppEnv> {
 
   const api = new Hono<AppEnv>();
   api.use('*', sessionMiddleware(deps));
+  api.use('*', readTokenMiddleware(deps));
   authRoutes(api, deps);
   userRoutes(api, deps);
   projectRoutes(api, deps);
@@ -110,6 +113,8 @@ export function createApp(deps: Deps): Hono<AppEnv> {
   statsAndAuditRoutes(api, deps);
   changeRoutes(api, deps);
   agentRoutes(api, deps);
+  stageRoutes(api, deps);
+  ciRoutes(api, deps);
   api.all('*', (c) => c.json({ error: 'not_found', message: 'No such endpoint.' }, 404));
   app.route('/api/v1', api);
   app.all('/api/*', (c) => c.json({ error: 'not_found', message: 'No such endpoint.' }, 404));

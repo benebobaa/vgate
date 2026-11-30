@@ -45,6 +45,11 @@ describe('dictionaries', () => {
     expect(id.origin.manualLong).toBe('Hasil manual — belum terverifikasi');
     expect(id.agentSettings.stop).toBe('Hentikan semua pekerjaan agen');
     expect(id.agents.evidenceBacked).toBe('Didukung bukti');
+    expect(id.nav.releases).toBe('Rilis');
+    expect(id.releases.state.promoted).toBe('Sudah dipromosikan');
+    expect(id.releases.state['not-reached']).toBe('Belum tercapai');
+    expect(id.readTokens.shownOnce).toContain('hanya ditampilkan sekali');
+    expect(id.stages.title).toBe('Tangga tahap');
   });
 });
 

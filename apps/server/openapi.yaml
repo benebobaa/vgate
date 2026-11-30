@@ -483,8 +483,15 @@ paths:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/ClaimRequest' } } }
       responses:
-        '200': { description: a job, content: { application/json: { schema: { $ref: '#/components/schemas/ClaimedJob' } } } }
-        '204': { description: nothing to do (or stopped, disabled, over the daily cap with in-flight reservations, or excluded by separation of powers) }
+        '200':
+          { description: a job, content: { application/json: { schema: { $ref: '#/components/schemas/ClaimedJob' } } } }
+        '204':
+          {
+            description: nothing to do (or stopped,
+            disabled,
+            over the daily cap with in-flight reservations,
+            or excluded by separation of powers),
+          }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
   /runners/jobs/{jobId}/heartbeat:
@@ -503,7 +510,17 @@ paths:
       security: []
       requestBody:
         required: true
-        content: { application/json: { schema: { type: object, properties: { costUsd: { type: number, minimum: 0 }, note: { type: string, maxLength: 500 } } } } }
+        content:
+          {
+            application/json:
+              {
+                schema:
+                  {
+                    type: object,
+                    properties: { costUsd: { type: number, minimum: 0 }, note: { type: string, maxLength: 500 } },
+                  },
+              },
+          }
       responses:
         '200':
           description: continue or stop
@@ -513,7 +530,14 @@ paths:
                 type: object
                 required: [continue, leaseSeconds]
                 properties:
-                  continue: { type: boolean, description: false once the job's dollar or time budget or the day's cap is spent, or the job may not go on (cancelled, lease expired, agent work disabled or stopped) }
+                  continue:
+                    {
+                      type: boolean,
+                      description: false once the job's dollar or time budget or the day's cap is spent,
+                      or the job may not go on (cancelled,
+                      lease expired,
+                      agent work disabled or stopped),
+                    }
                   reason: { type: string }
                   leaseSeconds: { type: integer }
         '400': { $ref: '#/components/responses/Error' }
@@ -534,7 +558,8 @@ paths:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/JobFinish' } } }
       responses:
-        '200': { description: recorded, content: { application/json: { schema: { $ref: '#/components/schemas/Job' } } } }
+        '200':
+          { description: recorded, content: { application/json: { schema: { $ref: '#/components/schemas/Job' } } } }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
@@ -606,7 +631,13 @@ paths:
         A new bundle must fit the project's storage quota (413) and its runner's limit of pending bundles (429).
       security: []
       parameters:
-        - { name: X-Vgate-Runner, in: header, required: true, schema: { type: string, maxLength: 200 }, description: the runner's key id (from enrolment) }
+        - {
+            name: X-Vgate-Runner,
+            in: header,
+            required: true,
+            schema: { type: string, maxLength: 200 },
+            description: the runner's key id (from enrolment),
+          }
         - {
             name: X-Vgate-Date,
             in: header,
@@ -904,7 +935,12 @@ paths:
       tags: [audit]
       summary: Recompute the whole hash chain (instance admin), optionally against an exported head
       parameters:
-        - { name: seq, in: query, schema: { type: integer, minimum: 0 }, description: an exported head's seq (with hash) }
+        - {
+            name: seq,
+            in: query,
+            schema: { type: integer, minimum: 0 },
+            description: an exported head's seq (with hash),
+          }
         - { name: hash, in: query, schema: { type: string, pattern: '^[0-9a-f]{64}$' }, description: that head's hash }
       responses:
         '200':
@@ -952,7 +988,11 @@ paths:
         - { $ref: '#/components/parameters/Cursor' }
         - { $ref: '#/components/parameters/Limit' }
       responses:
-        '200': { description: changes, content: { application/json: { schema: { $ref: '#/components/schemas/ChangePage' } } } }
+        '200':
+          {
+            description: changes,
+            content: { application/json: { schema: { $ref: '#/components/schemas/ChangePage' } } },
+          }
         '400': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
   /projects/{slug}/changes/{changeId}:
@@ -961,7 +1001,11 @@ paths:
       tags: [changes]
       summary: One change with all its runs, oldest first (each run's latest sign-off is its `approval`), and the incidents linked to it
       responses:
-        '200': { description: the change, content: { application/json: { schema: { $ref: '#/components/schemas/ChangeDetail' } } } }
+        '200':
+          {
+            description: the change,
+            content: { application/json: { schema: { $ref: '#/components/schemas/ChangeDetail' } } },
+          }
         '404': { $ref: '#/components/responses/Error' }
   /projects/{slug}/kpis:
     parameters: [{ $ref: '#/components/parameters/Slug' }]
@@ -986,7 +1030,11 @@ paths:
       summary: Escaped defects (bugs found after a change shipped), newest first
       parameters: [{ $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }]
       responses:
-        '200': { description: incidents, content: { application/json: { schema: { $ref: '#/components/schemas/IncidentPage' } } } }
+        '200':
+          {
+            description: incidents,
+            content: { application/json: { schema: { $ref: '#/components/schemas/IncidentPage' } } },
+          }
         '400': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
     post:
@@ -996,12 +1044,20 @@ paths:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/IncidentInput' } } }
       responses:
-        '201': { description: recorded, content: { application/json: { schema: { $ref: '#/components/schemas/Incident' } } } }
+        '201':
+          {
+            description: recorded,
+            content: { application/json: { schema: { $ref: '#/components/schemas/Incident' } } },
+          }
         '400': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
   /projects/{slug}/incidents/{incidentId}:
-    parameters: [{ $ref: '#/components/parameters/Slug' }, { name: incidentId, in: path, required: true, schema: { type: string, format: uuid } }]
+    parameters:
+      [
+        { $ref: '#/components/parameters/Slug' },
+        { name: incidentId, in: path, required: true, schema: { type: string, format: uuid } },
+      ]
     patch:
       tags: [incidents]
       summary: Update an incident (engineer, qa_lead or admin) - resolve it, or name the regression test that now guards it. Audited.
@@ -1013,15 +1069,22 @@ paths:
               type: object
               properties:
                 status: { type: string, enum: [open, resolved] }
-                regressionTest: { type: [string, 'null'], maxLength: 200, description: 'the test that guards it now, e.g. [INC-3] ...' }
+                regressionTest:
+                  {
+                    type: [string, 'null'],
+                    maxLength: 200,
+                    description: 'the test that guards it now, e.g. [INC-3] ...',
+                  }
                 changeId:
                   {
                     type: [string, 'null'],
                     pattern: '^(pr-[1-9][0-9]{0,9}|mr-[1-9][0-9]{0,9}|branch-[a-z0-9][a-z0-9-]{0,80}-[0-9a-f]{8})$',
-                    description: the change that introduced it, when known,
+                    description: the change that introduced it,
+                    when known,
                   }
       responses:
-        '200': { description: updated, content: { application/json: { schema: { $ref: '#/components/schemas/Incident' } } } }
+        '200':
+          { description: updated, content: { application/json: { schema: { $ref: '#/components/schemas/Incident' } } } }
         '400': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
@@ -1031,7 +1094,11 @@ paths:
       tags: [integrations]
       summary: The project's GitHub sign-off status integration (project admin or qa_lead; the token is never returned)
       responses:
-        '200': { description: integration, content: { application/json: { schema: { $ref: '#/components/schemas/GithubIntegration' } } } }
+        '200':
+          {
+            description: integration,
+            content: { application/json: { schema: { $ref: '#/components/schemas/GithubIntegration' } } },
+          }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
     put:
@@ -1049,7 +1116,11 @@ paths:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/GithubIntegrationInput' } } }
       responses:
-        '200': { description: configured, content: { application/json: { schema: { $ref: '#/components/schemas/GithubIntegration' } } } }
+        '200':
+          {
+            description: configured,
+            content: { application/json: { schema: { $ref: '#/components/schemas/GithubIntegration' } } },
+          }
         '400': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
@@ -1073,7 +1144,8 @@ paths:
         - { $ref: '#/components/parameters/Cursor' }
         - { $ref: '#/components/parameters/Limit' }
       responses:
-        '200': { description: jobs, content: { application/json: { schema: { $ref: '#/components/schemas/JobPage' } } } }
+        '200':
+          { description: jobs, content: { application/json: { schema: { $ref: '#/components/schemas/JobPage' } } } }
         '400': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
     post:
@@ -1102,7 +1174,8 @@ paths:
       tags: [agents]
       summary: Cancel a queued or running job (engineer, qa_lead or admin). A running job stops at its next heartbeat. Audited.
       responses:
-        '200': { description: cancelled, content: { application/json: { schema: { $ref: '#/components/schemas/Job' } } } }
+        '200':
+          { description: cancelled, content: { application/json: { schema: { $ref: '#/components/schemas/Job' } } } }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
@@ -1112,7 +1185,11 @@ paths:
       tags: [agents]
       summary: The project's agent policy, today's spend and the stop switch (members)
       responses:
-        '200': { description: policy, content: { application/json: { schema: { $ref: '#/components/schemas/AgentPolicy' } } } }
+        '200':
+          {
+            description: policy,
+            content: { application/json: { schema: { $ref: '#/components/schemas/AgentPolicy' } } },
+          }
         '404': { $ref: '#/components/responses/Error' }
     put:
       tags: [agents]
@@ -1121,7 +1198,11 @@ paths:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/AgentPolicyInput' } } }
       responses:
-        '200': { description: policy, content: { application/json: { schema: { $ref: '#/components/schemas/AgentPolicy' } } } }
+        '200':
+          {
+            description: policy,
+            content: { application/json: { schema: { $ref: '#/components/schemas/AgentPolicy' } } },
+          }
         '400': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
@@ -1141,7 +1222,11 @@ paths:
                 stopped: { type: boolean }
                 reason: { type: string, minLength: 1, maxLength: 500 }
       responses:
-        '200': { description: policy, content: { application/json: { schema: { $ref: '#/components/schemas/AgentPolicy' } } } }
+        '200':
+          {
+            description: policy,
+            content: { application/json: { schema: { $ref: '#/components/schemas/AgentPolicy' } } },
+          }
         '400': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
@@ -1161,7 +1246,11 @@ paths:
       tags: [stages]
       summary: The project's stage ladder (docs/stages.md), empty when it has none
       responses:
-        '200': { description: the ladder, content: { application/json: { schema: { $ref: '#/components/schemas/StageLadder' } } } }
+        '200':
+          {
+            description: the ladder,
+            content: { application/json: { schema: { $ref: '#/components/schemas/StageLadder' } } },
+          }
         '404': { $ref: '#/components/responses/Error' }
     put:
       tags: [stages]
@@ -1174,7 +1263,11 @@ paths:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/StageLadderInput' } } }
       responses:
-        '200': { description: the new ladder, content: { application/json: { schema: { $ref: '#/components/schemas/StageLadder' } } } }
+        '200':
+          {
+            description: the new ladder,
+            content: { application/json: { schema: { $ref: '#/components/schemas/StageLadder' } } },
+          }
         '400': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
@@ -1187,7 +1280,11 @@ paths:
         - { $ref: '#/components/parameters/Cursor' }
         - { $ref: '#/components/parameters/Limit' }
       responses:
-        '200': { description: releases, content: { application/json: { schema: { $ref: '#/components/schemas/ReleasePage' } } } }
+        '200':
+          {
+            description: releases,
+            content: { application/json: { schema: { $ref: '#/components/schemas/ReleasePage' } } },
+          }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
     post:
@@ -1203,8 +1300,13 @@ paths:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/ReleaseInput' } } }
       responses:
-        '200': { description: the identical release already exists, content: { application/json: { schema: { $ref: '#/components/schemas/Release' } } } }
-        '201': { description: created, content: { application/json: { schema: { $ref: '#/components/schemas/Release' } } } }
+        '200':
+          {
+            description: the identical release already exists,
+            content: { application/json: { schema: { $ref: '#/components/schemas/Release' } } },
+          }
+        '201':
+          { description: created, content: { application/json: { schema: { $ref: '#/components/schemas/Release' } } } }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
@@ -1215,7 +1317,11 @@ paths:
       tags: [releases]
       summary: One release with its ladder status, computed now from the evidence (docs/stages.md)
       responses:
-        '200': { description: the release, content: { application/json: { schema: { $ref: '#/components/schemas/Release' } } } }
+        '200':
+          {
+            description: the release,
+            content: { application/json: { schema: { $ref: '#/components/schemas/Release' } } },
+          }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
   /projects/{slug}/releases/{version}/signoffs:
@@ -1231,7 +1337,11 @@ paths:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/ReleaseSignOffInput' } } }
       responses:
-        '201': { description: recorded, content: { application/json: { schema: { $ref: '#/components/schemas/ReleaseSignOff' } } } }
+        '201':
+          {
+            description: recorded,
+            content: { application/json: { schema: { $ref: '#/components/schemas/ReleaseSignOff' } } },
+          }
         '400': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
@@ -1251,20 +1361,37 @@ paths:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/PromotionInput' } } }
       responses:
-        '200': { description: already promoted to that stage, content: { application/json: { schema: { $ref: '#/components/schemas/Promotion' } } } }
-        '201': { description: promoted, content: { application/json: { schema: { $ref: '#/components/schemas/Promotion' } } } }
+        '200':
+          {
+            description: already promoted to that stage,
+            content: { application/json: { schema: { $ref: '#/components/schemas/Promotion' } } },
+          }
+        '201':
+          {
+            description: promoted,
+            content: { application/json: { schema: { $ref: '#/components/schemas/Promotion' } } },
+          }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
-        '409': { description: not eligible, content: { application/json: { schema: { $ref: '#/components/schemas/PromotionRefusal' } } } }
+        '409':
+          {
+            description: not eligible,
+            content: { application/json: { schema: { $ref: '#/components/schemas/PromotionRefusal' } } },
+          }
   /projects/{slug}/ci-identities:
     parameters: [{ $ref: '#/components/parameters/Slug' }]
     get:
       tags: [ci]
       summary: The project's CI identities (project admin)
       responses:
-        '200': { description: identities, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/CiIdentity' } } } } }
+        '200':
+          {
+            description: identities,
+            content:
+              { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/CiIdentity' } } } },
+          }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
     post:
@@ -1272,12 +1399,18 @@ paths:
       summary: Register a CI identity (project admin). Audited as `ci_identity.created`.
       description: |
         The issuer must be one of the server's `VGATE_CI_OIDC_ISSUERS` (400 otherwise). Claims are matched exactly
-        (no patterns); `repository` is required. `pushStages` and `canPromote` must name stages of the ladder (400).
+        (no patterns); `repository` is required. `canPromote` must name stages of the ladder (400); `pushStages` may name any
+        stage (CI usually pushes `pr` runs, which are rarely on the ladder). The repository's numeric id is pinned at the
+        first successful exchange, and a token without one never matches.
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/CiIdentityInput' } } }
       responses:
-        '201': { description: registered, content: { application/json: { schema: { $ref: '#/components/schemas/CiIdentity' } } } }
+        '201':
+          {
+            description: registered,
+            content: { application/json: { schema: { $ref: '#/components/schemas/CiIdentity' } } },
+          }
         '400': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
@@ -1300,14 +1433,19 @@ paths:
         `iss` in `VGATE_CI_OIDC_ISSUERS`; `aud` equal to `VGATE_CI_OIDC_AUDIENCE` (default the public URL); `exp`, `nbf`,
         `iat` within 60 s of skew; `iat` at most 10 minutes old; `jti` never exchanged before (kept until the token
         expires). The claims must match exactly one CI identity of the project, else 403 with one message for "no
-        identity" and "no match". The ephemeral runner expires at `min(token exp + 50 min, now + 1 h)`. Audited as
+        identity" and "no match" (also for a token without a repository id, or of another repository id than the
+        identity pinned). The ephemeral runner expires at `min(token exp + 50 min, now + 1 h)`. Audited as
         `ci_token.exchanged`. Anonymous body limits and rate limits apply.
       security: []
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/TokenExchangeInput' } } }
       responses:
-        '200': { description: the credential, content: { application/json: { schema: { $ref: '#/components/schemas/TokenExchangeResult' } } } }
+        '200':
+          {
+            description: the credential,
+            content: { application/json: { schema: { $ref: '#/components/schemas/TokenExchangeResult' } } },
+          }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
@@ -1318,7 +1456,12 @@ paths:
       tags: [ci]
       summary: The project's read tokens, without their secrets (project admin)
       responses:
-        '200': { description: tokens, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/ReadToken' } } } } }
+        '200':
+          {
+            description: tokens,
+            content:
+              { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/ReadToken' } } } },
+          }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
     post:
@@ -1328,7 +1471,11 @@ paths:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/ReadTokenInput' } } }
       responses:
-        '201': { description: created, content: { application/json: { schema: { $ref: '#/components/schemas/ReadTokenCreated' } } } }
+        '201':
+          {
+            description: created,
+            content: { application/json: { schema: { $ref: '#/components/schemas/ReadTokenCreated' } } },
+          }
         '400': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
@@ -1349,9 +1496,25 @@ components:
     RunId: { name: runId, in: path, required: true, schema: { type: string, format: uuid } }
     BundleId: { name: bundleId, in: path, required: true, schema: { type: string, format: uuid } }
     Sha256: { name: sha256, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{64}$' } }
-    ChangeId: { name: changeId, in: path, required: true, schema: { type: string, pattern: '^(pr-[1-9][0-9]{0,9}|mr-[1-9][0-9]{0,9}|branch-[a-z0-9][a-z0-9-]{0,80}-[0-9a-f]{8})$' } }
+    ChangeId:
+      {
+        name: changeId,
+        in: path,
+        required: true,
+        schema:
+          {
+            type: string,
+            pattern: '^(pr-[1-9][0-9]{0,9}|mr-[1-9][0-9]{0,9}|branch-[a-z0-9][a-z0-9-]{0,80}-[0-9a-f]{8})$',
+          },
+      }
     JobId: { name: jobId, in: path, required: true, schema: { type: string, format: uuid } }
-    ReleaseVersion: { name: version, in: path, required: true, schema: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$' } }
+    ReleaseVersion:
+      {
+        name: version,
+        in: path,
+        required: true,
+        schema: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$' },
+      }
     IdentityId: { name: identityId, in: path, required: true, schema: { type: string, format: uuid } }
     TokenId: { name: tokenId, in: path, required: true, schema: { type: string, format: uuid } }
     Cursor: { name: cursor, in: query, schema: { type: string } }
@@ -1501,7 +1664,21 @@ components:
     BundleKind:
       {
         type: string,
-        enum: [gate, guard, decision, resources, mutation, migrations, smoke, canary, verification, reproduction, manual, other],
+        enum:
+          [
+            gate,
+            guard,
+            decision,
+            resources,
+            mutation,
+            migrations,
+            smoke,
+            canary,
+            verification,
+            reproduction,
+            manual,
+            other,
+          ],
       }
     Outcome: { type: string, enum: [passed, failed, attention, neutral] }
     ArtifactKind: { type: string, enum: [screenshot, video, trace, log, junit, report, other] }
@@ -1560,7 +1737,12 @@ components:
               {
                 number: { type: integer },
                 url: { type: string },
-                headSha: { type: string, pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$', description: 'the request head commit (full); where the vgate/sign-off status goes' },
+                headSha:
+                  {
+                    type: string,
+                    pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$',
+                    description: 'the request head commit (full); where the vgate/sign-off status goes',
+                  },
               },
           }
         build: { type: object, required: [digest], properties: { digest: { type: string } } }
@@ -1573,7 +1755,11 @@ components:
                 provider: { type: string },
                 runUrl: { type: string },
                 job: { type: string },
-                sha: { type: string, description: 'the commit CI checked out (GITHUB_SHA, CI_COMMIT_SHA); compare with commit.sha' },
+                sha:
+                  {
+                    type: string,
+                    description: 'the commit CI checked out (GITHUB_SHA, CI_COMMIT_SHA); compare with commit.sha',
+                  },
               },
           }
         change: { $ref: '#/components/schemas/ChangeRef' }
@@ -1647,7 +1833,12 @@ components:
           description: the CI identity and the OIDC claims of the job that pushed it (type ci, docs/stages.md)
           required: [identity, claims]
           properties:
-            identity: { type: object, required: [id, name], properties: { id: { type: string, format: uuid }, name: { type: string } } }
+            identity:
+              {
+                type: object,
+                required: [id, name],
+                properties: { id: { type: string, format: uuid }, name: { type: string } },
+              }
             claims:
               type: object
               properties:
@@ -1695,7 +1886,11 @@ components:
                 provider: { type: string },
                 runUrl: { type: string },
                 job: { type: string },
-                sha: { type: string, description: 'the commit CI checked out; differs from commit.sha when the evidence judged another commit' },
+                sha:
+                  {
+                    type: string,
+                    description: 'the commit CI checked out; differs from commit.sha when the evidence judged another commit',
+                  },
               },
           }
         startedAt: { type: string, format: date-time }
@@ -1705,7 +1900,13 @@ components:
         screenshots: { type: integer, description: how many screenshot artifacts }
         change: { oneOf: [{ $ref: '#/components/schemas/ChangeRef' }, { type: 'null' }] }
         cost: { oneOf: [{ $ref: '#/components/schemas/Cost' }, { type: 'null' }] }
-        job: { type: [object, 'null'], required: [id], properties: { id: { type: string, format: uuid } }, description: the agent job this run answers (docs/agents.md) }
+        job:
+          {
+            type: [object, 'null'],
+            required: [id],
+            properties: { id: { type: string, format: uuid } },
+            description: the agent job this run answers (docs/agents.md),
+          }
     RunPage:
       type: object
       required: [items, nextCursor]
@@ -1764,7 +1965,11 @@ components:
       properties:
         id: { type: string, format: uuid }
         issuedBy:
-          { type: object, required: [id, name], properties: { id: { type: string, format: uuid }, name: { type: string } } }
+          {
+            type: object,
+            required: [id, name],
+            properties: { id: { type: string, format: uuid }, name: { type: string } },
+          }
         createdAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
         usedAt: { type: [string, 'null'], format: date-time }
@@ -1776,7 +1981,12 @@ components:
       required: [decision]
       properties:
         decision: { type: string, enum: [approve, reject] }
-        comment: { type: string, maxLength: 4000, description: 'required when acknowledging missing decisions or overruling a failed verification run' }
+        comment:
+          {
+            type: string,
+            maxLength: 4000,
+            description: 'required when acknowledging missing decisions or overruling a failed verification run',
+          }
         acknowledgeMissing:
           type: boolean
           description: 'qa_lead or admin only, with decision approve, a comment saying why, on the latest decision for its commit (else 409): the services and stages that decided on an earlier commit of the change but will not decide on this one (removed for good) no longer hold it. Audited.'
@@ -1795,7 +2005,11 @@ components:
           }
         role: { $ref: '#/components/schemas/ProjectRole' }
         at: { type: string, format: date-time }
-        acknowledgesMissing: { type: boolean, description: the approval acknowledged missing decisions (ApprovalRequest.acknowledgeMissing) }
+        acknowledgesMissing:
+          {
+            type: boolean,
+            description: the approval acknowledged missing decisions (ApprovalRequest.acknowledgeMissing),
+          }
 
     NotificationEvent: { type: string, enum: [run.failed, run.attention, run.passed, approval.recorded] }
     NotificationRuleInput:
@@ -1859,7 +2073,11 @@ components:
       type: object
       required: [id]
       properties:
-        id: { type: string, description: 'pr-<n>, mr-<n> or branch-<slug>-<8 hex> (packages/schema/bundle.ts changeIdOf)' }
+        id:
+          {
+            type: string,
+            description: 'pr-<n>, mr-<n> or branch-<slug>-<8 hex> (packages/schema/bundle.ts changeIdOf)',
+          }
         revert: { type: boolean, description: the change undoes an earlier one }
     Cost:
       type: object
@@ -1881,14 +2099,15 @@ components:
             properties: { number: { type: integer }, url: { type: string }, headSha: { type: string } },
           }
         branch: { type: [string, 'null'] }
-        state: { type: string, enum: [open, accepted, rejected], description: 'the rule on GET /projects/{slug}/changes' }
+        state:
+          { type: string, enum: [open, accepted, rejected], description: 'the rule on GET /projects/{slug}/changes' }
         firstRunAt: { type: string, format: date-time }
         lastRunAt: { type: string, format: date-time }
         acceptedAt:
           {
             type: [string, 'null'],
             format: date-time,
-            description: 'when the change last became accepted, replaying its history (every decision arrival and every sign-off on its head''s decisions, in time order): the arrival of the decision that passed it, or the sign-off that cleared it. A later redundant approval or a later passing re-run never moves it. Null unless accepted',
+            description: "when the change last became accepted, replaying its history (every decision arrival and every sign-off on its head's decisions, in time order): the arrival of the decision that passed it, or the sign-off that cleared it. A later redundant approval or a later passing re-run never moves it. Null unless accepted",
           }
         runs: { type: integer }
         reworked:
@@ -1897,8 +2116,16 @@ components:
             description: 'within one group of gate or decision runs (same kind, service and stage), a run failed or needed a person and a later run of that group is on a different commit (the code changed in response). A re-run on the same commit, a problem in one service and a pass in another, or one approved decision is not rework',
           }
         revert: { type: boolean }
-        manualOnly: { type: boolean, description: every run of the change is a manual result; such a change is listed but not counted in the KPIs }
-        humanReviewHours: { type: [number, 'null'], description: summed time from a run needing a person to its first sign-off; 0 when nobody was needed; null while open }
+        manualOnly:
+          {
+            type: boolean,
+            description: every run of the change is a manual result; such a change is listed but not counted in the KPIs,
+          }
+        humanReviewHours:
+          {
+            type: [number, 'null'],
+            description: summed time from a run needing a person to its first sign-off; 0 when nobody was needed; null while open,
+          }
         costUsd: { type: [number, 'null'], description: summed cost.usd of its runs; null when none reported one }
     ChangePage:
       type: object
@@ -1912,7 +2139,13 @@ components:
         - type: object
           required: [timeline]
           properties:
-            timeline: { type: array, items: { $ref: '#/components/schemas/RunSummary' }, description: every run of the change, oldest first }
+            timeline:
+              {
+                type: array,
+                items: { $ref: '#/components/schemas/RunSummary' },
+                description: every run of the change,
+                oldest first,
+              }
             incidents: { type: array, items: { $ref: '#/components/schemas/Incident' } }
             head:
               type: [object, 'null']
@@ -1926,16 +2159,50 @@ components:
                     type: object
                     required: [kind, service, stage, state]
                     properties:
-                      kind: { type: string, enum: [decision, verification], description: 'verification: an agent verification run (docs/agents.md) - an evidence-backed regression holds the group blocked on that commit (a later verification PASS never clears it) until a new head commit or a qa_lead/admin approval with comment overruling it; notes wait for a person; a pass is only clear' }
+                      kind:
+                        {
+                          type: string,
+                          enum: [decision, verification],
+                          description: 'verification: an agent verification run (docs/agents.md) - an evidence-backed regression holds the group blocked on that commit (a later verification PASS never clears it) until a new head commit or a qa_lead/admin approval with comment overruling it; notes wait for a person; a pass is only clear',
+                        }
                       service: { type: [string, 'null'] }
                       stage: { type: string }
-                      state: { type: string, enum: [clear, waiting, blocked, missing], description: 'missing: decided on an earlier commit of the change but not yet on this head' }
-                      runId: { type: [string, 'null'], format: uuid, description: the group's latest decision on the head, when there is one }
-                      reason: { type: string, description: one plain sentence, e.g. "rejected by Rina; sign off the new run" }
-                acknowledgeable: { type: boolean, description: true when only missing groups block and the head's latest decision can take an acknowledgeMissing approval }
+                      state:
+                        {
+                          type: string,
+                          enum: [clear, waiting, blocked, missing],
+                          description: 'missing: decided on an earlier commit of the change but not yet on this head',
+                        }
+                      runId:
+                        {
+                          type: [string, 'null'],
+                          format: uuid,
+                          description: the group's latest decision on the head,
+                          when there is one,
+                        }
+                      reason:
+                        { type: string, description: one plain sentence, e.g. "rejected by Rina; sign off the new run" }
+                acknowledgeable:
+                  {
+                    type: boolean,
+                    description: true when only missing groups block and the head's latest decision can take an acknowledgeMissing approval,
+                  }
     Kpis:
       type: object
-      required: [days, changes, accepted, acceptanceRate, reworkRate, reverts, revertRate, escapedDefects, humanReview, cost, weekly]
+      required:
+        [
+          days,
+          changes,
+          accepted,
+          acceptanceRate,
+          reworkRate,
+          reverts,
+          revertRate,
+          escapedDefects,
+          humanReview,
+          cost,
+          weekly,
+        ]
       properties:
         days: { type: integer }
         changes: { type: integer, description: changes whose first run is in the window }
@@ -1969,7 +2236,8 @@ components:
               weekStart: { type: string, format: date, description: Monday (UTC) }
               changes: { type: integer }
               accepted: { type: integer }
-              reworked: { type: integer, description: accepted changes that were reworked (the numerator of reworkRate) }
+              reworked:
+                { type: integer, description: accepted changes that were reworked (the numerator of reworkRate) }
               reverts: { type: integer }
               escapedDefects: { type: integer }
               costUsd: { type: number }
@@ -1986,7 +2254,8 @@ components:
           {
             type: string,
             pattern: '^(pr-[1-9][0-9]{0,9}|mr-[1-9][0-9]{0,9}|branch-[a-z0-9][a-z0-9-]{0,80}-[0-9a-f]{8})$',
-            description: the change that introduced it, when known,
+            description: the change that introduced it,
+            when known,
           }
         service: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,62}$' }
     Incident:
@@ -1998,7 +2267,12 @@ components:
             id: { type: string, format: uuid }
             status: { type: string, enum: [open, resolved] }
             regressionTest: { type: [string, 'null'] }
-            reportedBy: { type: object, required: [id, name], properties: { id: { type: string, format: uuid }, name: { type: string } } }
+            reportedBy:
+              {
+                type: object,
+                required: [id, name],
+                properties: { id: { type: string, format: uuid }, name: { type: string } },
+              }
             createdAt: { type: string, format: date-time }
             resolvedAt: { type: [string, 'null'], format: date-time }
     IncidentPage:
@@ -2012,7 +2286,13 @@ components:
       required: [repo, token]
       properties:
         repo: { type: string, pattern: '^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$', description: owner/name }
-        token: { type: string, minLength: 20, maxLength: 400, description: 'a fine-grained token with "Commit statuses: write" on that repository only' }
+        token:
+          {
+            type: string,
+            minLength: 20,
+            maxLength: 400,
+            description: 'a fine-grained token with "Commit statuses: write" on that repository only',
+          }
     GithubIntegration:
       type: object
       description: |
@@ -2058,23 +2338,48 @@ components:
       properties:
         pullRequest: { type: integer, minimum: 1 }
         headSha: { type: string, pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$' }
-        baseSha: { type: string, pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$', description: 'the merge base to compare against (must differ from headSha, else 400); the runner computes it when absent' }
-        focus: { type: string, maxLength: 2000, description: what to look at hardest, written by a person (untrusted data for the agent) }
+        baseSha:
+          {
+            type: string,
+            pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$',
+            description: 'the merge base to compare against (must differ from headSha, else 400); the runner computes it when absent',
+          }
+        focus:
+          {
+            type: string,
+            maxLength: 2000,
+            description: what to look at hardest,
+            written by a person (untrusted data for the agent),
+          }
     ReproduceBugInput:
       type: object
       required: [title, report]
       properties:
         title: { type: string, minLength: 1, maxLength: 200 }
-        report: { type: string, minLength: 1, maxLength: 20000, description: the bug report as people wrote it (untrusted data for the agent) }
+        report:
+          {
+            type: string,
+            minLength: 1,
+            maxLength: 20000,
+            description: the bug report as people wrote it (untrusted data for the agent),
+          }
         service: { type: string }
         incidentId: { type: string, format: uuid }
-        commitSha: { type: string, pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$', description: where to reproduce; the default branch's head when absent }
+        commitSha:
+          {
+            type: string,
+            pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$',
+            description: where to reproduce; the default branch's head when absent,
+          }
     JobRequest:
       type: object
       required: [kind, input]
       properties:
         kind: { $ref: '#/components/schemas/JobKind' }
-        input: { oneOf: [{ $ref: '#/components/schemas/VerifyPrInput' }, { $ref: '#/components/schemas/ReproduceBugInput' }] }
+        input:
+          {
+            oneOf: [{ $ref: '#/components/schemas/VerifyPrInput' }, { $ref: '#/components/schemas/ReproduceBugInput' }],
+          }
         budget: { $ref: '#/components/schemas/JobBudget' }
     JobResult:
       type: object
@@ -2084,7 +2389,8 @@ components:
         summary: { type: string, maxLength: 4000 }
         costUsd: { type: [number, 'null'] }
         reproduced: { type: [boolean, 'null'], description: reproduce-bug only }
-        evidenceBacked: { type: [boolean, 'null'], description: verify-pr only - the FAIL is backed by a test the runner re-ran }
+        evidenceBacked:
+          { type: [boolean, 'null'], description: verify-pr only - the FAIL is backed by a test the runner re-ran }
         runIds: { type: array, items: { type: string, format: uuid } }
     JobFinish:
       type: object
@@ -2108,7 +2414,12 @@ components:
         input: { type: object, additionalProperties: true }
         budget: { $ref: '#/components/schemas/JobBudget' }
         attempts: { type: integer }
-        createdBy: { type: object, required: [type], properties: { type: { type: string, enum: [user, system] }, name: { type: string } } }
+        createdBy:
+          {
+            type: object,
+            required: [type],
+            properties: { type: { type: string, enum: [user, system] }, name: { type: string } },
+          }
         runner:
           {
             type: [object, 'null'],
@@ -2127,7 +2438,13 @@ components:
         leaseUntil: { type: [string, 'null'], format: date-time }
         spentUsd: { type: [number, 'null'] }
         result: { oneOf: [{ $ref: '#/components/schemas/JobResult' }, { type: 'null' }] }
-        error: { type: [string, 'null'], description: why it failed or was stopped (a lease expired, the budget ran out, cancelled) }
+        error:
+          {
+            type: [string, 'null'],
+            description: why it failed or was stopped (a lease expired,
+            the budget ran out,
+            cancelled),
+          }
     JobPage:
       type: object
       required: [items, nextCursor]
@@ -2145,11 +2462,16 @@ components:
           properties:
             harness: { type: string, maxLength: 50 }
             model: { type: string, maxLength: 100 }
-            family: { type: string, maxLength: 50, description: 'anthropic, openai, google, ... (cross-checked against harness/model, else 400; opaque families multi, cursor, unknown cannot claim verify-pr when the author family is known)' }
+            family:
+              {
+                type: string,
+                maxLength: 50,
+                description: 'anthropic, openai, google, ... (cross-checked against harness/model, else 400; opaque families multi, cursor, unknown cannot claim verify-pr when the author family is known)',
+              }
             sandbox:
               type: string
               enum: [docker, unsafe-worktree]
-              description: 'docker: the agent and every run of the code under test happen in containers that never see the runner key. unsafe-worktree: they run as the runner''s own user and could read its key; recorded on the job and shown as unsandboxed'
+              description: "docker: the agent and every run of the code under test happen in containers that never see the runner key. unsafe-worktree: they run as the runner's own user and could read its key; recorded on the job and shown as unsandboxed"
     ClaimedJob:
       allOf:
         - { $ref: '#/components/schemas/Job' }
@@ -2170,7 +2492,8 @@ components:
           properties:
             verify-pr: { $ref: '#/components/schemas/JobBudget' }
             reproduce-bug: { $ref: '#/components/schemas/JobBudget' }
-        autoVerifyPullRequests: { type: boolean, description: queue a verify-pr job for every PR head that gets a decision run }
+        autoVerifyPullRequests:
+          { type: boolean, description: queue a verify-pr job for every PR head that gets a decision run }
         autoReproduceIncidents: { type: boolean, description: queue a reproduce-bug job for every new incident }
     AgentPolicy:
       allOf:
@@ -2233,7 +2556,14 @@ components:
       required: [required, roles]
       properties:
         required: { type: integer, minimum: 0, maximum: 5, description: distinct people who must approve at this stage }
-        roles: { type: array, uniqueItems: true, maxItems: 3, items: { $ref: '#/components/schemas/SignOffRole' }, description: who may sign off here; at least one when `required` > 0 }
+        roles:
+          {
+            type: array,
+            uniqueItems: true,
+            maxItems: 3,
+            items: { $ref: '#/components/schemas/SignOffRole' },
+            description: who may sign off here; at least one when `required` > 0,
+          }
     Stage:
       type: object
       required: [name, signOff]
@@ -2252,12 +2582,25 @@ components:
       required: [stages]
       additionalProperties: false
       properties:
-        stages: { type: array, minItems: 1, maxItems: 10, items: { $ref: '#/components/schemas/StageInput' }, description: ladder order; names unique }
+        stages:
+          {
+            type: array,
+            minItems: 1,
+            maxItems: 10,
+            items: { $ref: '#/components/schemas/StageInput' },
+            description: ladder order; names unique,
+          }
     StageLadder:
       type: object
       required: [stages, updatedAt, updatedBy]
       properties:
-        stages: { type: array, maxItems: 10, items: { $ref: '#/components/schemas/Stage' }, description: empty when the project has no ladder }
+        stages:
+          {
+            type: array,
+            maxItems: 10,
+            items: { $ref: '#/components/schemas/Stage' },
+            description: empty when the project has no ladder,
+          }
         updatedAt: { type: [string, 'null'], format: date-time }
         updatedBy: { type: [string, 'null'], description: the admin's name }
     ReleaseVersionString: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$' }
@@ -2276,8 +2619,20 @@ components:
       properties:
         version: { $ref: '#/components/schemas/ReleaseVersionString' }
         commitSha: { type: string, pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$' }
-        changeId: { type: string, pattern: '^(pr-[1-9][0-9]{0,9}|mr-[1-9][0-9]{0,9}|branch-[a-z0-9][a-z0-9-]{0,80}-[0-9a-f]{8})$' }
-        builds: { type: array, minItems: 1, maxItems: 100, items: { $ref: '#/components/schemas/BuildRef' }, description: one per service, services unique }
+        changeId:
+          {
+            type: string,
+            pattern: '^(pr-[1-9][0-9]{0,9}|mr-[1-9][0-9]{0,9}|branch-[a-z0-9][a-z0-9-]{0,80}-[0-9a-f]{8})$',
+          }
+        builds:
+          {
+            type: array,
+            minItems: 1,
+            maxItems: 100,
+            items: { $ref: '#/components/schemas/BuildRef' },
+            description: one per service,
+            services unique,
+          }
     Actor:
       type: object
       required: [type, name]
@@ -2290,7 +2645,12 @@ components:
       properties:
         service: { type: string }
         digest: { $ref: '#/components/schemas/BuildDigest' }
-        state: { type: string, enum: [success, failure, pending], description: the shared decision rule over this stage's decision runs on this digest }
+        state:
+          {
+            type: string,
+            enum: [success, failure, pending],
+            description: the shared decision rule over this stage's decision runs on this digest,
+          }
         lastRunId: { type: [string, 'null'], format: uuid }
         reason: { type: string }
     ReleaseSignOff:
@@ -2318,10 +2678,20 @@ components:
         promotedAt: { type: [string, 'null'], format: date-time }
         promotedBy: { oneOf: [{ $ref: '#/components/schemas/Actor' }, { type: 'null' }] }
         services: { type: array, items: { $ref: '#/components/schemas/ReleaseServiceStatus' } }
-        signOffs: { type: array, items: { $ref: '#/components/schemas/ReleaseSignOff' }, description: each person's latest sign-off at this stage }
+        signOffs:
+          {
+            type: array,
+            items: { $ref: '#/components/schemas/ReleaseSignOff' },
+            description: each person's latest sign-off at this stage,
+          }
         signOffRequired: { type: integer, minimum: 0, maximum: 5 }
         signOffMet: { type: boolean }
-        reasons: { type: array, items: { type: string }, description: why the release may not enter this stage (empty when promoted or eligible) }
+        reasons:
+          {
+            type: array,
+            items: { type: string },
+            description: why the release may not enter this stage (empty when promoted or eligible),
+          }
     Release:
       type: object
       required: [id, version, commitSha, changeId, builds, createdAt, createdBy, ladder]
@@ -2333,7 +2703,13 @@ components:
         builds: { type: array, items: { $ref: '#/components/schemas/BuildRef' } }
         createdAt: { type: string, format: date-time }
         createdBy: { $ref: '#/components/schemas/Actor' }
-        ladder: { type: array, items: { $ref: '#/components/schemas/ReleaseStageStatus' }, description: one entry per stage of the ladder as it is now, in order }
+        ladder:
+          {
+            type: array,
+            items: { $ref: '#/components/schemas/ReleaseStageStatus' },
+            description: one entry per stage of the ladder as it is now,
+            in order,
+          }
     ReleasePage:
       type: object
       required: [items, nextCursor]
@@ -2382,9 +2758,17 @@ components:
       additionalProperties: false
       description: matched exactly; an omitted claim is not checked
       properties:
-        repository: { type: string, minLength: 1, maxLength: 200, description: GitHub `repository`, GitLab `project_path` }
+        repository:
+          { type: string, minLength: 1, maxLength: 200, description: GitHub `repository`, GitLab `project_path` }
         ref: { type: string, minLength: 1, maxLength: 255, description: '`ref`' }
-        workflowRef: { type: string, minLength: 1, maxLength: 400, description: GitHub `job_workflow_ref`, GitLab `ci_config_ref_uri` }
+        workflowRef:
+          {
+            type: string,
+            minLength: 1,
+            maxLength: 400,
+            description: GitHub `job_workflow_ref`,
+            GitLab `ci_config_ref_uri`,
+          }
         environment: { type: string, minLength: 1, maxLength: 100, description: '`environment`' }
     CiIdentityInput:
       type: object
@@ -2394,9 +2778,23 @@ components:
         name: { type: string, minLength: 1, maxLength: 100 }
         issuer: { type: string, format: uri, description: one of VGATE_CI_OIDC_ISSUERS }
         claims: { $ref: '#/components/schemas/CiClaims' }
-        pushStages: { type: array, uniqueItems: true, maxItems: 10, items: { $ref: '#/components/schemas/StageName' }, default: [] }
+        pushStages:
+          {
+            type: array,
+            uniqueItems: true,
+            maxItems: 10,
+            items: { $ref: '#/components/schemas/StageName' },
+            default: [],
+          }
         canCreateReleases: { type: boolean, default: false }
-        canPromote: { type: array, uniqueItems: true, maxItems: 10, items: { $ref: '#/components/schemas/StageName' }, default: [] }
+        canPromote:
+          {
+            type: array,
+            uniqueItems: true,
+            maxItems: 10,
+            items: { $ref: '#/components/schemas/StageName' },
+            default: [],
+          }
     CiIdentity:
       type: object
       required: [id, name, issuer, claims, pushStages, canCreateReleases, canPromote, createdAt, createdBy]
@@ -2411,6 +2809,9 @@ components:
         createdAt: { type: string, format: date-time }
         createdBy: { type: string }
         lastExchangedAt: { type: [string, 'null'], format: date-time }
+        repositoryId:
+          type: [string, 'null']
+          description: the repository's numeric id (GitHub `repository_id`, GitLab `project_id`), pinned at the first successful exchange; a token of another repository with the same name never matches again
     TokenExchangeInput:
       type: object
       required: [project, idToken, publicKey]
@@ -2418,14 +2819,20 @@ components:
       properties:
         project: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,62}$' }
         idToken: { type: string, minLength: 1, maxLength: 16384, description: the CI job's OIDC ID token (a JWT) }
-        publicKey: { type: string, maxLength: 200, description: base64 DER SPKI of a fresh Ed25519 key, as runner enrolment }
+        publicKey:
+          { type: string, maxLength: 200, description: base64 DER SPKI of a fresh Ed25519 key, as runner enrolment }
     TokenExchangeResult:
       type: object
       required: [runnerId, expiresAt, identity, pushStages, canCreateReleases, canPromote]
       properties:
         runnerId: { type: string, format: uuid, description: sent as X-Vgate-Runner on signed requests }
         expiresAt: { type: string, format: date-time }
-        identity: { type: object, required: [id, name], properties: { id: { type: string, format: uuid }, name: { type: string } } }
+        identity:
+          {
+            type: object,
+            required: [id, name],
+            properties: { id: { type: string, format: uuid }, name: { type: string } },
+          }
         pushStages: { type: array, items: { $ref: '#/components/schemas/StageName' } }
         canCreateReleases: { type: boolean }
         canPromote: { type: array, items: { $ref: '#/components/schemas/StageName' } }

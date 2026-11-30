@@ -146,6 +146,126 @@ vgate-push:
   # Protected variables reach protected branches only; for merge requests from forks they are never available.
 ```
 
+## CI identities and OIDC: no stored key
+
+An enrolled runner's key is a long-lived secret in your CI. With `--oidc` the job needs none: GitHub Actions and GitLab
+CI issue every job an OIDC ID token, and vgate trades it for a short-lived runner credential (`docs/stages.md`, rule
+6). Use it on `vgate push`, `vgate release create` and `vgate promote`.
+
+1. A project admin registers a **CI identity** in Settings, CI identities: the issuer, the exact claims the job must
+   carry (`repository`, and optionally `ref`, workflow and `environment`), the stages it may push to, whether it may
+   create releases, and the stages it may promote to. The server's issuers are `VGATE_CI_OIDC_ISSUERS`; the audience a
+   token must carry is `VGATE_CI_OIDC_AUDIENCE` (default: the server's public URL).
+2. The job runs `vgate push --oidc github|gitlab --server <url> --project <slug>` (or `VGATE_SERVER` and
+   `VGATE_PROJECT_SLUG`). vgate makes an Ed25519 key in memory, gets the job's ID token, sends the server the token and
+   the public key (`POST /api/v1/ci/token-exchange`), and signs the request with the key from then on, exactly as an
+   enrolled runner does. The credential lasts at most one hour.
+
+| Flag or variable   | Meaning                                                                                                                   |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `--oidc github`    | The token comes from `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, which GitHub sets for the job   |
+| `--oidc gitlab`    | The token is the variable `VGATE_ID_TOKEN`, which the pipeline declares under `id_tokens:`                                |
+| `--audience`       | GitHub only: the audience to ask for. Default `VGATE_OIDC_AUDIENCE`, else the server URL (as normalized, no trailing `/`) |
+| `VGATE_READ_TOKEN` | For `promote --check` only: a project read token (`vgr_...`, Settings, Read tokens). Nothing is signed, no key is needed  |
+
+On GitLab the audience is whatever the pipeline puts under `aud:`; it must equal the server's expected audience.
+`--audience` with `--oidc gitlab` is refused.
+
+### GitHub Actions
+
+The job needs `permissions: id-token: write`; without it GitHub sets no token and vgate exits 3 and says so. Give it to
+the push job only, and keep the same separation as above: that job runs nothing from the pull request.
+
+```yaml
+push:
+  needs: gate
+  if: always()
+  runs-on: ubuntu-latest
+  permissions:
+    id-token: write # lets this job ask GitHub for its OIDC ID token
+    contents: read
+  steps:
+    - uses: actions/checkout@v7
+    # ... install vgate, download the reports artifact, as in section 2 ...
+    - name: Push
+      env:
+        VGATE_SERVER: https://vgate.example.com
+        VGATE_PROJECT_SLUG: shop
+      run: vgate push --oidc github --stage sit
+```
+
+A release and its promotions, from a deploy job:
+
+```yaml
+release:
+  runs-on: ubuntu-latest
+  permissions: { id-token: write, contents: read }
+  env:
+    VGATE_SERVER: https://vgate.example.com
+    VGATE_PROJECT_SLUG: shop
+  steps:
+    - uses: actions/checkout@v7
+    - run: vgate release create --oidc github --version "$VERSION" --build orders="$ORDERS_DIGEST" --build payments="$PAYMENTS_DIGEST"
+    - run: vgate promote --oidc github --release "$VERSION" --to uat # exit 1 with the reasons when not eligible
+```
+
+A CD job that only needs to look uses a read token, no key and no `id-token` permission:
+
+```yaml
+- name: Deploy only when vgate says so
+  env:
+    VGATE_SERVER: https://vgate.example.com
+    VGATE_PROJECT_SLUG: shop
+    VGATE_READ_TOKEN: ${{ secrets.VGATE_READ_TOKEN }}
+  run: vgate promote --check --release "$VERSION" --to production && ./deploy.sh production
+```
+
+### GitLab CI
+
+Declare the token under `id_tokens:` with the audience the server expects. The variable must be called
+`VGATE_ID_TOKEN`:
+
+```yaml
+vgate-push:
+  stage: .post
+  when: always
+  needs: [{ job: vgate-gate, artifacts: true }]
+  id_tokens:
+    VGATE_ID_TOKEN:
+      aud: https://vgate.example.com
+  variables:
+    VGATE_SERVER: https://vgate.example.com
+    VGATE_PROJECT_SLUG: shop
+  script:
+    - vgate push --oidc gitlab --stage sit
+```
+
+`vgate release create --oidc gitlab ...` and `vgate promote --oidc gitlab ...` work the same way. A self-hosted GitLab
+must be listed in the server's `VGATE_CI_OIDC_ISSUERS`.
+
+### What it never does
+
+- The key and the ID token live in memory. They are never written to a file, a report, a log or an error message:
+  anything a server or a network error says is scrubbed of them before it is printed, and `--json` carries none of
+  them.
+- `VGATE_READ_TOKEN`, `VGATE_ID_TOKEN` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` are stripped, like every judge secret, from
+  every program vgate starts (the gate's steps, agents, runners' containers), so a pull request's code cannot turn
+  them into a credential.
+- Pushes with the credential reach only the stages the identity lists (`vgate push` says so before it sends anything);
+  release creation needs `canCreateReleases`, and a promotion needs the stage in `canPromote`.
+- The exchange is not retried when the token may already have been used (the server accepts each token once): only a
+  connection that never carried the request, or a busy answer (429, 502, 503, 504), is retried. GitHub's token request
+  is retried like any read.
+
+### Exit codes of `release create`, `promote` and `--oidc`
+
+| Code | Meaning                                                                                                                                       |
+| ---- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`  | Done: the release exists, the promotion is recorded, or (`--check`) the stage is promoted or eligible                                         |
+| `1`  | The server said no: a conflict, a project with no ladder, an identity or token it does not accept, a release not eligible (the reasons print) |
+| `2`  | A wrong flag: a bad version, digest, commit, stage, `--oidc` value, or a missing `--server` or `--project`                                    |
+| `3`  | Not ready: no key or OIDC token, no read token for `--check`, or the server unreachable or failing after the retries                          |
+
 ## 3. What `vgate push` sends
 
 ```sh
@@ -170,6 +290,8 @@ vgate push --reports ./downloaded/reports-orders   # a CI artifact downloaded an
 | `--cost-output-tokens`  | `$VGATE_AGENT_OUTPUT_TOKENS`                         | The agent's output tokens                                                      |
 | `--cost-agent`          | `$VGATE_AGENT_NAME`                                  | Which agent (`claude-code`, `codex`, ...); needs an amount too                 |
 | `--job`                 | none                                                 | The agent job (a UUID) the evidence answers (`docs/agents.md`); sets `job.id`  |
+| `--oidc`                | none                                                 | `github` or `gitlab`: sign with a credential from the job's OIDC token (above) |
+| `--audience`            | `$VGATE_OIDC_AUDIENCE`, else the server URL          | With `--oidc github`: the audience of the ID token                             |
 | `--dry-run`             |                                                      | Print the manifests; contact no server                                         |
 | `--allow-insecure-http` |                                                      | Allow a plain-http server that is not on this machine                          |
 

@@ -102,6 +102,7 @@ describe('dashboard and headers', () => {
         '0003_agent_jobs.sql',
         '0004_agent_sandbox.sql',
         '0005_run_author_family.sql',
+        '0006_stage_ladder.sql',
       ],
     );
   });

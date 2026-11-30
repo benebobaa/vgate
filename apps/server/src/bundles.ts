@@ -600,8 +600,14 @@ export async function completeBundle(
     const stillMissing = (await bundleState(tx, bundle.id)).missing;
     if (stillMissing.length > 0) throw conflict('Some blobs disappeared; upload them again.', stillMissing);
     if (bundle.runner_id) {
-      const runner = (await tx.query('SELECT revoked_at FROM runners WHERE id = $1', [bundle.runner_id])).rows[0];
-      if (runner?.revoked_at) throw conflict('The runner that signed this bundle has been revoked.');
+      const runner = (
+        await tx.query(
+          `SELECT revoked_at, (expires_at IS NOT NULL AND expires_at <= now()) AS expired FROM runners WHERE id = $1`,
+          [bundle.runner_id],
+        )
+      ).rows[0];
+      if (runner?.revoked_at || runner?.expired)
+        throw conflict('The runner that signed this bundle has been revoked or has expired.');
     }
     // H3: re-verify job ownership, state, lease, and project policy under the job row lock before creating a run.
     if (manifest.job) {
@@ -923,4 +929,6 @@ export async function purgeExpired(db: Db): Promise<void> {
   await db.query('DELETE FROM sessions WHERE expires_at < now()');
   await db.query(`DELETE FROM rate_counters WHERE window_start < now() - interval '1 day'`);
   await db.query(`DELETE FROM oidc_states WHERE created_at < now() - interval '1 hour'`);
+  // A CI token's jti is only kept until the token can no longer be presented at all (src/routes/ci.ts).
+  await db.query('DELETE FROM oidc_jti WHERE expires_at < now()');
 }
