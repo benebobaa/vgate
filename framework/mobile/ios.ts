@@ -111,6 +111,7 @@ export class IosDriver implements DeviceDriver<IosDevice> {
     const resource = resourceName(context.service, device.name);
     const notes: string[] = [];
     let sim: Simulator | undefined;
+    let justCreated = false;
     const created = !context.attach;
     if (context.attach) {
       sim = (await this.simulators()).find((s) => s.udid === context.attach);
@@ -135,12 +136,16 @@ export class IosDriver implements DeviceDriver<IosDevice> {
           isAvailable: true,
         };
         context.log(`ios ${device.name}: created simulator ${resource}`);
+        justCreated = true;
       }
-      // Clean: shut down if running, erase, boot, wait for boot.
+      // Clean: shut down if running, erase, boot, wait for boot. A simulator made just now is clean already: erasing it
+      // again only costs boot time (minutes on a CI runner).
       const bootDeadline = this.o.now() + this.o.bootTimeoutMs;
-      await this.simctl(['shutdown', sim.udid]);
-      const erased = await this.simctl(['erase', sim.udid]);
-      if (erased.code !== 0) throw new Error(`simctl could not erase ${resource}: ${firstLine(outputOf(erased))}`);
+      if (!justCreated) {
+        await this.simctl(['shutdown', sim.udid]);
+        const erased = await this.simctl(['erase', sim.udid]);
+        if (erased.code !== 0) throw new Error(`simctl could not erase ${resource}: ${firstLine(outputOf(erased))}`);
+      }
       const booted = await this.simctl(['boot', sim.udid]);
       if (booted.code !== 0 && !/current state: Booted/i.test(outputOf(booted))) {
         await this.simctl(['shutdown', sim.udid]);

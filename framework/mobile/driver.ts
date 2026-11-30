@@ -81,7 +81,9 @@ export function driverOptions(exec: Executor, overrides: Partial<DriverOptions> 
     platform: process.platform,
     arch: process.arch,
     sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
-    bootTimeoutMs: 5 * 60_000,
+    // A fresh iOS simulator took 4.5 min to boot on a CI runner (macos-latest); 10 min leaves room, and a dead
+    // emulator is still noticed at once (alive).
+    bootTimeoutMs: 10 * 60_000,
     pollMs: 2_000,
     diagnosticsDir: join(env.HOME ?? homedir(), 'Library', 'Logs', 'DiagnosticReports'),
     alive: (pid) => {

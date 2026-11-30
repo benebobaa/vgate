@@ -1,8 +1,16 @@
 # Several drinks: quantities add up, and minus takes one away again.
 appId: com.vgate.example.kopi
 ---
-- launchApp:
-    clearState: true
+# The launch alone is retried until the menu shows: an emulator can drop the start right after clearState (seen in
+# CI). The checks below are never retried.
+- retry:
+    maxRetries: 2
+    commands:
+      - launchApp:
+          clearState: true
+      - extendedWaitUntil:
+          visible: 'Total: Rp 0'
+          timeout: 15000
 - tapOn: Add Kopi Tubruk
 - tapOn: Add Kopi Tubruk
 - tapOn: Add Kopi Susu
