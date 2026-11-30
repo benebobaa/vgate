@@ -14,3 +14,7 @@ services/tsconfig.json
 services/package.json
 # The server and dashboard are their own packages, formatted with their own config and ignore files
 apps
+# Mobile apps' build output (docs/mobile.md): Gradle and Xcode write JSON and YAML that is not ours to format
+services/*/app/**/build
+services/*/app/**/.gradle
+services/*/app/**/*.xcodeproj

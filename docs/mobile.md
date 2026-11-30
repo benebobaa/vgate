@@ -52,6 +52,8 @@ mobile:
 - At least one platform. A platform may be declared but skipped on a machine that cannot run it (iOS on Linux):
   the gate then records it as `not run`, and a gate that skipped a declared platform is never `complete`.
 - `app` must be a file (`.apk`) or a directory (`.app`) inside the service directory. Links are refused.
+- The app's build output (Gradle's `build/` and `.gradle/`, Xcode's `build/` and a generated `.xcodeproj`) belongs
+  in the project's `.prettierignore` and `.gitignore`. Otherwise the gate's `lint` step reads it.
 - Environments (`environments.<name>`) work as for any service, and every service needs one: an app with no backend
   names any `baseUrl` (the example names `http://localhost:8099`), which it simply ignores. `baseUrl` is the API the app talks to. When the app
   needs a backend, the service's `environment:` (sealed dependencies) or `stack.sh` starts it, and vgate passes its URL
