@@ -70,6 +70,8 @@ export const LOCKS = {
   githubStatus: 7_461_005,
   /** The hourly agent audit (agents.ts runAgentAudit): one replica at a time. */
   agentAudit: 7_461_006,
+  /** With hashtext(project id) as the second key: one stage ladder write per project at a time (routes/stages.ts). */
+  stageLadder: 7_461_007,
 } as const;
 
 export async function migrationFiles(dir: string): Promise<string[]> {

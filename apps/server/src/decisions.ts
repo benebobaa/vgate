@@ -172,3 +172,30 @@ accepted AS (
    GROUP BY ev.change_id
 )`;
 }
+
+/**
+ * The rule for releases (docs/stages.md), over the same `decisionStateCtes`. A release is judged per (stage, service) on
+ * the runs that tested exactly its build: `$1` is the project, `$2` the releases (uuid[]), `$3` the stages (text[]).
+ * The subject is `<release id>|<service>|<stage>`; its `dec` is the project's judged runs of that service at that stage
+ * whose `build_digest` is the release's digest for the service, so a run of another digest, or of none, is never in it.
+ * `expected` and `acked` are empty: the services a release must hear from are its own builds, listed explicitly, so no
+ * group is "missing" and nothing can be acknowledged away. A (stage, service) with no run at all has no subject here;
+ * the caller reads it as pending. Defines `rel` (release_id, service, digest) and the relations of `decisionStateCtes`.
+ */
+export function releaseDecisionCtes(): string {
+  return `
+rel AS (
+  SELECT r.id AS release_id, b.service, b.digest
+    FROM releases r, jsonb_to_recordset(r.builds) AS b(service text, digest text)
+   WHERE r.project_id = $1 AND r.id = ANY($2::uuid[])
+),
+dec AS (
+  SELECT rel.release_id::text || '|' || rel.service || '|' || x.stage AS subject,
+         x.seq, x.id, x.kind, x.service, x.stage, x.outcome, x.approval
+    FROM rel JOIN runs x ON x.project_id = $1 AND x.service = rel.service AND x.build_digest = rel.digest
+   WHERE x.stage = ANY($3::text[]) AND x.kind IN ${JUDGED_KINDS}
+),
+expected AS (SELECT NULL::text AS subject, NULL::text AS service, NULL::text AS stage WHERE false),
+acked AS (SELECT NULL::text AS subject WHERE false),
+${decisionStateCtes()}`;
+}

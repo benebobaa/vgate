@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runAgentAudit } from './agents.ts';
 import { createApp } from './app.ts';
+import { createCiOidc, type JsonFetcher } from './ci-oidc.ts';
 import { collectGarbage, purgeExpired } from './bundles.ts';
 import type { Config } from './config.ts';
 import { createPool, migrate } from './db.ts';
@@ -34,7 +35,7 @@ export interface RunningServer {
 
 export async function startServer(
   config: Config,
-  options: { migrationsDir?: string; workers?: boolean; hostname?: string } = {},
+  options: { migrationsDir?: string; workers?: boolean; hostname?: string; ciJsonFetcher?: JsonFetcher } = {},
 ): Promise<RunningServer> {
   const migrationsDir = options.migrationsDir ?? defaultMigrationsDir();
   await migrate(config.migrationsDatabaseUrl, migrationsDir);
@@ -48,6 +49,8 @@ export async function startServer(
     storage,
     notifier,
     oidc: config.oidc ? createOidcService(config.oidc) : null,
+    // The fetcher is injectable for tests (they serve the CI issuers' keys from memory); production uses https.
+    ciOidc: createCiOidc(config, options.ciJsonFetcher),
     migrationsDir,
   };
   const app = createApp(deps);

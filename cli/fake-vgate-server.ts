@@ -1,12 +1,20 @@
 /**
  * An in-process stand-in for the vgate server's runner API (apps/server/openapi.yaml: /runners/enroll,
- * /runners/self, /bundles, blobs, complete), for the tests of `vgate runner` and `vgate push`. It verifies what the
+ * /runners/self, /bundles, blobs, complete; and the stage ladder's /ci/token-exchange, releases, promotions and
+ * read-token GETs, docs/stages.md), for the tests of `vgate runner`, `vgate push`, `vgate release` and `vgate promote`,
+ * with a fake GitHub token endpoint (`/_github/token`) beside it. It verifies what the
  * real server must verify, with the real code: the manifest's signature (verifyEvidenceSignature, Ed25519 only),
  * validateManifest, the runner's project, every blob's SHA-256, and each document's own verdict against the
  * manifest's outcome. Test-only; not part of the CLI.
  */
-import { createHash, randomUUID, verify } from 'node:crypto';
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createHash, createPublicKey, randomUUID, verify } from 'node:crypto';
+import {
+  createServer,
+  type IncomingHttpHeaders,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { canonicalJson, verifyEvidenceSignature, type SignedEnvelope } from '../packages/verification/signing.ts';
 import { outcomeOf, validateManifest, type BundleManifest } from '../packages/schema/bundle.ts';
@@ -18,6 +26,34 @@ export interface FakeRunner {
   project: string;
   publicKey: string;
   revoked: boolean;
+  /** An ephemeral CI runner (POST /ci/token-exchange): the identity it acts as and when it stops working. */
+  ci?: { identity: FakeCiIdentity; expiresAt: number };
+}
+
+/** The CI identity every valid ID token of the fake server maps to (docs/stages.md "CI identities"). */
+export interface FakeCiIdentity {
+  id: string;
+  name: string;
+  project: string;
+  pushStages: string[];
+  canCreateReleases: boolean;
+  canPromote: string[];
+}
+
+export interface FakeRelease {
+  version: string;
+  commitSha: string;
+  changeId: string | null;
+  builds: Array<{ service: string; digest: string }>;
+  createdBy: { type: 'runner' | 'ci'; name: string };
+  /** Stage name to promotion id, in the order they were recorded. */
+  promoted: Map<string, string>;
+}
+
+/** What the fake says about entering a stage the release is next in line for (default: eligible). */
+export interface FakePolicy {
+  state: 'eligible' | 'blocked' | 'waiting';
+  reasons: string[];
 }
 
 export interface FakeBundle {
@@ -75,6 +111,31 @@ export interface FakeServer {
   jobs: FakeJob[];
   /** Every claim's body, in order. */
   claims: Array<Record<string, unknown>>;
+  /** Every request's headers, in order (to show what was and was not sent). */
+  seen: Array<{ method: string; path: string; headers: IncomingHttpHeaders }>;
+  /** The stage ladder, in order (null: the project has none: releases answer 409). */
+  stages: string[] | null;
+  /** The project the ladder and the releases belong to. */
+  project: string;
+  releases: Map<string, FakeRelease>;
+  /** Per stage: what the evidence says about entering it. */
+  policy: Map<string, FakePolicy>;
+  /** Read tokens (`vgr_...`) that may GET the project's releases. */
+  readTokens: Set<string>;
+  /** The identity ID tokens map to; undefined: no identity matches (403). */
+  ciIdentity: FakeCiIdentity | undefined;
+  /** The audience an ID token must carry (default: this server's URL). */
+  expectedAudience: string;
+  /** The bearer the fake GitHub token endpoint expects (`ACTIONS_ID_TOKEN_REQUEST_TOKEN`). */
+  githubRequestToken: string;
+  /** Every request to the fake GitHub token endpoint. */
+  githubTokenRequests: Array<{ audience: string | null; authorization: string | undefined; url: string }>;
+  /** Every token exchange body that reached the server. */
+  exchanges: Array<{ project: string; idToken: string; publicKey: string }>;
+  /** Makes an ID token valid for one exchange, for `audience` (what a CI job gets from its CI). */
+  issueIdToken: (audience: string) => string;
+  /** The URL of the fake GitHub token endpoint, with a query as GitHub's has (ACTIONS_ID_TOKEN_REQUEST_URL). */
+  githubTokenUrl: string;
   /** Queues a job; returns it. */
   queueJob: (job: Partial<FakeJob> & Pick<FakeJob, 'kind' | 'input' | 'project'>) => FakeJob;
   close: () => Promise<void>;
@@ -101,6 +162,33 @@ export async function startFakeServer(): Promise<FakeServer> {
     refusals: [] as string[],
     jobs: [] as FakeJob[],
     claims: [] as Array<Record<string, unknown>>,
+    seen: [] as FakeServer['seen'],
+    stages: ['sit', 'uat', 'production'] as string[] | null,
+    project: 'shop',
+    releases: new Map<string, FakeRelease>(),
+    policy: new Map<string, FakePolicy>(),
+    readTokens: new Set<string>(),
+    ciIdentity: undefined as FakeCiIdentity | undefined,
+    expectedAudience: '',
+    githubRequestToken: `ghs-request-${randomUUID()}`,
+    githubTokenRequests: [] as FakeServer['githubTokenRequests'],
+    exchanges: [] as FakeServer['exchanges'],
+  };
+  /** ID tokens issued and not yet exchanged, by `jti`. */
+  const idTokens = new Map<string, { audience: string; exp: number }>();
+  const issueIdToken = (audience: string): string => {
+    const jti = randomUUID();
+    const exp = Math.floor(Date.now() / 1000) + 600;
+    idTokens.set(jti, { audience, exp });
+    const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+    return `${b64({ alg: 'RS256', typ: 'JWT', kid: 'fake' })}.${b64({ iss: 'https://token.actions.githubusercontent.com', aud: audience, jti, exp })}.${Buffer.from('fake-signature-bytes').toString('base64url')}`;
+  };
+  const jtiOf = (token: string): string | undefined => {
+    try {
+      return (JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8')) as { jti?: string }).jti;
+    } catch {
+      return undefined;
+    }
   };
 
   /**
@@ -114,6 +202,7 @@ export async function startFakeServer(): Promise<FakeServer> {
     const signature = String(req.headers['x-vgate-runner-signature'] ?? '');
     const runner = state.runners.get(keyId);
     if (!runner || runner.revoked) return 'unknown or revoked runner key';
+    if (runner.ci && runner.ci.expiresAt < Date.now()) return 'unknown or revoked runner key';
     const at = Date.parse(date);
     if (Number.isNaN(at) || Math.abs(Date.now() - at) > 5 * 60_000) return 'X-Vgate-Date is missing or off';
     if (createHash('sha256').update(raw).digest('hex') !== bodySha)
@@ -135,6 +224,7 @@ export async function startFakeServer(): Promise<FakeServer> {
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     const method = req.method ?? 'GET';
     const path = new URL(req.url ?? '/', 'http://x').pathname;
+    state.seen.push({ method, path, headers: req.headers });
     const send = (status: number, body?: unknown) => {
       state.log.push({ method, path, status });
       if (body === undefined) {
@@ -179,6 +269,240 @@ export async function startFakeServer(): Promise<FakeServer> {
       };
       state.runners.set(runner.keyId, runner);
       return send(201, { runnerId: runner.id, keyId: runner.keyId, project });
+    }
+
+    // The stand-in for GitHub's token service: a job with `id-token: write` asks for a token for an audience.
+    if (method === 'GET' && path === '/_github/token') {
+      const url = new URL(req.url ?? '/', 'http://x');
+      const authorization = req.headers.authorization;
+      state.githubTokenRequests.push({
+        audience: url.searchParams.get('audience'),
+        authorization,
+        url: req.url ?? '',
+      });
+      if (authorization !== `bearer ${state.githubRequestToken}`)
+        return refuse(401, 'unauthorized', 'bad request token');
+      return send(200, { count: 1, value: issueIdToken(url.searchParams.get('audience') ?? '') });
+    }
+
+    if (method === 'POST' && path === '/api/v1/ci/token-exchange') {
+      const body = JSON.parse((await readBody(req)).toString('utf8')) as Record<string, unknown>;
+      const { project, idToken, publicKey } = body as { project?: string; idToken?: string; publicKey?: string };
+      if (typeof project !== 'string' || typeof idToken !== 'string' || typeof publicKey !== 'string')
+        return refuse(400, 'bad_request', 'project, idToken and publicKey are required');
+      state.exchanges.push({ project, idToken, publicKey });
+      const jti = jtiOf(idToken);
+      const issued = jti === undefined ? undefined : idTokens.get(jti);
+      if (!issued) return refuse(401, 'unauthorized', `the ID token ${idToken} is not valid or was already exchanged`);
+      idTokens.delete(jti!);
+      if (issued.audience !== (state.expectedAudience || `http://127.0.0.1:${port}`))
+        return refuse(401, 'unauthorized', `the ID token's audience is ${issued.audience}`);
+      const identity = state.ciIdentity;
+      if (!identity || identity.project !== project) return refuse(403, 'forbidden', 'no CI identity matches this job');
+      let pem: string;
+      try {
+        pem = createPublicKey({ key: Buffer.from(publicKey, 'base64'), format: 'der', type: 'spki' })
+          .export({ type: 'spki', format: 'pem' })
+          .toString();
+      } catch {
+        return refuse(400, 'bad_request', 'publicKey must be a base64 DER Ed25519 public key');
+      }
+      const runner: FakeRunner = {
+        id: randomUUID(),
+        name: identity.name,
+        keyId: '',
+        project,
+        publicKey: pem,
+        revoked: false,
+      };
+      // As the real server (apps/server/src/routes/runners.ts): ed25519: + the first 32 hex of sha256(SPKI DER).
+      runner.keyId = `ed25519:${createHash('sha256').update(Buffer.from(publicKey, 'base64')).digest('hex').slice(0, 32)}`;
+      const expiresAt = Date.now() + 3_600_000;
+      runner.ci = { identity, expiresAt };
+      state.runners.set(runner.keyId, runner);
+      return send(200, {
+        runnerId: runner.id,
+        keyId: runner.keyId,
+        expiresAt: new Date(expiresAt).toISOString(),
+        identity: { id: identity.id, name: identity.name },
+        pushStages: identity.pushStages,
+        canCreateReleases: identity.canCreateReleases,
+        canPromote: identity.canPromote,
+      });
+    }
+
+    const releaseRoute = /^\/api\/v1\/projects\/([^/]+)\/releases(?:\/([^/]+)(?:\/(promotions))?)?$/.exec(path);
+    if (releaseRoute) {
+      const [, slug, version, promotions] = releaseRoute;
+      const ladderOf = (release: FakeRelease) => {
+        const stages = state.stages ?? [];
+        return stages.map((stage, i) => {
+          const promoted = release.promoted.has(stage);
+          const before = i > 0 ? stages[i - 1] : undefined;
+          const policy = state.policy.get(stage) ?? { state: 'eligible' as const, reasons: [] };
+          const reachedBefore = before !== undefined && release.promoted.has(before);
+          const stageState = promoted ? 'promoted' : reachedBefore ? policy.state : 'not-reached';
+          return {
+            stage,
+            state: stageState,
+            services: [],
+            signOffs: [],
+            signOffRequired: 0,
+            signOffMet: true,
+            reasons: promoted
+              ? []
+              : reachedBefore
+                ? policy.state === 'eligible'
+                  ? []
+                  : policy.reasons
+                : [`${before} is not promoted`],
+          };
+        });
+      };
+      const show = (release: FakeRelease) => ({
+        id: randomUUID(),
+        version: release.version,
+        commitSha: release.commitSha,
+        changeId: release.changeId,
+        builds: release.builds,
+        createdAt: new Date().toISOString(),
+        createdBy: release.createdBy,
+        ladder: ladderOf(release),
+      });
+      if (slug !== state.project) {
+        await readBody(req);
+        return refuse(404, 'not_found', 'no such project');
+      }
+      if (method === 'GET') {
+        // As the real server: a read token acts as a stakeholder of this project, on GET only. Nothing else reads.
+        const header = req.headers.authorization ?? '';
+        const token = /^Bearer (vgr_[A-Za-z0-9_-]{43})$/.exec(header)?.[1];
+        if (!token || !state.readTokens.has(token))
+          return refuse(
+            401,
+            'unauthorized',
+            `a read token is needed (${header ? 'this one is unknown' : 'none sent'})`,
+          );
+        if (!state.stages) return refuse(409, 'conflict', 'this project has no stage ladder');
+        if (version === undefined || promotions)
+          return refuse(404, 'not_found', 'only GET /projects/{slug}/releases/{version} is in the fake');
+        const release = state.releases.get(version);
+        if (!release) return refuse(404, 'not_found', 'no such release');
+        return send(200, show(release));
+      }
+      if (method === 'POST') {
+        const raw = await readBody(req);
+        const runner = signedRunner(req, path, raw);
+        if (typeof runner === 'string') return refuse(401, 'unauthorized', runner);
+        if (runner.project !== slug) return refuse(403, 'forbidden', 'this runner belongs to another project');
+        let body: Record<string, unknown>;
+        try {
+          body = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        } catch {
+          return refuse(400, 'bad_request', 'the body is not JSON');
+        }
+        const actor = { type: runner.ci ? ('ci' as const) : ('runner' as const), name: runner.name };
+        if (version === undefined) {
+          // POST /projects/{slug}/releases
+          const problems: string[] = [];
+          const keys = Object.keys(body);
+          if (keys.some((k) => !['version', 'commitSha', 'changeId', 'builds'].includes(k)))
+            problems.push('unknown property');
+          if (typeof body.version !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/.test(body.version))
+            problems.push('version');
+          if (typeof body.commitSha !== 'string' || !/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(body.commitSha))
+            problems.push('commitSha');
+          if (
+            body.changeId !== undefined &&
+            (typeof body.changeId !== 'string' ||
+              !/^(pr-[1-9][0-9]{0,9}|mr-[1-9][0-9]{0,9}|branch-[a-z0-9][a-z0-9-]{0,80}-[0-9a-f]{8})$/.test(
+                body.changeId,
+              ))
+          )
+            problems.push('changeId');
+          const builds = body.builds;
+          if (!Array.isArray(builds) || builds.length < 1 || builds.length > 100) problems.push('builds');
+          else {
+            const services = new Set<string>();
+            for (const b of builds as Array<Record<string, unknown>>) {
+              if (
+                typeof b?.service !== 'string' ||
+                !/^[a-z0-9][a-z0-9-]{0,62}$/.test(b.service) ||
+                typeof b.digest !== 'string' ||
+                !/^sha256:[0-9a-f]{64}$/.test(b.digest) ||
+                Object.keys(b).length !== 2 ||
+                services.has(b.service)
+              )
+                problems.push(`builds ${JSON.stringify(b)}`);
+              else services.add(b.service);
+            }
+          }
+          if (problems.length > 0) return refuse(400, 'bad_request', 'the release is not valid', problems);
+          if (runner.ci && !runner.ci.identity.canCreateReleases)
+            return refuse(403, 'forbidden', 'this CI identity may not create releases');
+          if (!state.stages) return refuse(409, 'conflict', 'this project has no stage ladder');
+          const incoming = {
+            version: body.version as string,
+            commitSha: body.commitSha as string,
+            changeId: (body.changeId as string | undefined) ?? null,
+            builds: (body.builds as FakeRelease['builds']).map(({ service, digest }) => ({ service, digest })),
+          };
+          const known = state.releases.get(incoming.version);
+          const sameContent = (a: typeof incoming, b: typeof incoming) => {
+            const content = ({ version, commitSha, changeId, builds }: typeof incoming) =>
+              canonicalJson({
+                version,
+                commitSha,
+                changeId,
+                builds: [...builds].sort((x, y) => x.service.localeCompare(y.service)),
+              });
+            return content(a) === content(b);
+          };
+          if (known) {
+            if (!sameContent(incoming, known))
+              return refuse(409, 'conflict', `release ${incoming.version} exists with other content`);
+            return send(200, show(known));
+          }
+          const release: FakeRelease = { ...incoming, createdBy: actor, promoted: new Map() };
+          release.promoted.set(state.stages[0], randomUUID());
+          state.releases.set(release.version, release);
+          return send(201, show(release));
+        }
+        if (promotions) {
+          // POST /projects/{slug}/releases/{version}/promotions
+          const release = state.releases.get(version);
+          if (!release) return refuse(404, 'not_found', 'no such release');
+          if (!state.stages) return refuse(409, 'conflict', 'this project has no stage ladder');
+          const to = body.to;
+          if (Object.keys(body).length !== 1 || typeof to !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(to))
+            return refuse(400, 'bad_request', 'to must be a stage name');
+          if (runner.ci && !runner.ci.identity.canPromote.includes(to))
+            return refuse(403, 'forbidden', `this CI identity may not promote to ${to}`);
+          const index = state.stages.indexOf(to);
+          if (index < 0) return refuse(400, 'bad_request', `${to} is not a stage of the ladder`);
+          const promotion = (id: string) => ({
+            id,
+            stage: to,
+            at: new Date().toISOString(),
+            by: actor,
+            evidence: { runIds: [], signOffIds: [] },
+          });
+          if (release.promoted.has(to)) return send(200, promotion(release.promoted.get(to)!));
+          const ladder = ladderOf(release)[index];
+          if (ladder.state !== 'eligible') {
+            state.refusals.push(`not eligible for ${to}`);
+            return send(409, {
+              error: 'conflict',
+              message: `release ${version} is not eligible for ${to}`,
+              reasons: ladder.reasons,
+            });
+          }
+          const id = randomUUID();
+          release.promoted.set(to, id);
+          return send(201, promotion(id));
+        }
+        return refuse(404, 'not_found', `no route ${method} ${path}`);
+      }
     }
 
     if (method === 'POST' && path === '/api/v1/runners/jobs/claim') {
@@ -331,6 +655,9 @@ export async function startFakeServer(): Promise<FakeServer> {
       if (problems.length > 0) return refuse(422, 'unprocessable', 'the manifest is not valid', problems);
       if (manifest.project !== runner.project)
         return refuse(403, 'forbidden', `this runner belongs to project ${runner.project}, not ${manifest.project}`);
+      if (runner.ci && !runner.ci.identity.pushStages.includes(manifest.stage))
+        return refuse(422, 'unprocessable', `this CI identity may not push to stage ${manifest.stage}`);
+      if (runner.ci && runner.ci.expiresAt < Date.now()) return bundleRefused('the CI credential has expired.');
       const known = state.bundles.get(manifest.id);
       if (known && canonicalJson(known.manifest) !== canonicalJson(manifest))
         return refuse(409, 'conflict', 'a different manifest already has this id');
@@ -412,14 +739,16 @@ export async function startFakeServer(): Promise<FakeServer> {
     state.jobs.push(full);
     return full;
   };
-  return {
+  // The state itself, not a copy: a test sets `server.stages` or `server.ciIdentity` and the handlers see it.
+  return Object.assign(state, {
     url: `http://127.0.0.1:${port}`,
-    ...state,
+    issueIdToken,
+    githubTokenUrl: `http://127.0.0.1:${port}/_github/token?api-version=2.0`,
     queueJob,
     close: () =>
       new Promise<void>((done) => {
         server.closeAllConnections();
         server.close(() => done());
       }),
-  };
+  });
 }

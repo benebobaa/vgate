@@ -925,6 +925,14 @@ fieldset {
   color: var(--accent);
 }
 
+.origin--ci {
+  color: var(--text-2);
+}
+
+.origin--ci .icon {
+  color: var(--accent);
+}
+
 .origin--manual {
   padding: 2px 8px 2px 6px;
   border-radius: var(--radius-sm);

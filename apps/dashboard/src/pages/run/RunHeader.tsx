@@ -1,4 +1,4 @@
-import type { RunDetail } from '../../api/types.ts';
+import type { RunDetail, RunOrigin } from '../../api/types.ts';
 import { Chip, OriginBadge, ToneBadge } from '../../components/Badges.tsx';
 import { Icon } from '../../components/Icon.tsx';
 import { Mono, RelativeTime } from '../../components/ui.tsx';
@@ -57,6 +57,43 @@ export function ExternalLink({ href, children }: { href: string | undefined; chi
       </span>
       <span className="link__host">{new URL(href).host}</span>
     </a>
+  );
+}
+
+/**
+ * The CI job behind a run pushed with a CI credential: the identity vouching for it and the OIDC claims of the job.
+ * The claims are verified by the server but come from the CI system: shown as text, never as links.
+ */
+export function CiOrigin({ origin }: { origin: RunOrigin }) {
+  const { t } = useI18n();
+  const ci = origin.ci;
+  if (origin.type !== 'ci' || !ci) return null;
+  const rows: Array<[string, string | undefined, boolean]> = [
+    [t.origin.ciIdentity, ci.identity.name, false],
+    [t.origin.ciRepository, ci.claims.repository, true],
+    [t.origin.ciRef, ci.claims.ref, true],
+    [t.origin.ciWorkflow, ci.claims.workflow, true],
+    [t.origin.ciRun, ci.claims.runId, true],
+    [t.origin.ciActor, ci.claims.actor, false],
+    [t.origin.ciSha, ci.claims.sha ? shortSha(ci.claims.sha) : undefined, true],
+  ];
+  return (
+    <section className="ci-origin" aria-label={t.origin.ciTitle}>
+      <p className="ci-origin__title">
+        <Icon name="terminal" size={14} />
+        {t.origin.ciTitle}
+      </p>
+      <dl className="ci-origin__facts">
+        {rows
+          .filter(([, value]) => value)
+          .map(([label, value, mono]) => (
+            <div key={label}>
+              <dt>{label}</dt>
+              <dd>{mono ? <Mono title={value}>{value}</Mono> : value}</dd>
+            </div>
+          ))}
+      </dl>
+    </section>
   );
 }
 
@@ -130,6 +167,7 @@ export function RunHeader({
             </ToneBadge>
           )}
         </div>
+        <CiOrigin origin={run.origin} />
       </div>
       <dl className="facts">
         <div>

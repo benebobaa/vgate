@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { en } from './en.ts';
 import { id } from './id.ts';
@@ -45,6 +46,11 @@ describe('dictionaries', () => {
     expect(id.origin.manualLong).toBe('Hasil manual — belum terverifikasi');
     expect(id.agentSettings.stop).toBe('Hentikan semua pekerjaan agen');
     expect(id.agents.evidenceBacked).toBe('Didukung bukti');
+    expect(id.nav.releases).toBe('Rilis');
+    expect(id.releases.state.promoted).toBe('Sudah dipromosikan');
+    expect(id.releases.state['not-reached']).toBe('Belum tercapai');
+    expect(id.readTokens.shownOnce).toContain('hanya ditampilkan sekali');
+    expect(id.stages.title).toBe('Tangga tahap');
   });
 });
 
@@ -61,5 +67,15 @@ describe('pickLocale', () => {
   });
   it('else English, ignoring junk in storage', () => {
     expect(pickLocale('fr', undefined, ['de-DE'])).toBe('en');
+  });
+});
+
+describe('audit log', () => {
+  it('labels every action the server can record, in both languages', () => {
+    const source = readFileSync(new URL('../../../server/src/audit.ts', import.meta.url), 'utf8');
+    const union = /export type AuditAction =([\s\S]*?);/.exec(source)?.[1] ?? '';
+    const actions = [...union.matchAll(/'([a-z_.]+)'/g)].map((m) => m[1] ?? '');
+    expect(actions.length).toBeGreaterThan(30);
+    for (const dict of [en, id]) expect(actions.filter((a) => !(a in dict.audit.actions))).toEqual([]);
   });
 });

@@ -2,7 +2,7 @@
  * The whole story against the real server and the real CLI: first-run setup, a project, its people, a runner enrolled
  * with `vgate runner enroll`, signed evidence pushed with `vgate push`, sign-off by a stakeholder in another session,
  * a manual result its uploader cannot approve, the audit chain, a signed webhook delivery, and the language saved on
- * the account.
+ * the account; then the agents (M2b) and the stage ladder with releases, sign-offs and promotions (M2c).
  */
 import { createHmac } from 'node:crypto';
 import { mkdirSync, readFileSync } from 'node:fs';
@@ -16,10 +16,15 @@ import type {
   Job,
   JobPage,
   Kpis,
+  AuditPage,
   Me,
+  ReadToken,
+  Release,
+  ReleasePage,
   RunDetail,
   SetupState,
   Stats,
+  StageLadder,
 } from '../src/api/types.ts';
 import { shopScreenshot } from '../e2e/support/png.ts';
 import {
@@ -32,6 +37,17 @@ import {
   SCREENSHOTS,
 } from './support/evidence.ts';
 import { agentFixture } from './support/agent-fixture.ts';
+import {
+  ORDERS,
+  ORDERS_DIGEST,
+  ORDERS_OTHER_DIGEST,
+  PAYMENTS,
+  PAYMENTS_DIGEST,
+  RELEASE,
+  RELEASE_COMMIT,
+  releaseDecision,
+  type Verdict,
+} from './support/ladder.ts';
 import { freePort, githubRequests, readState, vgate, webhookReceiver, type Delivery } from './support/stack.ts';
 
 test.describe.configure({ mode: 'serial' });
@@ -837,6 +853,569 @@ test('agents: `vgate runner serve --once --unsafe-worktree` verifies a pull requ
   await expect(engineer.locator('.change-head')).toContainText('Rejected');
   // And GitHub hears it on the pull request's head commit.
   await expect.poll(() => statuses().at(-1)?.body.state, { timeout: 20_000 }).toBe('failure');
+});
+
+// ------------------------------------------------------------------------------------------------ M2c: stage ladder
+// docs/stages.md end to end: the ladder defined in the dashboard, a release created by the real CLI, evidence pushed
+// with `vgate push --build-digest`, `vgate promote --check` with a read token, sign-offs and promotions by people
+// whose role allows them. Every step asserts what a person sees and what the server says. CI OIDC is not covered: it
+// needs a real issuer (an https JWKS the server can reach), which this harness does not serve.
+// VGATE_E2E_M2C=0 skips them (a server and CLI built before M2c).
+const M2C = process.env.VGATE_E2E_M2C !== '0';
+const LADDER = [
+  { name: 'sit', required: 1, roles: ['QA lead', 'Admin'] },
+  { name: 'uat', required: 1, roles: ['Stakeholder'] },
+  { name: 'production', required: 2, roles: ['QA lead', 'Admin'] },
+];
+const releasePath = `/api/v1/projects/${SLUG}/releases/${RELEASE}`;
+let readToken = '';
+
+/** A write through the person's own session (the CSRF header the dashboard sends). */
+async function send(page: Page, method: 'POST' | 'PUT', path: string, data: unknown) {
+  const me = await get<Me>(page, '/api/v1/auth/me');
+  return page.request.fetch(path, { method, data, headers: { 'X-Vgate-CSRF': me.csrfToken } });
+}
+
+const release = (page: Page) => get<Release>(page, releasePath);
+function stageOf(r: Release, stage: string) {
+  const found = r.ladder.find((s) => s.stage === stage);
+  if (!found) throw new Error(`the release has no stage ${stage}`);
+  return found;
+}
+
+/** `vgate promote --check` the way a CD pipeline runs it: a read token, nothing signed. */
+function check(to: string) {
+  return vgate(
+    ['promote', '--release', RELEASE, '--to', to, '--check', '--server', state.url, '--project', SLUG],
+    home,
+    {
+      VGATE_READ_TOKEN: readToken,
+    },
+  );
+}
+const checkData = (r: ReturnType<typeof vgate>) =>
+  (r.json?.data ?? {}) as { state?: string; reasons?: string[]; to?: string };
+
+/** The real `vgate push` of one service's decision, bound to a build with --build-digest (or to none). */
+function pushDecision(name: string, stage: string, service: string, verdict: Verdict, digest?: string) {
+  const dir = join(state.tmp, `ladder-${name}`);
+  releaseDecision(
+    dir,
+    service,
+    verdict,
+    `${name}: ${service} ${verdict === 'merge' ? 'passed' : 'failed'} at ${stage}`,
+  );
+  const pushed = vgate(
+    ['push', '--root', dir, '--project', SLUG, '--stage', stage, ...(digest ? ['--build-digest', digest] : [])],
+    home,
+  );
+  expect(pushed.code, `${pushed.stdout}\n${pushed.stderr}`).toBe(0);
+  expect(pushed.json?.ok).toBe(true);
+}
+
+/** Opens the release the way a person does: from the Releases list (a direct link is tested on its own below). */
+async function openRelease(page: Page) {
+  await page.goto(`/p/${SLUG}/releases`);
+  await page.getByRole('link', { name: RELEASE, exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/releases/${RELEASE.replace(/\./g, '\\.')}$`));
+  await expect(page.getByRole('heading', { name: RELEASE, level: 1 })).toBeVisible();
+}
+const card = (page: Page, stage: string) =>
+  page.locator('section.stage-card').filter({ has: page.getByRole('heading', { name: stage, exact: true, level: 2 }) });
+const chip = (page: Page, stage: string) =>
+  page.getByRole('list', { name: `Stage ladder of release ${RELEASE}` }).locator('.ladder__chip', { hasText: stage });
+const serviceRow = (page: Page, stage: string, service: string) =>
+  card(page, stage)
+    .getByRole('table', { name: /^Services/ })
+    .locator('tbody tr', { hasText: service });
+const signOffForm = (page: Page, stage: string) => page.getByRole('radiogroup', { name: `Sign off at ${stage}` });
+
+/** The stakeholder chose Bahasa Indonesia earlier in the story: back to English for this part. */
+async function inEnglish(page: Page) {
+  await page.goto(`/p/${SLUG}`);
+  await expect(page.getByRole('group', { name: /^(Language|Bahasa)$/ })).toBeVisible();
+  if ((await page.getByRole('group', { name: 'Bahasa' }).count()) > 0)
+    await page.getByRole('group', { name: 'Bahasa' }).getByRole('button', { name: 'EN' }).click();
+  await expect(page.getByRole('group', { name: 'Language' })).toBeVisible();
+}
+
+test('ladder: the admin defines sit, uat and production in Settings, Stage ladder; a stakeholder only reads it', async () => {
+  test.skip(!M2C, 'VGATE_E2E_M2C=0: a server without the stage ladder');
+  await admin.goto(`/p/${SLUG}/releases`);
+  // No ladder yet: the contract's 409 shows as a next step, not an error.
+  await expect(admin.getByText('This project has no stage ladder.')).toBeVisible();
+  await admin.getByRole('link', { name: 'Set up the stage ladder' }).click();
+  await expect(admin).toHaveURL(new RegExp(`/p/${SLUG}/settings/stages$`));
+  await expect(admin.getByText('This project has no stage ladder yet.')).toBeVisible();
+  await expectAccessible(admin);
+
+  for (const [i, stage] of LADDER.entries()) {
+    await admin.getByRole('button', { name: 'Add a stage' }).click();
+    const row = admin.locator('.stage-row').nth(i);
+    await row.getByLabel('Stage name').fill(stage.name);
+    await row.getByLabel('Sign-offs required').selectOption(String(stage.required));
+    for (const role of stage.roles) await row.getByLabel(role).check();
+  }
+  await admin.getByRole('button', { name: 'Save the ladder' }).click();
+  await expect(admin.getByText('Stage ladder saved.')).toBeVisible();
+
+  const ladder = await get<StageLadder>(admin, `/api/v1/projects/${SLUG}/stages`);
+  expect(ladder.stages).toEqual([
+    { name: 'sit', signOff: { required: 1, roles: ['qa_lead', 'admin'] } },
+    { name: 'uat', signOff: { required: 1, roles: ['stakeholder'] } },
+    { name: 'production', signOff: { required: 2, roles: ['qa_lead', 'admin'] } },
+  ]);
+  expect(ladder.updatedBy).toBe(ADMIN.name);
+  await admin.reload();
+  await expect(admin.locator('.stage-row')).toHaveCount(3);
+  await expect(admin.locator('.stage-row').nth(1).getByLabel('Stage name')).toHaveValue('uat');
+  await expect(admin.locator('.stage-row').nth(1).getByLabel('Stakeholder')).toBeChecked();
+  await expect(admin.locator('.stage-row').nth(1).getByLabel('Admin')).not.toBeChecked();
+  await expectAccessible(admin);
+
+  // The stakeholder reads the ladder and has no way to edit it; the server refuses a direct write all the same.
+  await inEnglish(stakeholder);
+  await stakeholder.goto(`/p/${SLUG}/settings/stages`);
+  await expect(stakeholder.getByText('Only project admins change the ladder. You can read it here.')).toBeVisible();
+  await expect(stakeholder.locator('.stage-row')).toHaveCount(3);
+  await expect(stakeholder.getByRole('button', { name: 'Save the ladder' })).toHaveCount(0);
+  await expect(stakeholder.getByRole('button', { name: 'Add a stage' })).toHaveCount(0);
+  const refused = await send(stakeholder, 'PUT', `/api/v1/projects/${SLUG}/stages`, {
+    stages: [{ name: 'prod', signOff: { required: 0, roles: [] } }],
+  });
+  expect(refused.status()).toBe(403);
+  expect((await get<StageLadder>(admin, `/api/v1/projects/${SLUG}/stages`)).stages).toHaveLength(3);
+});
+
+test('release: the real CLI creates 1.0.0 with two services and two digests; it appears on the Releases page at sit', async () => {
+  test.skip(!M2C, 'VGATE_E2E_M2C=0: a server without the stage ladder');
+  const args = [
+    'release',
+    'create',
+    '--version',
+    RELEASE,
+    '--build',
+    `${ORDERS}=${ORDERS_DIGEST}`,
+    '--build',
+    `${PAYMENTS}=${PAYMENTS_DIGEST}`,
+    '--commit',
+    RELEASE_COMMIT,
+  ];
+  const created = vgate(args, home);
+  expect(created.code, `${created.stdout}\n${created.stderr}`).toBe(0);
+  expect(created.json?.ok).toBe(true);
+  // A release never changes: the same content again is a no-op, other content under the same version is refused.
+  expect(vgate(args, home).code).toBe(0);
+  const other = vgate(
+    [
+      'release',
+      'create',
+      '--version',
+      RELEASE,
+      '--build',
+      `${ORDERS}=${ORDERS_OTHER_DIGEST}`,
+      '--commit',
+      RELEASE_COMMIT,
+    ],
+    home,
+  );
+  expect(other.code).toBe(1);
+
+  await admin.goto(`/p/${SLUG}/releases`);
+  const row = admin.locator('.release', { hasText: RELEASE });
+  await expect(row).toHaveCount(1);
+  await expect(row).toContainText(RELEASE_COMMIT.slice(0, 7));
+  await expect(row).toContainText(ORDERS);
+  await expect(row).toContainText(PAYMENTS);
+  await expect(row).toContainText('ci-e2e (runner)');
+  await expect(chip(admin, 'sit')).toContainText('Promoted');
+  await expect(chip(admin, 'sit')).toContainText('now');
+  await expect(chip(admin, 'uat')).toContainText('Waiting');
+  await expect(chip(admin, 'production')).toContainText('Not reached');
+
+  const page = await get<ReleasePage>(admin, `/api/v1/projects/${SLUG}/releases`);
+  expect(page.items.map((r) => r.version)).toEqual([RELEASE]);
+  const server = await release(admin);
+  expect(server).toMatchObject({
+    version: RELEASE,
+    commitSha: RELEASE_COMMIT,
+    builds: [
+      { service: ORDERS, digest: ORDERS_DIGEST },
+      { service: PAYMENTS, digest: PAYMENTS_DIGEST },
+    ],
+    createdBy: { type: 'runner', name: 'ci-e2e' },
+  });
+  expect(server.ladder.map((s) => [s.stage, s.state])).toEqual([
+    ['sit', 'promoted'],
+    ['uat', 'waiting'],
+    ['production', 'not-reached'],
+  ]);
+});
+
+test('read token: the admin creates one (shown once); promote --check exits 1 with reasons while evidence and sign-off are missing', async () => {
+  test.skip(!M2C, 'VGATE_E2E_M2C=0: a server without read tokens');
+  await admin.goto(`/p/${SLUG}/settings/tokens`);
+  await expect(admin.getByText('No read token has been created.')).toBeVisible();
+  await expectAccessible(admin);
+  await admin.getByRole('button', { name: 'New read token' }).first().click();
+  const create = admin.getByRole('dialog', { name: 'Create a read token' });
+  await create.getByLabel('Name').fill('deploy pipeline');
+  await create.getByRole('button', { name: 'Create the token' }).click();
+  const shown = admin.getByRole('dialog', { name: 'Read token' });
+  await expect(shown.getByText('It is shown only once')).toBeVisible();
+  readToken = ((await shown.locator('.copy__value').textContent()) ?? '').trim();
+  expect(readToken).toMatch(/^vgr_[A-Za-z0-9_-]{43}$/);
+  await shown.getByRole('button', { name: 'Done' }).click();
+
+  // Listed with its name and state, never with its value; the server keeps only a hash.
+  const row = admin.locator('tbody tr', { hasText: 'deploy pipeline' });
+  await expect(row).toContainText('Active');
+  await expect(row).toContainText(ADMIN.name);
+  await admin.reload();
+  await expect(admin.locator('tbody tr', { hasText: 'deploy pipeline' })).toContainText('Active');
+  await expect(admin.locator('body')).not.toContainText(readToken);
+  const tokens = await get<ReadToken[]>(admin, `/api/v1/projects/${SLUG}/tokens`);
+  expect(tokens).toHaveLength(1);
+  expect(tokens[0]).toMatchObject({ name: 'deploy pipeline', createdBy: ADMIN.name, revokedAt: null });
+  expect(JSON.stringify(tokens)).not.toContain(readToken);
+
+  // The token reads this project and does nothing else.
+  const auth = { authorization: `Bearer ${readToken}` };
+  const read = await fetch(`${state.url}${releasePath}`, { headers: auth });
+  expect(read.status).toBe(200);
+  const write = await fetch(`${state.url}${releasePath}/promotions`, {
+    method: 'POST',
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ to: 'uat' }),
+  });
+  expect(write.status).toBe(403);
+  expect((await fetch(`${state.url}/api/v1/projects`, { headers: auth })).status).toBe(403);
+  expect(
+    (await fetch(`${state.url}${releasePath}`, { headers: { authorization: `Bearer vgr_${'x'.repeat(43)}` } })).status,
+  ).toBe(401);
+
+  // A pipeline asks, and is told no, with the reasons: nothing was decided at sit yet.
+  const asked = check('uat');
+  expect(asked.code, `${asked.stdout}\n${asked.stderr}`).toBe(1);
+  expect(asked.json?.ok).toBe(false);
+  expect(checkData(asked).state).toBe('waiting');
+  const reasons = checkData(asked).reasons ?? [];
+  expect(reasons).toContain(`${ORDERS} at sit: no decision run on ${ORDERS_DIGEST} at sit yet`);
+  expect(reasons).toContain(`${PAYMENTS} at sit: no decision run on ${PAYMENTS_DIGEST} at sit yet`);
+  expect(reasons).toContain('sign-off at sit: 0 of 1 approvals');
+  // It was used: the list says when (at most once a minute, but the first use always shows).
+  expect((await get<ReadToken[]>(admin, `/api/v1/projects/${SLUG}/tokens`))[0]?.lastUsedAt).toBeTruthy();
+});
+
+test('evidence: a failing service blocks sit, a passing re-run and a pass on the same digest lift it, another digest never counts', async () => {
+  test.skip(!M2C, 'VGATE_E2E_M2C=0: a server without the stage ladder');
+  // Orders fails on the release's digest, payments passes on its own.
+  pushDecision('sit-orders-fail', 'sit', ORDERS, 'blocked', ORDERS_DIGEST);
+  pushDecision('sit-payments-pass', 'sit', PAYMENTS, 'merge', PAYMENTS_DIGEST);
+
+  await openRelease(admin);
+  await expect(chip(admin, 'uat')).toContainText('Blocked');
+  await expect(card(admin, 'uat').locator('.stage-state')).toContainText('Blocked');
+  const why = card(admin, 'uat').locator('.stage-card__reasons');
+  await expect(why).toContainText('Why it cannot enter this stage yet');
+  await expect(why).toContainText(`${ORDERS} at sit: the latest decision run failed`);
+  await expect(serviceRow(admin, 'sit', ORDERS)).toContainText('Failed');
+  await expect(serviceRow(admin, 'sit', ORDERS)).toContainText('the latest decision run failed');
+  await expect(serviceRow(admin, 'sit', PAYMENTS)).toContainText('Clear');
+  await expect(serviceRow(admin, 'sit', ORDERS).getByRole('link', { name: /Open run/ })).toBeVisible();
+  const blocked = await release(admin);
+  const sit = stageOf(blocked, 'sit');
+  expect(stageOf(blocked, 'uat').state).toBe('blocked');
+  expect(sit.services.map((s) => [s.service, s.digest, s.state])).toEqual([
+    [ORDERS, ORDERS_DIGEST, 'failure'],
+    [PAYMENTS, PAYMENTS_DIGEST, 'success'],
+  ]);
+  const failedRunId = sit.services[0]?.lastRunId;
+  expect(failedRunId).toBeTruthy();
+  const failedRun = await get<RunDetail>(admin, `/api/v1/runs/${failedRunId}`);
+  expect(failedRun).toMatchObject({ kind: 'decision', outcome: 'failed', service: ORDERS });
+  expect(check('uat').code).toBe(1);
+  expect(checkData(check('uat')).state).toBe('blocked');
+
+  // A passing orders decision on ANOTHER build, and one that names no build at all, count for nothing here.
+  pushDecision('sit-orders-other-digest', 'sit', ORDERS, 'merge', ORDERS_OTHER_DIGEST);
+  pushDecision('sit-orders-no-digest', 'sit', ORDERS, 'merge');
+  const stillBlocked = await release(admin);
+  expect(stageOf(stillBlocked, 'uat').state).toBe('blocked');
+  expect(stageOf(stillBlocked, 'sit').services[0]).toMatchObject({
+    service: ORDERS,
+    state: 'failure',
+    lastRunId: failedRunId,
+  });
+  await openRelease(admin);
+  await expect(serviceRow(admin, 'sit', ORDERS)).toContainText('Failed');
+  await expect(chip(admin, 'uat')).toContainText('Blocked');
+  // The runs exist (the other build's run is listed) but belong to no release.
+  const runs = await get<{ items: Array<{ service?: string | null; stage?: string }> }>(
+    admin,
+    `/api/v1/projects/${SLUG}/runs?kind=decision&stage=sit`,
+  );
+  expect(runs.items.filter((r) => r.service === ORDERS)).toHaveLength(3);
+
+  // Orders passes on the release's digest: the clear decision is the latest of its group, so the failure is lifted.
+  pushDecision('sit-orders-pass', 'sit', ORDERS, 'merge', ORDERS_DIGEST);
+  await openRelease(admin);
+  await expect(serviceRow(admin, 'sit', ORDERS)).toContainText('Clear');
+  await expect(serviceRow(admin, 'sit', PAYMENTS)).toContainText('Clear');
+  // Clear everywhere, but the stage asks for one sign-off by a QA lead or an admin: waiting, not eligible.
+  await expect(chip(admin, 'uat')).toContainText('Waiting');
+  await expect(card(admin, 'uat').locator('.stage-card__reasons')).toContainText('sign-off at sit: 0 of 1 approvals');
+  await expect(card(admin, 'uat').locator('.stage-card__reasons')).not.toContainText('decision run');
+  await expect(card(admin, 'sit')).toContainText('1 person must approve');
+  await expect(card(admin, 'sit')).toContainText('Not met');
+  await expect(admin.getByRole('button', { name: 'Promote to uat' })).toHaveCount(0);
+  await expectAccessible(admin);
+  await admin.screenshot({ path: test.info().outputPath('real-release-waiting.png'), fullPage: true });
+  const waiting = await release(admin);
+  expect(stageOf(waiting, 'uat')).toMatchObject({
+    state: 'waiting',
+    reasons: ['sign-off at sit: 0 of 1 approvals'],
+  });
+  expect(stageOf(waiting, 'sit')).toMatchObject({ signOffRequired: 1, signOffMet: false, signOffs: [] });
+  expect(stageOf(waiting, 'sit').services.map((s) => s.state)).toEqual(['success', 'success']);
+  expect(checkData(check('uat')).state).toBe('waiting');
+  expect(check('uat').code).toBe(1);
+});
+
+test('sign-off at sit: the stakeholder has no control and a direct call is 403; the QA lead signs, then promote --check exits 0', async () => {
+  test.skip(!M2C, 'VGATE_E2E_M2C=0: a server without the stage ladder');
+  await openRelease(stakeholder);
+  await expect(card(stakeholder, 'sit')).toContainText(
+    'Your role here is Stakeholder. Sign-off at this stage is for: QA lead, Admin.',
+  );
+  await expect(signOffForm(stakeholder, 'sit')).toHaveCount(0);
+  await expect(stakeholder.getByRole('button', { name: 'Approve this release' })).toHaveCount(0);
+  // The server does not trust the page.
+  const direct = await send(stakeholder, 'POST', `${releasePath}/signoffs`, { stage: 'sit', decision: 'approve' });
+  expect(direct.status()).toBe(403);
+  expect(stageOf(await release(admin), 'sit').signOffs).toEqual([]);
+
+  // The QA lead (and the admin) have the form; a rejection without a comment is not sent.
+  await openRelease(engineer);
+  await expect(signOffForm(engineer, 'sit')).toBeVisible();
+  await expect(signOffForm(engineer, 'uat')).toHaveCount(0);
+  await engineer.getByRole('radio', { name: 'Reject' }).click();
+  await engineer.getByRole('button', { name: 'Reject this release' }).click();
+  await expect(engineer.getByText('Write what must change before rejecting.')).toBeVisible();
+  expect(stageOf(await release(admin), 'sit').signOffs).toEqual([]);
+
+  await engineer.getByRole('radio', { name: 'Approve' }).click();
+  await engineer.getByLabel(/Comment/).fill('SIT sheet reviewed: orders and payments behave.');
+  await engineer.getByRole('button', { name: 'Approve this release' }).click();
+  await expect(engineer.getByText('Sign-off recorded: approved.')).toBeVisible();
+  const signOffs = card(engineer, 'sit').getByRole('table', { name: /^Sign-offs/ });
+  await expect(signOffs).toContainText(ENGINEER.name);
+  await expect(signOffs).toContainText('QA lead');
+  await expect(signOffs).toContainText('Approved');
+  await expect(signOffs).toContainText('SIT sheet reviewed');
+  await expect(card(engineer, 'sit')).toContainText('Met');
+  await expect(chip(engineer, 'uat')).toContainText('Eligible');
+
+  const eligible = await release(admin);
+  expect(stageOf(eligible, 'uat')).toMatchObject({ state: 'eligible', reasons: [] });
+  expect(stageOf(eligible, 'sit')).toMatchObject({ signOffMet: true });
+  expect(stageOf(eligible, 'sit').signOffs).toHaveLength(1);
+  expect(stageOf(eligible, 'sit').signOffs[0]).toMatchObject({
+    user: ENGINEER.name,
+    role: 'qa_lead',
+    decision: 'approve',
+    comment: 'SIT sheet reviewed: orders and payments behave.',
+  });
+  const passed = check('uat');
+  expect(passed.code, `${passed.stdout}\n${passed.stderr}`).toBe(0);
+  expect(passed.json?.ok).toBe(true);
+  expect(checkData(passed).state).toBe('eligible');
+
+  // Eligible, but promotion is for QA leads and admins: the stakeholder sees why there is no button, and a call is 403.
+  await openRelease(stakeholder);
+  await expect(chip(stakeholder, 'uat')).toContainText('Eligible');
+  await expect(stakeholder.getByRole('button', { name: 'Promote to uat' })).toHaveCount(0);
+  await expect(card(stakeholder, 'uat')).toContainText('Only QA leads and admins promote a release.');
+  const promote = await send(stakeholder, 'POST', `${releasePath}/promotions`, { to: 'uat' });
+  expect(promote.status()).toBe(403);
+  expect(stageOf(await release(admin), 'uat').state).toBe('eligible');
+});
+
+test('promotion to uat: the QA lead promotes in the dashboard; the audit shows the promotion', async () => {
+  test.skip(!M2C, 'VGATE_E2E_M2C=0: a server without the stage ladder');
+  await openRelease(engineer);
+  // Checked before the toast below: axe sampling a toast mid-fade reports a contrast it does not have once settled.
+  await expectAccessible(engineer);
+  await engineer.getByRole('button', { name: 'Promote to uat' }).click();
+  const dialog = engineer.getByRole('dialog', { name: `Promote ${RELEASE} to uat?` });
+  await dialog.getByRole('button', { name: 'Promote' }).click();
+  await expect(engineer.getByText('Promoted to uat.')).toBeVisible();
+  await expect(chip(engineer, 'uat')).toContainText('Promoted');
+  await expect(chip(engineer, 'uat')).toContainText('now');
+  await expect(chip(engineer, 'sit')).not.toContainText('now');
+  await expect(card(engineer, 'uat')).toContainText(`Promoted`);
+  await expect(card(engineer, 'uat')).toContainText(`by ${ENGINEER.name} (person)`);
+  await expect(engineer.getByRole('button', { name: 'Promote to uat' })).toHaveCount(0);
+
+  const promoted = await release(admin);
+  expect(stageOf(promoted, 'uat')).toMatchObject({
+    state: 'promoted',
+    promotedBy: { type: 'user', name: ENGINEER.name },
+  });
+  // Promotion changed no evidence: sit's decisions and sign-off are as they were.
+  expect(stageOf(promoted, 'sit').signOffs).toHaveLength(1);
+  // Idempotent: promoting again answers with the existing promotion.
+  expect((await send(engineer, 'POST', `${releasePath}/promotions`, { to: 'uat' })).status()).toBe(200);
+  // production is not reachable yet: the stage before it is not clear.
+  expect(stageOf(promoted, 'production').state).toBe('waiting');
+  const skip = await send(engineer, 'POST', `${releasePath}/promotions`, { to: 'production' });
+  expect(skip.status()).toBe(409);
+  const promotedCheck = check('uat');
+  expect(promotedCheck.code).toBe(0);
+  expect(checkData(promotedCheck).state).toBe('promoted');
+
+  // The audit trail, in the dashboard and from the API.
+  await admin.goto(`/p/${SLUG}/settings/audit`);
+  // The dashboard shows each action by its label (en).
+  for (const label of [
+    'Stage ladder changed',
+    'Read token created',
+    'Release created',
+    'Release signed off',
+    'Release promoted',
+  ])
+    await expect(admin.locator('.audit__what', { hasText: label }).first()).toBeVisible();
+  const promotedEntry = admin.locator('.audit__item', { hasText: 'Release promoted' }).first();
+  await expect(promotedEntry).toContainText(ENGINEER.name);
+  await expect(promotedEntry).toContainText('uat');
+  const audit = await get<AuditPage>(admin, `/api/v1/projects/${SLUG}/audit?limit=50`);
+  const entry = audit.items.find((e) => e.action === 'release.promoted');
+  expect(entry?.actor).toMatchObject({ type: 'user', name: ENGINEER.name });
+  expect(entry?.details).toMatchObject({ version: RELEASE, stage: 'uat' });
+  expect(JSON.stringify(entry?.details)).toContain(String(stageOf(promoted, 'sit').signOffs[0]?.id));
+});
+
+test('uat: a stakeholder rejection blocks production until they approve again; only then the Promote control appears', async () => {
+  test.skip(!M2C, 'VGATE_E2E_M2C=0: a server without the stage ladder');
+  // The evidence at uat: both services clear on the release's digests. Sign-off still missing: waiting.
+  pushDecision('uat-orders-pass', 'uat', ORDERS, 'merge', ORDERS_DIGEST);
+  pushDecision('uat-payments-pass', 'uat', PAYMENTS, 'merge', PAYMENTS_DIGEST);
+  await openRelease(engineer);
+  await expect(chip(engineer, 'production')).toContainText('Waiting');
+  await expect(serviceRow(engineer, 'uat', ORDERS)).toContainText('Clear');
+  await expect(card(engineer, 'production').locator('.stage-card__reasons')).toContainText(
+    'sign-off at uat: 0 of 1 approvals',
+  );
+  await expect(engineer.getByRole('button', { name: 'Promote to production' })).toHaveCount(0);
+  // The QA lead cannot stand in for the stakeholder, and the server agrees.
+  await expect(signOffForm(engineer, 'uat')).toHaveCount(0);
+  await expect(card(engineer, 'uat')).toContainText(
+    'Your role here is QA lead. Sign-off at this stage is for: Stakeholder.',
+  );
+  expect(
+    (await send(engineer, 'POST', `${releasePath}/signoffs`, { stage: 'uat', decision: 'approve' })).status(),
+  ).toBe(403);
+  expect(check('production').code).toBe(1);
+
+  // The stakeholder rejects (a comment is required).
+  await openRelease(stakeholder);
+  await expect(signOffForm(stakeholder, 'uat')).toBeVisible();
+  await expect(signOffForm(stakeholder, 'sit')).toHaveCount(0);
+  await stakeholder.getByRole('radio', { name: 'Reject' }).click();
+  await stakeholder.getByRole('button', { name: 'Reject this release' }).click();
+  await expect(stakeholder.getByText('Write what must change before rejecting.')).toBeVisible();
+  const noComment = await send(stakeholder, 'POST', `${releasePath}/signoffs`, { stage: 'uat', decision: 'reject' });
+  expect(noComment.status()).toBe(400);
+  await stakeholder.getByLabel(/Comment/).fill('The UAT total is wrong for 20+ cups.');
+  await stakeholder.getByRole('button', { name: 'Reject this release' }).click();
+  await expect(stakeholder.getByText('Sign-off recorded: rejected.')).toBeVisible();
+  await expect(card(stakeholder, 'uat').getByRole('table', { name: /^Sign-offs/ })).toContainText('Rejected');
+
+  const reason = `${STAKEHOLDER.name} rejected the release at uat: The UAT total is wrong for 20+ cups.`;
+  const rejected = await release(admin);
+  expect(stageOf(rejected, 'production')).toMatchObject({
+    state: 'blocked',
+    reasons: expect.arrayContaining([reason]),
+  });
+  await openRelease(engineer);
+  await expect(chip(engineer, 'production')).toContainText('Blocked');
+  await expect(card(engineer, 'production').locator('.stage-card__reasons')).toContainText(reason);
+  await expect(engineer.getByRole('button', { name: 'Promote to production' })).toHaveCount(0);
+  // The server refuses it too, with the reason.
+  const refusal = await send(engineer, 'POST', `${releasePath}/promotions`, { to: 'production' });
+  expect(refusal.status()).toBe(409);
+  expect(((await refusal.json()) as { reasons: string[] }).reasons).toContain(reason);
+  const asked = check('production');
+  expect(asked.code).toBe(1);
+  expect(checkData(asked).state).toBe('blocked');
+  expect(checkData(asked).reasons).toContain(reason);
+
+  // They approve again: their latest sign-off is the one that counts.
+  await openRelease(stakeholder);
+  await stakeholder.getByRole('radio', { name: 'Approve' }).click();
+  await stakeholder.getByLabel(/Comment/).fill('Fixed in the UAT build; total is right now.');
+  await stakeholder.getByRole('button', { name: 'Approve this release' }).click();
+  await expect(stakeholder.getByText('Sign-off recorded: approved.')).toBeVisible();
+  await expect(stakeholder.getByRole('button', { name: 'Promote to production' })).toHaveCount(0);
+  await expect(card(stakeholder, 'production')).toContainText('Only QA leads and admins promote a release.');
+  const approved = await release(admin);
+  expect(stageOf(approved, 'production')).toMatchObject({ state: 'eligible', reasons: [] });
+  expect(stageOf(approved, 'uat').signOffs.map((s) => [s.user, s.decision])).toEqual([[STAKEHOLDER.name, 'approve']]);
+  expect(check('production').code).toBe(0);
+
+  await openRelease(engineer);
+  await expect(chip(engineer, 'production')).toContainText('Eligible');
+  await engineer.getByRole('button', { name: 'Promote to production' }).click();
+  await engineer
+    .getByRole('dialog', { name: `Promote ${RELEASE} to production?` })
+    .getByRole('button', { name: 'Promote' })
+    .click();
+  await expect(engineer.getByText('Promoted to production.')).toBeVisible();
+  await expect(chip(engineer, 'production')).toContainText('now');
+  expect(stageOf(await release(admin), 'production')).toMatchObject({
+    state: 'promoted',
+    promotedBy: { type: 'user', name: ENGINEER.name },
+  });
+  expect(checkData(check('production')).state).toBe('promoted');
+});
+
+test('production: two distinct people must approve; the same person twice counts once', async () => {
+  test.skip(!M2C, 'VGATE_E2E_M2C=0: a server without the stage ladder');
+  const approve = (page: Page) =>
+    send(page, 'POST', `${releasePath}/signoffs`, { stage: 'production', decision: 'approve' });
+  expect((await approve(engineer)).status()).toBe(201);
+  expect((await approve(engineer)).status()).toBe(201);
+  let production = stageOf(await release(admin), 'production');
+  expect(production).toMatchObject({ signOffRequired: 2, signOffMet: false });
+  expect(production.signOffs.map((s) => s.user)).toEqual([ENGINEER.name]);
+  await openRelease(admin);
+  await expect(card(admin, 'production')).toContainText('2 people must approve');
+  await expect(card(admin, 'production')).toContainText('1 approved so far');
+  await expect(card(admin, 'production')).toContainText('Not met');
+
+  // The admin may also sign off at sit (already promoted); this is the production form.
+  const form = admin.getByRole('form', { name: 'Sign off at production' });
+  await form.getByRole('radio', { name: 'Approve' }).click();
+  await form.getByRole('button', { name: 'Approve this release' }).click();
+  await expect(admin.getByText('Sign-off recorded: approved.')).toBeVisible();
+  await expect(card(admin, 'production')).toContainText('2 approved so far');
+  await expect(card(admin, 'production').getByText('Met', { exact: true })).toBeVisible();
+  production = stageOf(await release(admin), 'production');
+  expect(production.signOffMet).toBe(true);
+  expect(production.signOffs.map((s) => s.user).sort()).toEqual([ADMIN.name, ENGINEER.name].sort());
+  // The stakeholder is not on the list for production.
+  expect(
+    (await send(stakeholder, 'POST', `${releasePath}/signoffs`, { stage: 'production', decision: 'approve' })).status(),
+  ).toBe(403);
+});
+
+// Found by this suite (fixed in apps/server/src/static.ts): an app route that only looks like a file, a release
+// version with dots, must open the dashboard on a direct load, a reload or a pasted link.
+test('release: a direct link to a release with a dotted version opens the page', async () => {
+  test.skip(!M2C, 'VGATE_E2E_M2C=0: a server without the stage ladder');
+  const response = await admin.goto(`/p/${SLUG}/releases/${RELEASE}`);
+  expect(response?.status()).toBe(200);
+  await expect(admin.getByRole('heading', { name: RELEASE, level: 1 })).toBeVisible({ timeout: 3_000 });
 });
 
 test('the server log has no errors', () => {

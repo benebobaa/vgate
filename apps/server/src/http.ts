@@ -8,6 +8,7 @@ import { badRequest, HttpError } from './errors.ts';
 import type { Storage } from './storage.ts';
 import type { Notifier } from './notify.ts';
 import type { OidcService } from './oidc.ts';
+import type { CiOidc } from './ci-oidc.ts';
 
 export interface Deps {
   config: Config;
@@ -15,6 +16,8 @@ export interface Deps {
   storage: Storage;
   notifier: Notifier;
   oidc: OidcService | null;
+  /** Verifies CI job tokens (docs/stages.md); its key fetcher is injectable so tests serve keys from memory. */
+  ciOidc: CiOidc;
   migrationsDir: string;
 }
 
@@ -33,6 +36,11 @@ export interface SessionUser {
   csrfToken: string;
   /** The first 12 hex digits of the session token's SHA-256: names the session in the audit log. */
   sessionLabel: string;
+  /**
+   * Set when the request was made with a read token (`Authorization: Bearer vgr_...`) instead of a session: the
+   * principal is then a read-only stakeholder of exactly this project, on GET requests only (src/auth.ts).
+   */
+  readToken?: { id: string; projectId: string; slug: string };
 }
 
 export type AppEnv = {

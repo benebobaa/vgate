@@ -1,4 +1,4 @@
-import { AGENT_RUN_IDS, JOB_IDS, RUN_IDS } from './support/fixtures.ts';
+import { AGENT_RUN_IDS, CI_RUN_ID, JOB_IDS, RUN_IDS } from './support/fixtures.ts';
 import { expect, expectAccessible, prefer, test } from './support/test.ts';
 
 test('a stakeholder approves from a phone', async ({ page, api }) => {
@@ -45,7 +45,56 @@ test('a QA lead stops all agent work from a phone and cancels a queued job', asy
   expect(overflow).toBeLessThanOrEqual(0);
 });
 
+test('a QA lead promotes an eligible release from a phone', async ({ page, api }) => {
+  api.signInAs('dewi@tokokopi.example');
+  await prefer(page, { locale: 'id' });
+  await page.goto('/p/toko-kopi/releases');
+  await page.getByRole('link', { name: '1.4.2', exact: true }).click();
+  const uat = page.getByRole('region', { name: 'uat', exact: true });
+  await expect(uat.getByRole('button', { name: 'Promosikan ke uat' })).toBeVisible();
+  await uat.getByRole('button', { name: 'Promosikan ke uat' }).click();
+  await page
+    .getByRole('dialog', { name: 'Promosikan 1.4.2 ke uat?' })
+    .getByRole('button', { name: 'Promosikan', exact: true })
+    .click();
+  await expect(page.getByText('Dipromosikan ke uat.')).toBeVisible();
+  await expect(uat).toContainText('Sudah dipromosikan');
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  expect(overflow).toBeLessThanOrEqual(0);
+});
+
+test('a stakeholder signs a release off from a phone, and an admin edits the ladder', async ({ page, api }) => {
+  api.signInAs('budi@tokokopi.example');
+  await prefer(page, { locale: 'id' });
+  await page.goto('/p/toko-kopi/releases/1.4.0');
+  const uat = page.getByRole('region', { name: 'uat', exact: true });
+  await uat.getByRole('radio', { name: 'Setujui' }).click();
+  await uat.getByRole('button', { name: 'Setujui rilis ini' }).click();
+  await expect(page.getByText('Persetujuan tercatat: disetujui.')).toBeVisible();
+  await expect(page.getByRole('list', { name: 'Tangga tahap rilis 1.4.0' }).getByRole('listitem').nth(2)).toContainText(
+    'production: Layak naik',
+  );
+  api.signInAs('rina@tokokopi.example');
+  await page.goto('/p/toko-kopi/settings/stages');
+  await page.getByRole('button', { name: 'Tambah tahap' }).click();
+  await page.locator('.stage-row').last().getByLabel('Nama tahap').fill('canary');
+  await page.getByRole('button', { name: 'Simpan tangga' }).click();
+  await expect(page.getByText('Tangga tahap tersimpan.')).toBeVisible();
+  expect(api.stageLadder.stages.map((s) => s.name)).toEqual(['sit', 'uat', 'production', 'canary']);
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  expect(overflow).toBeLessThanOrEqual(0);
+});
+
 for (const path of [
+  '/p/toko-kopi/releases',
+  '/p/toko-kopi/releases/1.4.0',
+  '/p/toko-kopi/releases/1.4.2',
+  '/p/toko-kopi/releases/1.4.1',
+  '/p/toko-kopi/releases/1.5.0-rc2',
+  `/p/toko-kopi/runs/${CI_RUN_ID}`,
+  '/p/toko-kopi/settings/stages',
+  '/p/toko-kopi/settings/ci',
+  '/p/toko-kopi/settings/tokens',
   '/p/toko-kopi/agents',
   `/p/toko-kopi/agents/${JOB_IDS.queuedBulk}`,
   `/p/toko-kopi/agents/${JOB_IDS.verified318}`,
@@ -73,3 +122,29 @@ for (const path of [
     await expectAccessible(page);
   });
 }
+
+for (const path of ['/p/toko-kopi/settings/stages', '/p/toko-kopi/settings/ci', '/p/toko-kopi/settings/tokens']) {
+  test(`an admin has no sideways scroll and no axe violations on ${path}`, async ({ page, api }) => {
+    api.signInAs('rina@tokokopi.example');
+    await prefer(page, { locale: 'id' });
+    await page.goto(path);
+    await page.locator('h1').first().waitFor();
+    await page.waitForLoadState('networkidle');
+    await page.locator('.stage-editor, table').first().waitFor();
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    expect(overflow).toBeLessThanOrEqual(0);
+    await expectAccessible(page);
+  });
+}
+
+test('the new-identity and the token dialogs fit a phone', async ({ page, api }) => {
+  api.signInAs('rina@tokokopi.example');
+  await prefer(page, { locale: 'id' });
+  await page.goto('/p/toko-kopi/settings/ci');
+  await page.getByRole('button', { name: 'Identitas CI baru' }).first().click();
+  await page.locator('dialog[open] form').waitFor();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+  const box = await page.locator('dialog[open]').boundingBox();
+  expect((box?.x ?? 0) + (box?.width ?? 0)).toBeLessThanOrEqual(page.viewportSize()?.width ?? 0);
+  await expectAccessible(page);
+});

@@ -75,3 +75,18 @@ export async function refund(db: Queryable, reservation: Reservation): Promise<v
     [reservation.keys, reservation.windowStart],
   );
 }
+
+/** CI token exchanges (an anonymous endpoint): every attempt from an address counts, whatever its outcome. */
+export const EXCHANGE_RATE = { perAddress: 120, windowMinutes: 15 } as const;
+
+/** Counts one token-exchange attempt from `ip` and returns the number of attempts this window, including it. */
+export async function reserveExchange(db: Queryable, ip: string): Promise<number> {
+  const { rows } = await db.query(
+    `INSERT INTO rate_counters (key, window_start, n)
+     VALUES ($1, date_bin(make_interval(mins => $2), now(), timestamptz '2000-01-01'), 1)
+     ON CONFLICT (key, window_start) DO UPDATE SET n = rate_counters.n + 1
+     RETURNING n`,
+    [`ci-exchange:${addressBucket(ip)}`, EXCHANGE_RATE.windowMinutes],
+  );
+  return Number(rows[0].n);
+}

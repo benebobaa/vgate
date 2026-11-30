@@ -134,6 +134,12 @@ export const can = {
   stopAgents: (role: ProjectRole | null) => role === 'qa_lead' || role === 'admin',
   /** The agent policy: enabled, daily cap, default budgets, automatic jobs. */
   manageAgentPolicy: (role: ProjectRole | null) => role === 'admin',
+  /** The stage ladder, CI identities and read tokens (docs/stages.md): project admins. */
+  manageStages: (role: ProjectRole | null) => role === 'admin',
+  manageCi: (role: ProjectRole | null) => role === 'admin',
+  manageReadTokens: (role: ProjectRole | null) => role === 'admin',
+  /** Record a release's promotion by hand: a QA lead or an admin. */
+  promoteReleases: (role: ProjectRole | null) => role === 'qa_lead' || role === 'admin',
 };
 
 /** The signed-in person inside the app shell (the router passes `Me` down as outlet context). */

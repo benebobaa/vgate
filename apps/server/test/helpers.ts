@@ -11,6 +11,7 @@ import { canonicalJson, signEvidence } from '../../../packages/verification/sign
 import type { BundleManifest } from '../../../packages/schema/bundle.ts';
 import { loadConfig, type Config } from '../src/config.ts';
 import { createPool, type Db } from '../src/db.ts';
+import type { JsonFetcher } from '../src/ci-oidc.ts';
 import { startServer, type RunningServer } from '../src/server.ts';
 
 export const PASSWORD = 'correct horse battery staple';
@@ -31,7 +32,10 @@ export interface TestServer extends RunningServer {
 }
 
 /** A server with its own database. `env` overrides configuration (e.g. VGATE_ALLOW_PRIVATE_WEBHOOKS). */
-export async function startTestServer(env: Record<string, string> = {}): Promise<TestServer> {
+export async function startTestServer(
+  env: Record<string, string> = {},
+  options: { ciJsonFetcher?: JsonFetcher } = {},
+): Promise<TestServer> {
   const name = `vgate_test_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
   await adminQuery(`CREATE DATABASE ${name}`);
   const dbUrl = new URL(adminUrl());
@@ -45,7 +49,11 @@ export async function startTestServer(env: Record<string, string> = {}): Promise
     VGATE_STORAGE_DIR: storageDir,
     ...env,
   });
-  const server = await startServer(config, { workers: false, hostname: '127.0.0.1' });
+  const server = await startServer(config, {
+    workers: false,
+    hostname: '127.0.0.1',
+    ciJsonFetcher: options.ciJsonFetcher,
+  });
   const sql = createPool(dbUrl.toString(), 4);
   return {
     ...server,
@@ -163,8 +171,11 @@ export interface World {
 
 let counter = 0;
 
-export async function world(env: Record<string, string> = {}): Promise<World> {
-  const server = await startTestServer(env);
+export async function world(
+  env: Record<string, string> = {},
+  options: { ciJsonFetcher?: JsonFetcher } = {},
+): Promise<World> {
+  const server = await startTestServer(env, options);
   const admin = new Client(server.url);
   const setup = await admin.post('/auth/setup', { email: 'ayu@example.test', name: 'Ayu Admin', password: PASSWORD });
   assertStatus(setup, 201);

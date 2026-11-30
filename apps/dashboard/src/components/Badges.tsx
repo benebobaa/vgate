@@ -50,7 +50,10 @@ export function ApprovalBadge({ approval }: { approval: 'none' | 'approved' | 'r
   );
 }
 
-/** Where a run came from: a signing runner (solid seal), a person (hatched "Manual"), or a since-revoked runner. */
+/**
+ * Where a run came from: a signing runner (solid seal), a CI identity (its OIDC token), a person (hatched "Manual"),
+ * or a since-revoked runner.
+ */
 export function OriginBadge({ origin, compact = false }: { origin: RunOrigin; compact?: boolean }) {
   const { t } = useI18n();
   if (origin.type === 'manual')
@@ -61,6 +64,16 @@ export function OriginBadge({ origin, compact = false }: { origin: RunOrigin; co
       </span>
     );
   const name = origin.runner ?? t.app.unknown;
+  if (origin.type === 'ci' && !origin.runnerRevoked) {
+    // A CI job proved who it is with its OIDC token (docs/stages.md): the identity vouches, not a named machine.
+    const identity = origin.ci?.identity.name ?? name;
+    return (
+      <span className="origin origin--ci" title={t.origin.ciBy(identity)}>
+        <Icon name="terminal" size={14} />
+        <span>{compact ? `${t.origin.ci}: ${identity}` : t.origin.ciBy(identity)}</span>
+      </span>
+    );
+  }
   if (origin.runnerRevoked)
     return (
       <span className="origin origin--revoked" title={t.origin.revokedLong(name)}>

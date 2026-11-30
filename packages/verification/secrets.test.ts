@@ -16,6 +16,11 @@ describe('JUDGE_SECRET', () => {
       'VGATE_RUNNER_KEY_ID',
       'VGATE_ENROLL_TOKEN',
       'VGATE_OIDC_ISSUER',
+      'VGATE_OIDC_AUDIENCE',
+      'VGATE_READ_TOKEN',
+      'VGATE_ID_TOKEN',
+      'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
+      'actions_id_token_request_token',
       'VGATE_FACTORY_TOKEN',
       'VGATE_WEBHOOK_SECRET',
       'VGATE_WEBHOOK_SECRET_GITHUB',
@@ -23,7 +28,16 @@ describe('JUDGE_SECRET', () => {
       'vgate_signing_key',
     ])
       assert.ok(JUDGE_SECRET.test(key), key);
-    for (const key of ['VGATE_PROJECT', 'VGATE_SERVER', 'VGATE_STAGE', 'VGATE_PROJECT_SLUG', 'PATH', 'HOME', 'SERVICE'])
+    for (const key of [
+      'VGATE_PROJECT',
+      'VGATE_SERVER',
+      'VGATE_STAGE',
+      'VGATE_PROJECT_SLUG',
+      'ACTIONS_ID_TOKEN_REQUEST_URL',
+      'PATH',
+      'HOME',
+      'SERVICE',
+    ])
       assert.ok(!JUDGE_SECRET.test(key), key);
   });
   it('withoutJudgeSecrets keeps everything else', () => {
@@ -31,6 +45,21 @@ describe('JUDGE_SECRET', () => {
       PATH: '/bin',
       VGATE_SERVER: 'https://x',
     });
+  });
+  it('withoutJudgeSecrets drops the CI tokens: a read token, a GitLab ID token, the GitHub OIDC request bearer', () => {
+    assert.deepEqual(
+      withoutJudgeSecrets({
+        PATH: '/bin',
+        VGATE_READ_TOKEN: 'vgr_x',
+        VGATE_ID_TOKEN: 'a.b.c',
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'bearer',
+        ACTIONS_ID_TOKEN_REQUEST_URL: 'https://pipelines.actions.githubusercontent.com/x?api-version=2.0',
+      }),
+      {
+        PATH: '/bin',
+        ACTIONS_ID_TOKEN_REQUEST_URL: 'https://pipelines.actions.githubusercontent.com/x?api-version=2.0',
+      },
+    );
   });
 });
 

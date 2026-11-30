@@ -72,6 +72,26 @@ const router = createBrowserRouter([
         path: 'p/:slug/settings/integrations',
         lazy: () => import('./pages/settings/Integrations.tsx').then((m) => ({ Component: m.Integrations })),
       },
+      {
+        path: 'p/:slug/releases',
+        lazy: () => import('./pages/releases/Releases.tsx').then((m) => ({ Component: m.Releases })),
+      },
+      {
+        path: 'p/:slug/releases/:version',
+        lazy: () => import('./pages/releases/ReleaseDetail.tsx').then((m) => ({ Component: m.ReleaseDetail })),
+      },
+      {
+        path: 'p/:slug/settings/stages',
+        lazy: () => import('./pages/settings/Stages.tsx').then((m) => ({ Component: m.Stages })),
+      },
+      {
+        path: 'p/:slug/settings/ci',
+        lazy: () => import('./pages/settings/CiIdentities.tsx').then((m) => ({ Component: m.CiIdentities })),
+      },
+      {
+        path: 'p/:slug/settings/tokens',
+        lazy: () => import('./pages/settings/ReadTokens.tsx').then((m) => ({ Component: m.ReadTokens })),
+      },
       { path: 'p/:slug/runs', lazy: () => import('./pages/RunsList.tsx').then((m) => ({ Component: m.RunsList })) },
       {
         path: 'p/:slug/runs/:runId',

@@ -46,7 +46,16 @@ export type AuditAction =
   | 'runner.silent'
   | 'agent_policy.updated'
   | 'agent.stopped'
-  | 'agent.resumed';
+  | 'agent.resumed'
+  | 'stages.updated'
+  | 'release.created'
+  | 'release.signed_off'
+  | 'release.promoted'
+  | 'ci_identity.created'
+  | 'ci_identity.deleted'
+  | 'ci_token.exchanged'
+  | 'read_token.created'
+  | 'read_token.revoked';
 
 export interface Actor {
   type: 'user' | 'runner' | 'system';

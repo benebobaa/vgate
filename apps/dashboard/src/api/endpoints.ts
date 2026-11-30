@@ -4,6 +4,18 @@ import type {
   AgentPolicy,
   AgentPolicyInput,
   AgentStopRequest,
+  CiIdentity,
+  CiIdentityInput,
+  Promotion,
+  ReadToken,
+  ReadTokenCreated,
+  ReadTokenInput,
+  Release,
+  ReleasePage,
+  ReleaseSignOff,
+  ReleaseSignOffInput,
+  StageLadder,
+  StageLadderInput,
   Job,
   JobKind,
   JobPage,
@@ -150,6 +162,33 @@ export const api = {
     request<AgentPolicy>(`/projects/${seg(slug)}/agent-policy`, { method: 'PUT', json: body }),
   agentStop: (slug: string, body: AgentStopRequest) =>
     request<AgentPolicy>(`/projects/${seg(slug)}/agent-stop`, { method: 'POST', json: body }),
+  // stage ladder, releases, CI identities and read tokens (docs/stages.md)
+  stages: (slug: string) => request<StageLadder>(`/projects/${seg(slug)}/stages`),
+  setStages: (slug: string, body: StageLadderInput) =>
+    request<StageLadder>(`/projects/${seg(slug)}/stages`, { method: 'PUT', json: body }),
+  releases: (slug: string, query: { cursor?: string; limit?: number } = {}) =>
+    request<ReleasePage>(`/projects/${seg(slug)}/releases`, { query }),
+  release: (slug: string, version: string) => request<Release>(`/projects/${seg(slug)}/releases/${seg(version)}`),
+  signOffRelease: (slug: string, version: string, body: ReleaseSignOffInput) =>
+    request<ReleaseSignOff>(`/projects/${seg(slug)}/releases/${seg(version)}/signoffs`, {
+      method: 'POST',
+      json: body,
+    }),
+  promoteRelease: (slug: string, version: string, to: string) =>
+    request<Promotion>(`/projects/${seg(slug)}/releases/${seg(version)}/promotions`, {
+      method: 'POST',
+      json: { to },
+    }),
+  ciIdentities: (slug: string) => request<CiIdentity[]>(`/projects/${seg(slug)}/ci-identities`),
+  createCiIdentity: (slug: string, body: CiIdentityInput) =>
+    request<CiIdentity>(`/projects/${seg(slug)}/ci-identities`, { method: 'POST', json: body }),
+  deleteCiIdentity: (slug: string, identityId: string) =>
+    request<void>(`/projects/${seg(slug)}/ci-identities/${seg(identityId)}`, { method: 'DELETE' }),
+  readTokens: (slug: string) => request<ReadToken[]>(`/projects/${seg(slug)}/tokens`),
+  createReadToken: (slug: string, body: ReadTokenInput) =>
+    request<ReadTokenCreated>(`/projects/${seg(slug)}/tokens`, { method: 'POST', json: body }),
+  revokeReadToken: (slug: string, tokenId: string) =>
+    request<void>(`/projects/${seg(slug)}/tokens/${seg(tokenId)}`, { method: 'DELETE' }),
   stats: (slug: string, days = 30) => request<Stats>(`/projects/${seg(slug)}/stats`, { query: { days } }),
 };
 
@@ -180,4 +219,9 @@ export const keys = {
     ['project', slug, 'jobs', filters ?? {}] as const,
   job: (jobId: string) => ['job', jobId] as const,
   agentPolicy: (slug: string) => ['project', slug, 'agent-policy'] as const,
+  stages: (slug: string) => ['project', slug, 'stages'] as const,
+  releases: (slug: string) => ['project', slug, 'releases'] as const,
+  release: (slug: string, version: string) => ['project', slug, 'release', version] as const,
+  ciIdentities: (slug: string) => ['project', slug, 'ci-identities'] as const,
+  readTokens: (slug: string) => ['project', slug, 'read-tokens'] as const,
 };

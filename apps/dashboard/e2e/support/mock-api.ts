@@ -8,6 +8,8 @@ import type { Page, Route } from '@playwright/test';
 import { servedAs } from '../../../../packages/schema/bundle.ts';
 import type {
   AgentPolicy,
+  CiIdentity,
+  CiIdentityInput,
   Job,
   JobBudget,
   JobKind,
@@ -27,12 +29,23 @@ import type {
   Project,
   RunDetail,
   RunSummary,
+  ReadToken,
+  ReleaseSignOff,
   Runner,
+  Stage,
+  StageLadder,
   User,
 } from '../../src/api/types.ts';
 import {
   AGENT_POLICY,
+  CI_IDENTITIES,
+  CI_ISSUERS,
+  STAGE_LADDER,
   agentRuns,
+  ciRuns,
+  readTokensFixture,
+  releasesFixture,
+  type ReleaseRecord,
   jobsFixture,
   auditEntries as AUDIT,
   INCIDENTS,
@@ -47,8 +60,9 @@ import {
   buildRuns,
   statsFor,
 } from './fixtures.ts';
+import { checkPromotion, releaseOf } from './releases.ts';
 
-const CSRF = 'csrf-test-token';
+export const CSRF = 'csrf-test-token';
 /** The mocked chain's newest entry (what GET /audit/head answers). */
 export const AUDIT_HEAD = { seq: 1284, hash: '9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c0b2d4f6e8a0c2e4b6d8f0a2c4e6b8d0f' };
 
@@ -214,6 +228,18 @@ export class MockApi {
   agentPolicy: AgentPolicy | null = structuredClone(AGENT_POLICY);
   /** Runs agent jobs produced: GET /runs/{id} finds them; the runs list does not count them. */
   agentRuns: RunDetail[] = agentRuns();
+
+  /** The project's stage ladder, its releases, CI identities and read tokens (docs/stages.md). */
+  stageLadder: StageLadder = structuredClone(STAGE_LADDER);
+  releases: ReleaseRecord[] = structuredClone(releasesFixture());
+  ciIdentities: CiIdentity[] = structuredClone(CI_IDENTITIES);
+  readTokens: ReadToken[] = readTokensFixture();
+  /** Runs pushed with a CI credential: reachable by id, kept out of the runs list's counts. */
+  ciRuns: RunDetail[] = ciRuns();
+  /** The secret the last read token was created with (a test checks the page showed exactly it, once). */
+  lastReadToken: string | null = null;
+  /** Forces small /releases pages (the list's paging and de-duplication). */
+  releasePageSize: number | null = null;
 
   static fresh(): MockApi {
     const api = new MockApi();
@@ -640,6 +666,200 @@ export class MockApi {
         }
       }
 
+      // ---------------------------------------------------------------- stages, releases, CI identities, read tokens
+      // (docs/stages.md). Reads are open to members; the writes below name their roles as the contract does.
+      if (rest === '/stages' && method === 'GET') return json(200, this.stageLadder);
+      if (rest === '/stages' && method === 'PUT') {
+        if (!manage) return error(403, 'forbidden', 'Project admins only.');
+        const stages = (body().stages ?? null) as Array<{ name?: unknown; signOff?: Partial<Stage['signOff']> }> | null;
+        if (!Array.isArray(stages) || stages.length < 1 || stages.length > 10)
+          return error(400, 'bad_request', 'A ladder has 1 to 10 stages.');
+        const names = new Set<string>();
+        const next: Stage[] = [];
+        for (const st of stages) {
+          const name = st.name;
+          if (typeof name !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(name))
+            return error(400, 'bad_request', `Stage name ${JSON.stringify(name)} does not match the stage pattern.`);
+          if (names.has(name)) return error(400, 'bad_request', `Stage ${name} appears twice.`);
+          names.add(name);
+          const required = st.signOff?.required ?? 0;
+          const roles = st.signOff?.roles ?? [];
+          if (!Number.isInteger(required) || required < 0 || required > 5)
+            return error(400, 'bad_request', `Stage ${name}: required is 0 to 5.`);
+          if (!Array.isArray(roles) || roles.some((r) => !['stakeholder', 'qa_lead', 'admin'].includes(r)))
+            return error(400, 'bad_request', `Stage ${name}: unknown role.`);
+          if (required > 0 && roles.length === 0)
+            return error(400, 'bad_request', `Stage ${name}: name at least one role that may sign off.`);
+          next.push({ name, signOff: { required, roles: [...new Set(roles)] } });
+        }
+        this.stageLadder = { stages: next, updatedAt: new Date().toISOString(), updatedBy: me.name };
+        return json(200, this.stageLadder);
+      }
+      const noLadder = () => error(409, 'conflict', 'This project has no stage ladder.');
+      if (rest === '/releases' && method === 'GET') {
+        if (this.stageLadder.stages.length === 0) return noLadder();
+        const items = [...this.releases]
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+          .map((r) => releaseOf(r, this.stageLadder.stages));
+        const limit = this.releasePageSize ?? Number(url.searchParams.get('limit') ?? 50);
+        const offset = Number(url.searchParams.get('cursor') ?? 0);
+        return json(200, {
+          items: items.slice(offset, offset + limit),
+          nextCursor: offset + limit < items.length ? String(offset + limit) : null,
+        });
+      }
+      if (rest === '/releases' && method === 'POST')
+        return error(403, 'forbidden', 'People never create releases: CI does, with a signed request.');
+      const rm2 = /^\/releases\/([^/]+)(\/signoffs|\/promotions)?$/.exec(rest);
+      if (rm2) {
+        if (this.stageLadder.stages.length === 0) return noLadder();
+        const stages = this.stageLadder.stages;
+        const rec = this.releases.find((r) => r.version === decodeURIComponent(rm2[1] ?? ''));
+        if (!rec) return error(404, 'not_found', 'No such release.');
+        if (!rm2[2] && method === 'GET') return json(200, releaseOf(rec, stages));
+        if (rm2[2] === '/signoffs' && method === 'POST') {
+          const b = body();
+          const stage = stages.find((x) => x.name === b.stage);
+          if (!stage) return error(400, 'bad_request', 'Unknown stage.');
+          if (b.decision !== 'approve' && b.decision !== 'reject')
+            return error(400, 'bad_request', 'decision is approve or reject.');
+          const comment = typeof b.comment === 'string' ? b.comment.trim() : '';
+          if (b.decision === 'reject' && !comment)
+            return error(400, 'bad_request', 'A rejection needs a comment saying what must change.');
+          if (!role || !stage.signOff.roles.includes(role as 'stakeholder' | 'qa_lead' | 'admin'))
+            return error(403, 'forbidden', `Your role may not sign off at ${stage.name}.`);
+          const status = releaseOf(rec, stages).ladder.find((x) => x.stage === stage.name);
+          if (status?.state !== 'promoted')
+            return error(409, 'conflict', `The release has not reached ${stage.name} yet.`);
+          const signOff: ReleaseSignOff = {
+            id: randomUUID(),
+            stage: stage.name,
+            user: me.name,
+            role: role as 'stakeholder' | 'qa_lead' | 'admin',
+            decision: b.decision,
+            comment: comment || null,
+            at: new Date().toISOString(),
+          };
+          rec.signOffs.push(signOff);
+          return json(201, signOff);
+        }
+        if (rm2[2] === '/promotions' && method === 'POST') {
+          const to = body().to;
+          if (typeof to !== 'string') return error(400, 'bad_request', 'to names a stage.');
+          if (!(role === 'qa_lead' || role === 'admin' || (admin && !role)))
+            return error(403, 'forbidden', 'Only a QA lead or an admin promotes a release.');
+          const check = checkPromotion(rec, stages, to);
+          if (check.kind === 'unknown') return error(400, 'bad_request', `Unknown stage ${to}.`);
+          if (check.kind === 'refused')
+            return json(409, {
+              error: 'conflict',
+              message: `The release is not eligible for ${to}.`,
+              reasons: check.reasons,
+            });
+          if (check.kind === 'already') {
+            const existing = rec.promotions.find((p) => p.stage === to);
+            return json(200, {
+              id: existing?.id ?? rec.id,
+              stage: to,
+              at: existing?.at ?? rec.createdAt,
+              by: existing?.by ?? rec.createdBy,
+              evidence: { runIds: existing?.runIds ?? [], signOffIds: existing?.signOffIds ?? [] },
+            });
+          }
+          const promotion = {
+            id: randomUUID(),
+            stage: to,
+            at: new Date().toISOString(),
+            by: { type: 'user' as const, name: me.name },
+            runIds: check.runIds,
+            signOffIds: check.signOffIds,
+          };
+          rec.promotions.push(promotion);
+          return json(201, {
+            id: promotion.id,
+            stage: to,
+            at: promotion.at,
+            by: promotion.by,
+            evidence: { runIds: promotion.runIds, signOffIds: promotion.signOffIds },
+          });
+        }
+      }
+      if (rest === '/ci-identities') {
+        if (!manage) return error(403, 'forbidden', 'Project admins only.');
+        if (method === 'GET') return json(200, this.ciIdentities);
+        if (method === 'POST') {
+          const b = body() as unknown as Partial<CiIdentityInput>;
+          if (typeof b.name !== 'string' || b.name.length < 1 || b.name.length > 100)
+            return error(400, 'bad_request', 'name is 1 to 100 characters.');
+          if (typeof b.issuer !== 'string' || !CI_ISSUERS.includes(b.issuer))
+            return error(400, 'bad_request', `The issuer is not one the server trusts (${CI_ISSUERS.join(', ')}).`);
+          if (!b.claims || typeof b.claims.repository !== 'string' || !b.claims.repository)
+            return error(400, 'bad_request', 'claims.repository is required.');
+          const known = this.stageLadder.stages.map((x) => x.name);
+          const pushStages = b.pushStages ?? [];
+          const canPromote = b.canPromote ?? [];
+          if (pushStages.some((x) => !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(x)))
+            return error(400, 'bad_request', 'pushStages must be stage names.');
+          if (canPromote.some((x) => !known.includes(x)))
+            return error(400, 'bad_request', 'canPromote must name stages of the ladder.');
+          const identity: CiIdentity = {
+            id: randomUUID(),
+            name: b.name,
+            issuer: b.issuer,
+            claims: b.claims,
+            pushStages,
+            canCreateReleases: b.canCreateReleases === true,
+            canPromote,
+            createdAt: new Date().toISOString(),
+            createdBy: me.name,
+            lastExchangedAt: null,
+          };
+          this.ciIdentities.push(identity);
+          return json(201, identity);
+        }
+      }
+      const cim = /^\/ci-identities\/([^/]+)$/.exec(rest);
+      if (cim && method === 'DELETE') {
+        if (!manage) return error(403, 'forbidden', 'Project admins only.');
+        if (!this.ciIdentities.some((x) => x.id === cim[1])) return error(404, 'not_found', 'No such CI identity.');
+        this.ciIdentities = this.ciIdentities.filter((x) => x.id !== cim[1]);
+        return json(204);
+      }
+      if (rest === '/tokens') {
+        if (!manage) return error(403, 'forbidden', 'Project admins only.');
+        if (method === 'GET') return json(200, this.readTokens);
+        if (method === 'POST') {
+          const b = body();
+          const days = b.expiresInDays;
+          if (typeof b.name !== 'string' || b.name.length < 1 || b.name.length > 100)
+            return error(400, 'bad_request', 'name is 1 to 100 characters.');
+          if (typeof days !== 'number' || !Number.isInteger(days) || days < 1 || days > 365)
+            return error(400, 'bad_request', 'expiresInDays is 1 to 365.');
+          // The secret is made here and handed out once; only its metadata is kept, as the server keeps a hash.
+          const secret = `vgr_${createHash('sha256').update(randomUUID()).digest('base64url').slice(0, 43)}`;
+          const token: ReadToken = {
+            id: randomUUID(),
+            name: b.name,
+            createdBy: me.name,
+            createdAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + days * 24 * 3_600_000).toISOString(),
+            lastUsedAt: null,
+            revokedAt: null,
+          };
+          this.readTokens.unshift(token);
+          this.lastReadToken = secret;
+          return json(201, { ...token, token: secret });
+        }
+      }
+      const tkm = /^\/tokens\/([^/]+)$/.exec(rest);
+      if (tkm && method === 'DELETE') {
+        if (!manage) return error(403, 'forbidden', 'Project admins only.');
+        const token = this.readTokens.find((x) => x.id === tkm[1]);
+        if (!token) return error(404, 'not_found', 'No such token.');
+        token.revokedAt ??= new Date().toISOString();
+        return json(204);
+      }
+
       // ---------------------------------------------------------------- agents
       const runsAgents = role === 'engineer' || role === 'qa_lead' || manage;
       if (rest === '/jobs' && method === 'GET') {
@@ -819,7 +1039,10 @@ export class MockApi {
     // ---------------------------------------------------------------- runs
     m = /^\/runs\/([^/]+)(\/.*)?$/.exec(path);
     if (m) {
-      const run = this.runs.find((r) => r.id === m?.[1]) ?? this.agentRuns.find((r) => r.id === m?.[1]);
+      const run =
+        this.runs.find((r) => r.id === m?.[1]) ??
+        this.agentRuns.find((r) => r.id === m?.[1]) ??
+        this.ciRuns.find((r) => r.id === m?.[1]);
       if (!run) return error(404, 'not_found', 'No such run.');
       const rest = m[2] ?? '';
       if (rest === '' && method === 'GET') return json(200, run);

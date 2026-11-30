@@ -30,7 +30,7 @@ import { appendAudit } from '../audit.ts';
 import { projectAccess, projectFor, requireUser, type Permission } from '../auth.ts';
 import { worse } from '../bundles.ts';
 import { transaction, type Queryable } from '../db.ts';
-import { badRequest, conflict, HttpError, notFound, unauthorized, unprocessable } from '../errors.ts';
+import { badRequest, conflict, forbidden, HttpError, notFound, unauthorized, unprocessable } from '../errors.ts';
 import {
   decodeCursor,
   encodeCursor,
@@ -75,8 +75,12 @@ const ReproduceBugInput = z
   .strict();
 const OUTCOMES = ['passed', 'failed', 'attention', 'neutral'] as const;
 
-/** A runner's signed request: who sent it (from headers alone) and its body, which must hash to what was signed. */
-async function signedRunnerRequest(c: Ctx, db: Queryable) {
+/**
+ * A runner's signed request: who sent it (from headers alone) and its body, which must hash to what was signed. A CI
+ * credential (an ephemeral runner, docs/stages.md) may push, create releases and promote, and nothing else: the agent
+ * endpoints refuse it unless the caller says CI is fine (`allowCi`).
+ */
+export async function signedRunnerRequest(c: Ctx, db: Queryable, allowCi = false) {
   const keyId = c.req.header('x-vgate-runner') ?? '';
   const date = c.req.header('x-vgate-date') ?? '';
   const bodySha = (c.req.header('x-vgate-content-sha256') ?? '').toLowerCase();
@@ -93,7 +97,7 @@ async function signedRunnerRequest(c: Ctx, db: Queryable) {
     throw refused('X-Vgate-Date is not within 5 minutes of the server clock.');
   const runner = await runnerByKeyId(db, keyId);
   if (!runner) throw refused('unknown key.');
-  if (runner.revoked_at) throw refused('the runner has been revoked.');
+  if (runner.revoked_at) throw refused('the runner has been revoked or has expired.');
   let ok = false;
   try {
     ok = verify(
@@ -106,6 +110,7 @@ async function signedRunnerRequest(c: Ctx, db: Queryable) {
     ok = false;
   }
   if (!ok) throw refused('X-Vgate-Runner-Signature does not verify.');
+  if (runner.ci_identity_id && !allowCi) throw forbidden('A CI credential cannot work agent jobs.');
   const raw = await readJson(c, { expectSha256: bodySha, authenticatedAs: `runner:${runner.id}` });
   await db.query('UPDATE runners SET last_seen_at = now() WHERE id = $1', [runner.id]);
   return { runner, raw };

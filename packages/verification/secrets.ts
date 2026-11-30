@@ -16,11 +16,15 @@
  * - `VGATE_OIDC_*`: CI identity claims copied from the CI's environment into a signature (signing.ts ciOidcClaims).
  *   They are plain environment values, not a verified OIDC token; they are kept from PR code so it cannot rewrite
  *   them, not because they are secret.
+ * - `VGATE_READ_TOKEN`: a project's read-only token (`vgate promote --check`, docs/stages.md "Read tokens").
+ * - `VGATE_ID_TOKEN`, `ACTIONS_ID_TOKEN_REQUEST_TOKEN`: the CI job's OIDC ID token (GitLab) and the bearer that mints
+ *   one (GitHub Actions). With either, code could exchange it for a CI credential that pushes evidence, creates releases
+ *   and promotes as the job's identity (`vgate push --oidc`, docs/stages.md "CI identities").
  * - `VGATE_FACTORY_TOKEN`, `VGATE_WEBHOOK_SECRET*`: the control plane's credentials.
  * - `VGATE_ALLOW_AUTONOMY`: the out-of-band autonomy switch.
  */
 export const JUDGE_SECRET =
-  /^(VGATE_SIGNING_|VGATE_RUNNER_KEY|VGATE_ENROLL_TOKEN$|VGATE_OIDC_|VGATE_FACTORY_TOKEN$|VGATE_WEBHOOK_SECRET|VGATE_ALLOW_AUTONOMY$)/i;
+  /^(VGATE_SIGNING_|VGATE_RUNNER_KEY|VGATE_ENROLL_TOKEN$|VGATE_OIDC_|VGATE_READ_TOKEN$|VGATE_ID_TOKEN$|ACTIONS_ID_TOKEN_REQUEST_TOKEN$|VGATE_FACTORY_TOKEN$|VGATE_WEBHOOK_SECRET|VGATE_ALLOW_AUTONOMY$)/i;
 
 /** `base` without JUDGE_SECRET variables. */
 export function withoutJudgeSecrets(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {

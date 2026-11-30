@@ -38,6 +38,7 @@ import {
   httpRequest,
   loadCredentials,
   NetworkError,
+  normalizeServer,
   parseJson,
   printable,
   signedRequestHeaders,
@@ -49,6 +50,7 @@ import {
   withRetry,
 } from './runner.ts';
 import { VERSION } from './version.ts';
+import { exchangeOidc, OidcError, parseOidcProvider, type OidcProvider } from './ci-oidc.ts';
 import { ciOidcClaims, signEvidence } from '../packages/verification/signing.ts';
 import {
   BUNDLE_SCHEMA,
@@ -1317,6 +1319,13 @@ export interface PushOptions {
   ci?: CiContext;
   /** Programmatic: credentials already loaded (an agent runner holds them for its whole life). */
   credentials?: LoadedCredentials;
+  /**
+   * --oidc github|gitlab: sign with an ephemeral credential the server gave for this CI job's OIDC ID token
+   * (cli/ci-oidc.ts) instead of an enrolled runner's key. Needs the server and the project's slug.
+   */
+  oidc?: string | true;
+  /** --audience: the audience to request the GitHub ID token for (default VGATE_OIDC_AUDIENCE, else the server URL). */
+  audience?: string;
   dryRun: boolean;
   allowInsecureHttp?: boolean;
   env?: NodeJS.ProcessEnv;
@@ -1398,8 +1407,15 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
     ['--change', options.change],
     ['--reports', options.reports],
     ['--job', options.job],
+    ['--audience', options.audience],
   ] as const)
     if (value === '') throw new UsageError(`${flag} needs a value`);
+  const oidc: OidcProvider | undefined = parseOidcProvider(options.oidc);
+  if (oidc === undefined && options.audience !== undefined) throw new UsageError('--audience goes with --oidc github');
+  if (oidc === 'gitlab' && options.audience !== undefined)
+    throw new UsageError(
+      '--audience applies to GitHub only: on GitLab the pipeline sets the audience under `id_tokens:` (aud:)',
+    );
   if (options.job !== undefined && !JOB_ID.test(options.job))
     throw new UsageError(`--job must be the agent job's id (a UUID), not ${JSON.stringify(options.job)}`);
   if (options.change !== undefined && !CHANGE_ID.test(options.change))
@@ -1431,22 +1447,34 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
     next,
   });
 
+  // --oidc: the credential is made from the job's ID token just before the first request (never for a dry run), so
+  // the server and the project it is for must be known now.
+  let oidcServer: string | undefined;
+  if (oidc !== undefined && !options.dryRun) {
+    const raw = options.server ?? (env.VGATE_SERVER || undefined);
+    if (raw === undefined) throw new UsageError('--oidc needs the server: pass --server <url> or set VGATE_SERVER');
+    if (projectSlug === undefined)
+      throw new UsageError('--oidc needs the project: pass --project <slug> or set VGATE_PROJECT_SLUG');
+    oidcServer = normalizeServer(raw, options.allowInsecureHttp === true);
+  }
+
   // Credentials: required to push, optional for a dry run (which only borrows the enrolled project's slug).
   let loaded: LoadedCredentials | undefined = options.credentials;
   try {
-    loaded ??= loadCredentials({
-      server: options.server,
-      env,
-      configDir: options.configDir,
-      allowInsecureHttp: options.allowInsecureHttp,
-    });
+    if (oidc === undefined)
+      loaded ??= loadCredentials({
+        server: options.server,
+        env,
+        configDir: options.configDir,
+        allowInsecureHttp: options.allowInsecureHttp,
+      });
   } catch (error) {
     if (!options.dryRun) {
       if (error instanceof UsageError) throw error;
       return fail(EXIT.notReady, (error as Error).message);
     }
   }
-  if (!loaded && !options.dryRun)
+  if (!loaded && !options.dryRun && oidc === undefined)
     return fail(
       EXIT.notReady,
       'Nothing was pushed: no runner credentials. Set VGATE_SERVER, VGATE_RUNNER_KEY_ID and VGATE_RUNNER_KEY (CI), or enrol this machine',
@@ -1525,8 +1553,36 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
     };
   }
 
-  const credentials = loaded!.credentials;
   const retry = options.retry ?? DEFAULT_RETRY;
+  let ciIdentity: string | undefined;
+  if (oidc !== undefined) {
+    try {
+      const exchanged = await exchangeOidc({
+        provider: oidc,
+        server: oidcServer!,
+        project: projectSlug!,
+        audience: options.audience,
+        env,
+        retry,
+        signal: options.signal,
+      });
+      loaded = exchanged.loaded;
+      ciIdentity = exchanged.identity.name;
+      // The job's identity may push only to the stages it was registered for; say so before sending anything.
+      if (!exchanged.identity.pushStages.includes(stage))
+        return fail(
+          EXIT.failed,
+          `Nothing was pushed: the CI identity "${printable(exchanged.identity.name)}" may push to ${exchanged.identity.pushStages.length > 0 ? exchanged.identity.pushStages.join(', ') : 'no stage'}, not ${stage}`,
+          { server: oidcServer, project: projectSlug, stage },
+          ['a project admin lists the stage in the CI identity pushStages (docs/stages.md)'],
+        );
+    } catch (error) {
+      if (error instanceof OidcError)
+        return fail(error.exitCode, `Nothing was pushed: ${error.message}`, { server: oidcServer }, error.next);
+      throw error;
+    }
+  }
+  const credentials = loaded!.credentials;
   if (options.signal?.aborted) {
     const reason: unknown = options.signal.reason;
     const msg = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : 'aborted';
@@ -1627,6 +1683,7 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
       reportsDir,
       bundles: results,
       skipped: collected.skipped,
+      ...(ciIdentity ? { ciIdentity } : {}),
     },
     next: exitCode === EXIT.notReady ? [`${CLI} runner status`] : [],
     text,
