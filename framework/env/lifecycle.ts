@@ -23,7 +23,7 @@ import { basename, join, relative, resolve, sep } from 'node:path';
 import { stringify } from 'yaml';
 import { kindOf } from './catalog/index.ts';
 import type { EnvironmentDecl } from './declare.ts';
-import { plan, type Plan, type PlannedMigration } from './generate.ts';
+import { plan, type Plan, type PlannedDependency, type PlannedMigration } from './generate.ts';
 import { withoutJudgeSecrets } from '../../packages/verification/secrets.ts';
 import type { Values } from './placeholders.ts';
 
@@ -77,12 +77,17 @@ export function readState(reportsDir: string, service: string): EnvState | undef
   }
 }
 
-interface Ran {
+export interface ComposeTarget {
+  project: string;
+  composeFile: string;
+}
+
+export interface Ran {
   code: number | null;
   out: string;
 }
 
-function compose(state: Pick<EnvState, 'project' | 'composeFile'>, args: string[], live = false): Promise<Ran> {
+export function compose(state: ComposeTarget, args: string[], live = false): Promise<Ran> {
   return run('docker', ['compose', '-p', state.project, '-f', state.composeFile, ...args], live);
 }
 
@@ -90,7 +95,7 @@ function compose(state: Pick<EnvState, 'project' | 'composeFile'>, args: string[
  * Docker and compose run without the judge's secrets: compose interpolates `${VAR}` in a compose file from its own
  * environment, and the file is built from the pull request's declaration (generate.ts also escapes every `$`).
  */
-function run(command: string, args: string[], live = false): Promise<Ran> {
+export function run(command: string, args: string[], live = false): Promise<Ran> {
   return new Promise((done) => {
     const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], env: withoutJudgeSecrets(process.env) });
     let out = '';
@@ -106,7 +111,7 @@ function run(command: string, args: string[], live = false): Promise<Ran> {
 }
 
 /** A free port on the loopback interface, chosen by the OS. */
-function freePort(): Promise<number> {
+export function freePort(): Promise<number> {
   return new Promise((done, fail) => {
     const server = createServer();
     server.once('error', fail);
@@ -120,7 +125,7 @@ function freePort(): Promise<number> {
 
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
-async function until(seconds: number, what: string, check: () => Promise<boolean>): Promise<void> {
+export async function until(seconds: number, what: string, check: () => Promise<boolean>): Promise<void> {
   const deadline = Date.now() + seconds * 1000;
   for (;;) {
     if (await check().catch(() => false)) return;
@@ -129,12 +134,12 @@ async function until(seconds: number, what: string, check: () => Promise<boolean
   }
 }
 
-async function httpOk(url: string): Promise<boolean> {
+export async function httpOk(url: string): Promise<boolean> {
   const response = await fetch(url, { signal: AbortSignal.timeout(3000) });
   return response.ok;
 }
 
-function tcpOk(port: number): Promise<boolean> {
+export function tcpOk(port: number): Promise<boolean> {
   return new Promise((done) => {
     const socket = createConnection({ host: '127.0.0.1', port });
     socket.setTimeout(2000);
@@ -150,7 +155,16 @@ function tcpOk(port: number): Promise<boolean> {
   });
 }
 
-const randomSubnet = () => `10.${64 + Math.floor(Math.random() * 64)}.${Math.floor(Math.random() * 256)}.0/24`;
+export const randomSubnet = () => `10.${64 + Math.floor(Math.random() * 64)}.${Math.floor(Math.random() * 256)}.0/24`;
+
+export function chooseRunId(): string {
+  return (
+    (process.env.RUN_ID ?? '')
+      .replace(/[^a-z0-9]/gi, '')
+      .slice(0, 8)
+      .toLowerCase() || randomBytes(3).toString('hex')
+  );
+}
 
 /**
  * Starts the service's environment for this run and waits until everything answers. Any failure tears it down again
@@ -164,11 +178,7 @@ export async function envUp(options: EnvOptions): Promise<EnvState> {
   const dir = envDir(options.reportsDir, options.service);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  const runId =
-    (process.env.RUN_ID ?? '')
-      .replace(/[^a-z0-9]/gi, '')
-      .slice(0, 8)
-      .toLowerCase() || randomBytes(3).toString('hex');
+  const runId = chooseRunId();
 
   const labels = runLabels(options.reportsDir, options.service);
   const build = options.decl.app.build;
@@ -277,14 +287,22 @@ export async function envUp(options: EnvOptions): Promise<EnvState> {
 }
 
 /** Mirrors plan(): one host port per published port of the dependency. */
-function depKeys(name: string, kind: string): string[] {
+export function depPortKeys(name: string, kind: string): string[] {
   const k = kindOf(kind);
   return (k?.published ?? Object.keys(k?.ports ?? {})).map((port) => `${name}.${port}`);
 }
 
-async function waitAndSetUp(planned: Plan, state: EnvState, options: EnvOptions): Promise<void> {
+const depKeys = depPortKeys;
+
+/** Waits for every planned dependency container to be healthy, applies its migrations, and runs its setup commands. */
+export async function waitAndSetUpDependencies(
+  dependencies: PlannedDependency[],
+  migrations: PlannedMigration[],
+  state: ComposeTarget,
+  live = false,
+): Promise<void> {
   await Promise.all(
-    planned.dependencies.map(async (dep) => {
+    dependencies.map(async (dep) => {
       const health = dep.kind.health;
       const seconds = dep.kind.healthTimeout ?? 60;
       if ('exec' in health) {
@@ -302,19 +320,19 @@ async function waitAndSetUp(planned: Plan, state: EnvState, options: EnvOptions)
         await until(seconds, `${dep.name} (${dep.kind.kind})`, () => tcpOk(port));
       }
       const setupCommands = dep.kind.setup?.(dep.ctx) ?? [];
-      const migration = planned.migrations.find((m) => m.dependency === dep.name);
+      const migration = migrations.find((m) => m.dependency === dep.name);
       // With migrations: readiness (the first setup command), the migrations, then the rest (the seed fills migrated
       // tables). Without: every setup command, as before.
       const { before, after } = splitSetup(setupCommands, migration !== undefined);
       const setUp = async (command: string[]) =>
         // Setup commands may race the server's own start-up for a moment (a database still running its init scripts).
         until(seconds, `${dep.name} setup: ${command.join(' ')}`, async () => {
-          const ran = await compose(state, ['exec', '-T', dep.name, ...command], options.live);
+          const ran = await compose(state, ['exec', '-T', dep.name, ...command], live);
           return ran.code === 0;
         });
       for (const command of before) await setUp(command);
       if (migration) {
-        const ran = await runMigration(state, migration, migration.config.command, options.live);
+        const ran = await runMigration(state, migration, migration.config.command, live);
         if (ran.code !== 0)
           throw new Error(
             `The migrations of ${dep.name} failed (${migration.config.command}):\n${tailOf(ran.out, 40)}`,
@@ -323,6 +341,10 @@ async function waitAndSetUp(planned: Plan, state: EnvState, options: EnvOptions)
       for (const command of after) await setUp(command);
     }),
   );
+}
+
+async function waitAndSetUp(planned: Plan, state: EnvState, options: EnvOptions): Promise<void> {
+  await waitAndSetUpDependencies(planned.dependencies, planned.migrations, state, options.live);
 }
 
 /**
@@ -368,7 +390,7 @@ function startHostApp(planned: Plan, options: EnvOptions, dir: string): number {
   return child.pid ?? 0;
 }
 
-async function addresses(state: EnvState): Promise<Record<string, string>> {
+export async function collectAddresses(state: ComposeTarget): Promise<Record<string, string>> {
   const ids = await compose(state, ['ps', '-q']);
   const list = ids.out
     .split('\n')
@@ -388,6 +410,8 @@ async function addresses(state: EnvState): Promise<Record<string, string>> {
   }
   return out;
 }
+
+const addresses = collectAddresses;
 
 /**
  * Stops and removes everything the service's runs in this project created: containers, networks, volumes, the host
@@ -428,9 +452,7 @@ export interface EnvStatus {
   containers: Array<{ service: string; state: string }>;
 }
 
-export async function envStatus(reportsDir: string, service: string): Promise<EnvStatus> {
-  const state = readState(reportsDir, service);
-  if (!state) return { up: false, containers: [] };
+export async function statusOfProject(state: ComposeTarget): Promise<EnvStatus> {
   const ps = await compose(state, ['ps', '--all', '--format', '{{.Service}}\t{{.State}}']);
   const containers = ps.out
     .split('\n')
@@ -439,6 +461,12 @@ export async function envStatus(reportsDir: string, service: string): Promise<En
     .map(([svc, st]) => ({ service: svc, state: st }));
   const up = containers.length > 0 && containers.every((c) => c.state === 'running');
   return { up, project: state.project, containers };
+}
+
+export async function envStatus(reportsDir: string, service: string): Promise<EnvStatus> {
+  const state = readState(reportsDir, service);
+  if (!state) return { up: false, containers: [] };
+  return statusOfProject(state);
 }
 
 // CoreDNS `log`: [INFO] 10.70.3.4:41234 - 2211 "A IN example.com. udp 29 false 512" NXDOMAIN ...
@@ -552,41 +580,49 @@ export function supersededTags(listing: string, keep: string): string[] {
     .filter((ref) => ref.startsWith(`${repository}:`) && ref !== keep && !ref.endsWith(':<none>'));
 }
 
-async function imageExists(ref: string): Promise<boolean> {
+export async function imageExists(ref: string): Promise<boolean> {
   return (await run('docker', ['image', 'inspect', '--format', '{{.Id}}', ref])).code === 0;
 }
 
-async function removeSupersededImages(keep: string): Promise<void> {
+export async function removeSupersededImages(keep: string): Promise<void> {
   const [repository] = keep.split(':');
   const listed = await run('docker', ['images', repository, '--format', '{{.Repository}}:{{.Tag}}']);
   const stale = supersededTags(listed.out, keep);
   if (stale.length > 0) await run('docker', ['rmi', ...stale]);
 }
 
-/** Compose project names that carry this project's and service's labels (containers or networks). Pure parsing. */
-export function projectsFromListing(listing: string, service: string): string[] {
+/** Compose project names matching `prefix` from a docker listing, once each. Pure parsing. */
+export function projectsWithPrefix(listing: string, prefix: string): string[] {
   return [
     ...new Set(
       listing
         .split('\n')
         .map((line) => line.trim())
-        .filter((name) => name.startsWith(`vgate-${service.toLowerCase()}-`)),
+        .filter((name) => name.startsWith(prefix)),
     ),
   ];
 }
 
-async function labelledProjects(reportsDir: string, service: string): Promise<string[]> {
-  const labels = runLabels(reportsDir, service);
+/** Compose project names that carry this project's and service's labels (containers or networks). Pure parsing. */
+export function projectsFromListing(listing: string, service: string): string[] {
+  return projectsWithPrefix(listing, `vgate-${service.toLowerCase()}-`);
+}
+
+export async function labelledProjectsBy(labels: Record<string, string>, prefix: string): Promise<string[]> {
   const filters = Object.entries(labels).flatMap(([key, value]) => ['--filter', `label=${key}=${value}`]);
   const format = ['--format', '{{.Label "com.docker.compose.project"}}'];
   const containers = await run('docker', ['ps', '--all', ...filters, ...format]);
   const networks = await run('docker', ['network', 'ls', ...filters, ...format]);
   if (containers.code !== 0 && networks.code !== 0) return [];
-  return projectsFromListing(`${containers.out}\n${networks.out}`, service);
+  return projectsWithPrefix(`${containers.out}\n${networks.out}`, prefix);
+}
+
+async function labelledProjects(reportsDir: string, service: string): Promise<string[]> {
+  return labelledProjectsBy(runLabels(reportsDir, service), `vgate-${service.toLowerCase()}-`);
 }
 
 /** Removes a compose project by name: its containers, networks and volumes, with or without its compose file. */
-async function removeProject(project: string, live = false): Promise<void> {
+export async function removeProject(project: string, live = false): Promise<void> {
   await run(
     'docker',
     ['compose', '-p', project, '--profile', 'tools', 'down', '--volumes', '--remove-orphans', '--timeout', '5'],
@@ -656,6 +692,6 @@ function isDescendant(pid: number, ancestor: number): boolean {
   return false;
 }
 
-function tailOf(text: string, lines: number): string {
+export function tailOf(text: string, lines: number): string {
   return text.split('\n').filter(Boolean).slice(-lines).join('\n');
 }

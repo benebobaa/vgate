@@ -419,7 +419,13 @@ export function loadService(
   name: string | undefined = process.env.SERVICE,
   envName: string = process.env.TEST_ENV ?? 'local',
   root: string = projectRoot,
+  /**
+   * `state: false` never reads `<reports>/env/<service>.json`: every `{name.key}` placeholder stays as written. A
+   * journey loads its members this way and resolves them against the journey's own environment (docs/journeys.md).
+   */
+  options: { state?: boolean } = {},
 ): ServiceConfig {
+  const useState = options.state !== false;
   if (!name) throw new Error('Set SERVICE to the service under test, e.g. SERVICE=example (see vgate services)');
   const dir = resolve(readProject(root).servicesDir, name);
   const file = resolve(dir, 'service.yaml');
@@ -438,7 +444,9 @@ export function loadService(
   let env = record(interpolate(withoutSandboxes(rawEnv), `${name} environment ${envName}`));
   let declared: EnvironmentConfig['declared'];
   let composeOfRun: EnvironmentConfig['compose'];
-  if (environment && hasPlaceholders(env)) {
+  if (!useState) {
+    declared = environment ? { up: false } : undefined;
+  } else if (environment && hasPlaceholders(env)) {
     // `{name.key}` values exist once this run's environment is up (vgate up writes them); down, they stay as written.
     const state = readState(project.reportsDir, name);
     declared = { up: state !== undefined, project: state?.project, runId: state?.runId };

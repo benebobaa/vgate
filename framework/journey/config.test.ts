@@ -141,6 +141,20 @@ describe('journey.yaml', () => {
     assert.match(p, /at least 2/);
   });
 
+  it("keeps an external member's spec inside the journey directory, where the guard reads every edit to it", () => {
+    const withSpec = (spec: string) => ({
+      ...GOOD,
+      members: { ...GOOD.members, fraud: { ...GOOD.members.fraud, spec } },
+    });
+    const contract = 'openapi: 3.1.0\ninfo: { title: fraud, version: "1" }\npaths: {}\n';
+    assert.equal(problems(withSpec('specs/fraud.yaml'), { 'services/checkout/specs/fraud.yaml': contract }), '');
+    assert.match(
+      problems(withSpec('../contracts/fraud.yaml'), { 'services/contracts/fraud.yaml': contract }),
+      /spec must be a file inside the journey directory, not \.\.\/contracts\/fraud\.yaml/,
+    );
+    assert.match(problems(withSpec('/etc/fraud.yaml')), /spec must be a file inside the journey directory/);
+  });
+
   it('refuses a member without a sealed environment, a lone member, and a shared env that misses a member', () => {
     assert.match(
       problems(GOOD, {
@@ -169,5 +183,40 @@ describe('journey.yaml', () => {
       }),
       /cannot also be shared/,
     );
+  });
+
+  it('parses and validates allowWrites on shared environment members', () => {
+    const withAllow = structuredClone(GOOD);
+    (withAllow.environments.sit.members.orders as Record<string, unknown>).allowWrites = ['POST /orders'];
+    const root = project({ 'services/checkout/journey.yaml': stringify(withAllow) });
+    const j = readJourney(root, 'checkout');
+    assert.deepEqual(j.environments.sit.members.orders.allowWrites, ['POST /orders']);
+
+    const badAllow = structuredClone(GOOD);
+    (badAllow.environments.sit.members.orders as Record<string, unknown>).allowWrites = ['NOT A VALID ENTRY'];
+    assert.match(problems(badAllow), /environments\.sit\.members\.orders\.allowWrites/);
+  });
+
+  it('ignores leftover or outdated single-service state files so readJourney never throws or leaks them', () => {
+    const root = project({
+      'services/checkout/journey.yaml': stringify(GOOD),
+      // Stale single-service state missing `{payments.adminUrl}` and pointing `{app.url}` at an old port:
+      // loadService() would throw on the missing placeholder or rewrite baseUrl; readJourney must ignore it.
+      'reports/env/orders.json': JSON.stringify({
+        schema: 'vgate.env/1',
+        service: 'orders',
+        runId: 'stale',
+        project: 'vgate-orders-stale',
+        composeFile: '/tmp/stale/compose.yaml',
+        sealed: true,
+        appInside: true,
+        external: { app: { url: 'http://127.0.0.1:19999', port: '19999' } },
+        published: [],
+        addresses: {},
+        startedAt: '2026-12-07T00:00:00.000Z',
+      }),
+    });
+    const j = readJourney(root, 'checkout');
+    assert.equal(j.members[0].config?.env.baseUrl, '{app.url}');
   });
 });

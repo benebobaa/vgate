@@ -25,6 +25,12 @@ import {
   type CriteriaDocument,
   type CriteriaSummary,
 } from '../packages/schema/criteria.ts';
+import {
+  isPartial,
+  journeyMismatch,
+  validateJourneyBlock,
+  type JourneyVerdictBlock,
+} from '../packages/schema/journey.ts';
 
 export interface FakeRunner {
   id: string;
@@ -661,10 +667,10 @@ export async function startFakeServer(): Promise<FakeServer> {
       const problems = validateManifest(manifest);
       if (problems.length > 0) return refuse(422, 'unprocessable', 'the manifest is not valid', problems);
       const criteriaDocs = manifest.documents.filter((d) => d.schema === CRITERIA_SCHEMA);
-      if (criteriaDocs.length > 0 && manifest.kind !== 'gate')
-        return refuse(422, 'unprocessable', `${CRITERIA_SCHEMA} is only allowed in gate bundles`);
+      if (criteriaDocs.length > 0 && manifest.kind !== 'gate' && manifest.kind !== 'journey')
+        return refuse(422, 'unprocessable', `${CRITERIA_SCHEMA} is only allowed in gate or journey bundles`);
       if (criteriaDocs.length > 1)
-        return refuse(422, 'unprocessable', `a gate bundle may carry at most one ${CRITERIA_SCHEMA} document`);
+        return refuse(422, 'unprocessable', `a bundle may carry at most one ${CRITERIA_SCHEMA} document`);
       if (manifest.project !== runner.project)
         return refuse(403, 'forbidden', `this runner belongs to project ${runner.project}, not ${manifest.project}`);
       if (runner.ci && !runner.ci.identity.pushStages.includes(manifest.stage))
@@ -710,8 +716,8 @@ export async function startFakeServer(): Promise<FakeServer> {
       if (missing.length > 0) return refuse(422, 'unprocessable', `${missing.length} blobs are still missing`);
       // The cross-check: each document, unwrapped from its own signature envelope, must say what the manifest says.
       const criteriaDocs = bundle.manifest.documents.filter((d) => d.schema === CRITERIA_SCHEMA);
-      if (criteriaDocs.length > 0 && bundle.manifest.kind !== 'gate')
-        return refuse(422, 'unprocessable', `${CRITERIA_SCHEMA} is only allowed in gate bundles`);
+      if (criteriaDocs.length > 0 && bundle.manifest.kind !== 'gate' && bundle.manifest.kind !== 'journey')
+        return refuse(422, 'unprocessable', `${CRITERIA_SCHEMA} is only allowed in gate or journey bundles`);
       let verdictPayload: Record<string, unknown> | undefined;
       let criteriaEntry: { doc: BundleManifest['documents'][number]; payload: CriteriaDocument } | undefined;
       for (const doc of bundle.manifest.documents) {
@@ -730,7 +736,8 @@ export async function startFakeServer(): Promise<FakeServer> {
           criteriaEntry = { doc, payload: payload as unknown as CriteriaDocument };
           continue;
         }
-        if (doc.schema === 'vgate.verdict/1' && bundle.manifest.kind === 'gate') verdictPayload = payload;
+        if (doc.schema === 'vgate.verdict/1' && (bundle.manifest.kind === 'gate' || bundle.manifest.kind === 'journey'))
+          verdictPayload = payload;
         const word = String(payload.verdict ?? payload.decision);
         // An agent runner's documents: the outcome follows the document's fields, not its word (docs/agents.md).
         if (bundle.manifest.kind === 'verification' || bundle.manifest.kind === 'reproduction') {
@@ -738,10 +745,31 @@ export async function startFakeServer(): Promise<FakeServer> {
             return refuse(422, 'unprocessable', `${doc.path} says ${word}, the manifest ${bundle.manifest.verdict}`);
           continue;
         }
-        if (word !== bundle.manifest.verdict || outcomeOf(word) !== bundle.manifest.outcome)
+        const expectedOutcome =
+          (bundle.manifest.kind === 'gate' || bundle.manifest.kind === 'journey') &&
+          outcomeOf(word) === 'passed' &&
+          (payload.complete === false ||
+            (bundle.manifest.kind === 'journey' &&
+              validateJourneyBlock(payload.journey).length === 0 &&
+              isPartial(payload.journey as JourneyVerdictBlock)))
+            ? 'attention'
+            : outcomeOf(word);
+        if (word !== bundle.manifest.verdict || expectedOutcome !== bundle.manifest.outcome)
           return refuse(422, 'unprocessable', `${doc.path} says ${word}, the manifest ${bundle.manifest.verdict}`);
       }
-      if (bundle.manifest.kind === 'gate') {
+      if (bundle.manifest.kind === 'journey') {
+        if (!bundle.manifest.journey) return refuse(422, 'unprocessable', 'a journey bundle needs journey');
+        if (!verdictPayload)
+          return refuse(422, 'unprocessable', 'a journey bundle must carry a vgate.verdict/1 document');
+        const jProblems = validateJourneyBlock(verdictPayload.journey);
+        if (jProblems.length > 0)
+          return refuse(422, 'unprocessable', 'verdict.json has an invalid journey block', jProblems);
+        const mismatch = journeyMismatch(bundle.manifest.journey, verdictPayload.journey as JourneyVerdictBlock);
+        if (mismatch) return refuse(422, 'unprocessable', mismatch);
+      } else if (verdictPayload?.journey !== undefined && verdictPayload.journey !== null) {
+        return refuse(422, 'unprocessable', 'A journey block in verdict.json is only allowed in a journey bundle.');
+      }
+      if (bundle.manifest.kind === 'gate' || bundle.manifest.kind === 'journey') {
         const binding = verdictPayload?.criteria as { sha256?: unknown; summary?: unknown } | undefined;
         if (binding !== undefined && !criteriaEntry)
           return refuse(422, 'unprocessable', 'verdict.json binds criteria.json, but the bundle does not carry it');

@@ -6,12 +6,13 @@
  * Every problem is collected and reported at once, in plain words; a journey with any problem is refused whole.
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { parse } from 'yaml';
-import { loadService, type SeededUser, type ServiceConfig } from '../config.ts';
+import { loadService, parseAllowWrites, type SeededUser, type ServiceConfig } from '../config.ts';
 import { parseEnvironment, type EnvironmentDecl } from '../env/declare.ts';
 import { readProject } from '../project.ts';
 import { JOURNEY_NAME, RELEASE_DIGEST } from '../../packages/schema/journey.ts';
+import { JUDGE_SECRET, withoutJudgeSecrets } from '../../packages/verification/secrets.ts';
 
 export const JOURNEY_FILE = 'journey.yaml';
 /** The environment name of the sealed run. */
@@ -68,6 +69,12 @@ export interface SharedMemberEnv {
   users: Record<string, SeededUser>;
   /** A path that answers the deployed build's digest (JSON `{ "digest": … }` or the digest as text). */
   versionPath?: string;
+  /**
+   * Non-read-only operations the journey may send to this member on this shared environment (`METHOD /path/template`
+   * or `/path/template`, same grammar as service.yaml `allowWrites`, docs/after-deploy.md). Every other write is
+   * refused by the write guard before leaving the machine.
+   */
+  allowWrites?: string[];
 }
 
 export interface JourneyEnvironment {
@@ -110,8 +117,9 @@ function ref(value: unknown): { member: string; dependency: string } | null {
 }
 
 /**
- * Reads and checks `<servicesDir>/<name>/journey.yaml`. In-project members are loaded with their `local` environment
- * (their service.yaml must declare an `environment`). Throws JourneyConfigError listing every problem.
+ * Reads and checks `<servicesDir>/<name>/journey.yaml`. In-project members are loaded with their raw `local`
+ * environment (never reading single-service state; their service.yaml must declare an `environment`). Throws
+ * JourneyConfigError listing every problem.
  */
 export function readJourney(root: string, name: string): JourneyConfig {
   const project = readProject(root);
@@ -167,7 +175,8 @@ export function readJourney(root: string, name: string): JourneyConfig {
         }
         let config: ServiceConfig;
         try {
-          config = loadService(service, LOCAL, project.root);
+          // Never the single-service state: placeholders stay raw for the journey's own environment.
+          config = loadService(service, LOCAL, root, { state: false });
         } catch (error) {
           add(`${at}: ${(error as Error).message}`);
           continue;
@@ -213,7 +222,10 @@ export function readJourney(root: string, name: string): JourneyConfig {
           if (typeof spec !== 'string' || spec === '') add(`${at}.spec must be a path to its contract`);
           else {
             specPath = resolve(dir, spec);
-            if (!existsSync(specPath)) add(`${at}.spec: no file at ${specPath}`);
+            // Kept inside the journey directory, where the guard reads every edit to it as a contract change.
+            if (relative(dir, specPath).startsWith('..') || isAbsolute(spec))
+              add(`${at}.spec must be a file inside the journey directory, not ${spec}`);
+            else if (!existsSync(specPath)) add(`${at}.spec: no file at ${specPath}`);
           }
         }
         if (!environment) continue;
@@ -335,6 +347,10 @@ export function readJourney(root: string, name: string): JourneyConfig {
         add(`${at}.members.${m.name} is missing: every member must be reachable`);
         continue;
       }
+      for (const extraKey of Object.keys(mv)) {
+        if (!['baseUrl', 'users', 'versionPath', 'allowWrites'].includes(extraKey))
+          add(`${at}.members.${m.name}: unknown key ${extraKey}`);
+      }
       const baseUrl = mv.baseUrl;
       if (typeof baseUrl !== 'string' || !/^https?:\/\/[^\s]+$/.test(baseUrl)) {
         add(`${at}.members.${m.name}.baseUrl must be an http(s) URL`);
@@ -348,7 +364,18 @@ export function readJourney(root: string, name: string): JourneyConfig {
       const versionPath = mv.versionPath;
       if (versionPath !== undefined && (typeof versionPath !== 'string' || !versionPath.startsWith('/')))
         add(`${at}.members.${m.name}.versionPath must be a path starting with /`);
-      envMembers[m.name] = { baseUrl, users, ...(typeof versionPath === 'string' ? { versionPath } : {}) };
+      let allowWrites: string[] | undefined;
+      try {
+        allowWrites = parseAllowWrites(mv.allowWrites, `${at}.members.${m.name}.allowWrites`);
+      } catch (error) {
+        add((error as Error).message);
+      }
+      envMembers[m.name] = {
+        baseUrl,
+        users,
+        ...(typeof versionPath === 'string' ? { versionPath } : {}),
+        ...(allowWrites ? { allowWrites } : {}),
+      };
     }
     for (const extra of Object.keys(value.members))
       if (!byName.has(extra)) add(`${at}.members.${extra}: not a member of this journey`);
@@ -357,4 +384,31 @@ export function readJourney(root: string, name: string): JourneyConfig {
 
   if (problems.length > 0) throw new JourneyConfigError(name, problems);
   return { name, title, dir, members, wiring, shared, environments };
+}
+
+const VAR = /\$\{([A-Z0-9_]+)(?::-([^}]*))?\}/g;
+
+/**
+ * Resolves `${VAR}` and `${VAR:-fallback}` in a shared environment's member settings (journey.yaml) from the process
+ * environment without the judge's secrets; a judge secret or a missing variable is an error naming where it was used.
+ */
+export function interpolateShared<T>(
+  value: T,
+  where: string,
+  env: NodeJS.ProcessEnv = withoutJudgeSecrets(process.env),
+): T {
+  if (typeof value === 'string') {
+    return value.replace(VAR, (_m, name: string, fallback: string | undefined) => {
+      if (JUDGE_SECRET.test(name))
+        throw new Error(`${where}: environment variable ${name} is a judge secret and cannot be used in journey.yaml`);
+      const found = env[name] ?? fallback;
+      if (found === undefined) throw new Error(`${where}: environment variable ${name} is required`);
+      return found;
+    }) as T;
+  }
+  if (Array.isArray(value)) return value.map((item: unknown) => interpolateShared(item, where, env)) as T;
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, interpolateShared(v, where, env)])) as T;
+  }
+  return value;
 }

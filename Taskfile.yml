@@ -121,6 +121,41 @@ tasks:
         "{{.BIN}}/tsx" framework/cli/known-failures.ts {{if .CLI_ARGS}}--partial{{end}} || status=1
         exit $status
 
+  journey:test:
+    desc: 'Run a cross-service journey suite (JOURNEY=<name> TEST_ENV=local|<env>; Playwright args after --)'
+    cmds:
+      - |
+        export RUN_ID="${RUN_ID:-$(date +%s | tail -c 7)}"
+        rm -rf "{{.REPORTS}}/allure-results"
+        # Stale JUnit or not-run files from an earlier run must never stand in for this one.
+        rm -f "{{.REPORTS}}/junit/playwright-journey.xml" "{{.REPORTS}}/journey/not-run.json"
+        mkdir -p "{{.REPORTS}}/journey"
+        status=0
+        if [ "{{.TEST_ENV}}" != "local" ]; then
+          PW_SUITE=journey VGATE_LIST_SEALED=1 "{{.BIN}}/playwright" test --project journey --list --grep @sealed --pass-with-no-tests --reporter=json {{.CLI_ARGS}} | node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync(0, "utf8"));
+            if (Array.isArray(data.errors) && data.errors.length > 0) {
+              process.stderr.write(JSON.stringify(data.errors, null, 2) + "\n");
+              process.exit(1);
+            }
+            const titles = [];
+            const walk = (suites, prefix) => {
+              for (const s of suites ?? []) {
+                const next = s.title && s.title !== s.file ? [...prefix, s.title] : prefix;
+                for (const spec of s.specs ?? []) titles.push([...next, spec.title].join(" › "));
+                walk(s.suites, next);
+              }
+            };
+            walk(data.suites, []);
+            fs.writeFileSync(process.argv[1], JSON.stringify(titles, null, 2) + "\n");
+          ' "{{.REPORTS}}/journey/not-run.json" || status=1
+        else
+          printf '[]\n' > "{{.REPORTS}}/journey/not-run.json"
+        fi
+        PW_SUITE=journey "{{.BIN}}/playwright" test --project journey {{.CLI_ARGS}} || status=1
+        exit $status
+
   contract:
     desc: Schemathesis on the read-only operations (part of the gate)
     cmds:

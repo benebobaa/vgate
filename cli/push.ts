@@ -26,6 +26,7 @@ import type { ProjectConfig } from '../framework/project.ts';
 import type { ResourcesReport } from '../framework/resources/types.ts';
 import { headlineOf } from './resources.ts';
 import { summarise, type Verdict } from './gate.ts';
+import { summariseJourney, type JourneyVerdict } from './journey-gate.ts';
 import { git } from './guard.ts';
 import { CLI, EXIT, UsageError, type Result } from './output.ts';
 import {
@@ -59,6 +60,13 @@ import {
   type CriteriaDocument,
   type CriteriaSummary,
 } from '../packages/schema/criteria.ts';
+import {
+  isPartial,
+  journeyMismatch,
+  manifestJourney,
+  validateJourneyBlock,
+  type JourneyVerdictBlock,
+} from '../packages/schema/journey.ts';
 import {
   BUNDLE_SCHEMA,
   CHANGE_ID,
@@ -393,6 +401,26 @@ function artifactsOf(
   const since = Date.parse(String(payload.startedAt)) - 1000;
   const fresh = (f: FileEntry) => Number.isNaN(since) || f.mtimeMs >= since;
   switch (kind) {
+    case 'journey': {
+      // Only what this journey run wrote: the JUnit its verdict names, its logs and Playwright output. A service
+      // gate's JUnit, coverage reports or screenshots left in the same reports directory are not its evidence.
+      const listed = new Set(
+        Array.isArray((payload.evidence as Record<string, unknown> | undefined)?.junit)
+          ? ((payload.evidence as Record<string, unknown>).junit as unknown[]).filter(
+              (j): j is string => typeof j === 'string',
+            )
+          : [],
+      );
+      add(
+        directly('junit', /\.xml$/i).filter(
+          (f) => fresh(f) && [...listed].some((n) => n === f.rel || n.endsWith(`/${f.rel}`)),
+        ),
+        'junit',
+      );
+      add(under('test-results').filter(fresh), (f) => testResultKind(f.rel));
+      add(directly('gate', /\.log$/i).filter(fresh), 'log');
+      break;
+    }
     case 'gate':
       add(directly('junit', /\.xml$/i), 'junit');
       add(under('test-results').filter(fresh), (f) => testResultKind(f.rel));
@@ -463,7 +491,12 @@ export function collect(
   for (const file of files) {
     const known = DOCUMENTS[file.rel];
     if (!known) continue;
-    if (filter.kind !== undefined && filter.kind !== known.kind) continue;
+    if (
+      filter.kind !== undefined &&
+      filter.kind !== known.kind &&
+      !(file.rel === 'verdict.json' && filter.kind === 'journey')
+    )
+      continue;
     if (file.size > LIMITS.maxDocumentBytes) {
       skipped.push(`${file.rel} (a document of ${file.size} bytes; the limit is ${LIMITS.maxDocumentBytes})`);
       continue;
@@ -484,20 +517,22 @@ export function collect(
       skipped.push(`${file.rel} (schema ${printable(String(parsed.payload.schema))}, expected ${known.schema})`);
       continue;
     }
+    const kind: BundleKind = known.kind === 'gate' && parsed.payload.journey !== undefined ? 'journey' : known.kind;
+    if (filter.kind !== undefined && filter.kind !== kind) continue;
     const service = typeof parsed.payload.service === 'string' ? parsed.payload.service : undefined;
     if (filter.service !== undefined && service !== filter.service) continue;
     const warnings: string[] = [];
     const criteriaFile =
-      known.kind === 'gate' && parsed.payload.criteria !== undefined
+      (kind === 'gate' || kind === 'journey') && parsed.payload.criteria !== undefined
         ? files.find((f) => f.rel === 'coverage/criteria.json')
         : undefined;
     candidates.push({
-      kind: known.kind,
+      kind,
       document: { ...file, size: bytes.length },
       bytes,
       ...parsed,
       ...(criteriaFile ? { criteriaFile } : {}),
-      artifacts: artifactsOf(known.kind, parsed.payload, files, reportsDir, warnings),
+      artifacts: artifactsOf(kind, parsed.payload, files, reportsDir, warnings),
       warnings,
     });
   }
@@ -772,6 +807,12 @@ export function outcomeFor(kind: BundleKind, payload: Record<string, unknown>): 
   if (kind === 'reproduction')
     return payload.reproduced === false && payload.result === 'pass' ? 'neutral' : 'attention';
   const outcome = outcomeOf(verdictOf(kind, payload));
+  if (kind === 'journey' && outcome === 'passed') {
+    const partial =
+      payload.complete === false ||
+      (validateJourneyBlock(payload.journey).length === 0 && isPartial(payload.journey as JourneyVerdictBlock));
+    if (partial) return 'attention';
+  }
   return kind === 'gate' && payload.complete === false && outcome === 'passed' ? 'attention' : outcome;
 }
 
@@ -970,6 +1011,8 @@ export function summaryOf(kind: BundleKind, payload: Record<string, unknown>): s
     switch (kind) {
       case 'gate':
         return summarise(payload as unknown as Verdict);
+      case 'journey':
+        return summariseJourney(payload as unknown as JourneyVerdict);
       case 'resources':
         return headlineOf(payload as unknown as ResourcesReport);
       case 'guard': {
@@ -1017,6 +1060,15 @@ function titleOf(kind: BundleKind, payload: Record<string, unknown>): string {
     return `agent ${kind}${by}`;
   }
   if (kind === 'guard' && service === '_repo') return `guard repository vs ${str(payload.base) ?? 'base'}`;
+  if (kind === 'journey') {
+    const j =
+      typeof payload.journey === 'object' && payload.journey !== null
+        ? (payload.journey as Record<string, unknown>)
+        : undefined;
+    const name = str(j?.name) ?? service;
+    const jEnv = str(j?.env) ?? env;
+    return [kind, name && jEnv ? `${name}/${jEnv}` : name].filter(Boolean).join(' ');
+  }
   return [kind, service && env ? `${service}/${env}` : service].filter(Boolean).join(' ');
 }
 
@@ -1046,8 +1098,21 @@ export interface Prepared {
   revertFrom?: string;
 }
 
+function journeyConsistencyProblems(candidate: Candidate, manifest: BundleManifest): string[] {
+  if (manifest.kind !== 'journey') return [];
+  const blockProblems = validateJourneyBlock(candidate.payload.journey);
+  if (blockProblems.length > 0) return blockProblems.map((p) => `verdict.json has an invalid journey block: ${p}`);
+  if (!manifest.journey) return ['a journey bundle needs journey'];
+  const mismatch = journeyMismatch(manifest.journey, candidate.payload.journey as JourneyVerdictBlock);
+  return mismatch ? [mismatch] : [];
+}
+
 function revalidate(p: Prepared): void {
-  p.problems = [...(p.bindingProblems ?? []), ...validateManifest(p.manifest)];
+  p.problems = [
+    ...(p.bindingProblems ?? []),
+    ...journeyConsistencyProblems(p.candidate, p.manifest),
+    ...validateManifest(p.manifest),
+  ];
 }
 
 /** The bundle of one document: its files hashed, its manifest filled and validated. */
@@ -1100,7 +1165,22 @@ export async function prepare(reportsDir: string, candidate: Candidate, ctx: Bun
   const service = str(payload.service);
   const commit = commitOf(kind, payload, ctx.ci, ctx.cwd);
   const bindingProblems: string[] = [];
-  if (kind === 'gate' && payload.criteria !== undefined) {
+  let manifestJourneyBlock: BundleManifest['journey'];
+  if (kind === 'journey') {
+    const jProblems = validateJourneyBlock(payload.journey);
+    if (jProblems.length === 0) {
+      const block = payload.journey as JourneyVerdictBlock;
+      manifestJourneyBlock = manifestJourney(block);
+      if (service !== block.name) {
+        bindingProblems.push(`verdict.json service (${service ?? 'none'}) does not match journey.name (${block.name})`);
+      }
+      const payloadEnv = str(payload.environment);
+      if (payloadEnv !== undefined && payloadEnv !== block.env) {
+        bindingProblems.push(`verdict.json environment (${payloadEnv}) does not match journey.env (${block.env})`);
+      }
+    }
+  }
+  if ((kind === 'gate' || kind === 'journey') && payload.criteria !== undefined) {
     const rawBinding = payload.criteria as Record<string, unknown> | null;
     const expectedSha =
       typeof rawBinding === 'object' && rawBinding !== null && typeof rawBinding.sha256 === 'string'
@@ -1197,6 +1277,7 @@ export async function prepare(reportsDir: string, candidate: Candidate, ctx: Bun
       : {}),
     ...(ctx.ci.pullRequest ? { pullRequest: ctx.ci.pullRequest } : {}),
     ...(ctx.buildDigest ? { build: { digest: ctx.buildDigest } } : {}),
+    ...(manifestJourneyBlock ? { journey: manifestJourneyBlock } : {}),
     ci: {
       provider: ctx.ci.provider,
       ...(ctx.ci.runUrl ? { runUrl: ctx.ci.runUrl } : {}),
@@ -1209,7 +1290,11 @@ export async function prepare(reportsDir: string, candidate: Candidate, ctx: Bun
     documents,
     artifacts,
   };
-  const problems = [...bindingProblems, ...validateManifest(manifest)];
+  const problems = [
+    ...bindingProblems,
+    ...journeyConsistencyProblems(candidate, manifest),
+    ...validateManifest(manifest),
+  ];
   return {
     candidate,
     manifest,
@@ -1312,6 +1397,9 @@ export async function upload(
 ): Promise<{ runId: string; uploaded: number }> {
   throwIfAborted(signal);
   const { manifest } = prepared;
+  const journeyProblems = journeyConsistencyProblems(prepared.candidate, manifest);
+  if (journeyProblems.length > 0)
+    throw new Refused(`refused before sending: ${journeyProblems.join('; ')}`, EXIT.failed);
   const api = `${credentials.server}${API_PREFIX}`;
   const oidc = ciOidcClaims(env);
   const envelope = signEvidence(manifest, {
@@ -1428,6 +1516,7 @@ export interface PushOptions {
   stage?: string;
   kind?: string;
   service?: string;
+  journey?: string;
   buildDigest?: string;
   /** --change: the change id, instead of the one the CI's variables give. */
   change?: string;
@@ -1530,6 +1619,7 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
     ['--stage', options.stage],
     ['--kind', options.kind],
     ['--service', options.service],
+    ['--journey', options.journey],
     ['--build-digest', options.buildDigest],
     ['--server', options.server],
     ['--change', options.change],
@@ -1552,8 +1642,12 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
     );
   const cost = parseCost(options.cost ?? {}, env);
   const reportsDir = reportsDirOf(project, options.reports);
-  const kinds = [...new Set(Object.values(DOCUMENTS).map((d) => d.kind))];
-  if (options.kind !== undefined && !(kinds as string[]).includes(options.kind))
+  if (options.journey !== undefined && options.service !== undefined)
+    throw new UsageError('Pass --service or --journey, not both');
+  if (options.journey !== undefined && options.kind !== undefined && options.kind !== 'journey')
+    throw new UsageError(`--journey only pushes kind journey, not ${options.kind}`);
+  const kinds = [...new Set([...Object.values(DOCUMENTS).map((d) => d.kind), 'journey'])];
+  if (options.kind !== undefined && !kinds.includes(options.kind))
     throw new UsageError(`--kind must be one of ${kinds.join(', ')}`);
   const stage = options.stage ?? (env.VGATE_STAGE || 'pr');
   if (!STAGE.test(stage))
@@ -1611,10 +1705,12 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
     );
   projectSlug ??= loaded?.credentials.project;
 
+  const filterKind = options.journey !== undefined ? 'journey' : options.kind;
+  const filterService = options.journey ?? options.service;
   let collected: Collected;
   try {
     collected = lstatSync(reportsDir).isDirectory()
-      ? collect(reportsDir, { kind: options.kind, service: options.service }, trackedReports(reportsDir))
+      ? collect(reportsDir, { kind: filterKind, service: filterService }, trackedReports(reportsDir))
       : { candidates: [], skipped: [] };
   } catch {
     collected = { candidates: [], skipped: [] };
@@ -1624,7 +1720,7 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
       command: 'push',
       ok: true,
       exitCode: EXIT.ok,
-      summary: `Nothing to push: no vgate evidence${options.kind ? ` of kind ${options.kind}` : ''}${options.service ? ` for ${options.service}` : ''} in ${reportsDir}`,
+      summary: `Nothing to push: no vgate evidence${filterKind ? ` of kind ${filterKind}` : ''}${filterService ? ` for ${filterService}` : ''} in ${reportsDir}`,
       data: { reportsDir, bundles: [], skipped: collected.skipped },
       next: [],
       text: collected.skipped.map((s) => `skipped: ${s}`),
@@ -1656,7 +1752,7 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
     const carrier =
       prepared.find((p) => p.manifest.kind === 'verification' || p.manifest.kind === 'reproduction') ??
       prepared.find((p) => p.manifest.kind === 'decision') ??
-      prepared.find((p) => p.manifest.kind === 'gate') ??
+      prepared.find((p) => p.manifest.kind === 'gate' || p.manifest.kind === 'journey') ??
       prepared[0];
     carrier.manifest.cost = cost;
     revalidate(carrier);

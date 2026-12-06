@@ -353,7 +353,7 @@ describe('criteria bundles and storage', () => {
     const dec = await pushUntilComplete(w, runner, files, { kind: 'decision', verdict: 'merge' });
     assert.equal(dec.step, 'create');
     assert.equal(dec.reply.status, 422);
-    assert.match(dec.reply.body.details.join(' '), /only allowed in a gate bundle/);
+    assert.match(dec.reply.body.details.join(' '), /only allowed in a gate or journey bundle/);
 
     // Guard bundle carrying criteria.json -> 422 at create.
     const grd = await pushUntilComplete(w, runner, [doc('criteria.json', c, CRITERIA_SCHEMA)], {
@@ -376,7 +376,7 @@ describe('criteria bundles and storage', () => {
     });
     assert.equal(smuggled.step, 'complete');
     assert.equal(smuggled.reply.status, 422);
-    assert.match(smuggled.reply.body.message, /only allowed in a gate bundle/);
+    assert.match(smuggled.reply.body.message, /only allowed in a gate or journey bundle/);
   });
 
   test('422 on hash mismatch, summary mismatch, service/commit mismatch, forged state, and missing half of binding', async () => {
@@ -762,7 +762,7 @@ describe('release criteria, manual approvals, requireCriteria eligibility and re
     const legacy = await w.admin.get('/projects/shop/stages');
     assertStatus(legacy, 200);
     assert.deepEqual(legacy.body.stages, [
-      { name: 'sit', signOff: { required: 0, roles: [] }, requireCriteria: false },
+      { name: 'sit', signOff: { required: 0, roles: [] }, requireCriteria: false, requireJourneys: [] },
     ]);
 
     // Set ladder with requireCriteria: true on sit, false on uat.

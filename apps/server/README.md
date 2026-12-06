@@ -9,7 +9,7 @@ It runs on [Bun](https://bun.sh) 1.4.4 and uses its native pieces: `Bun.serve` (
 `Bun.SQL` for Postgres, `Bun.S3Client` for S3-compatible storage and `Bun.password` (argon2id) for passwords. Hono,
 zod, openid-client and nodemailer are its only dependencies. It is its own package (own `package.json`, `bun.lock`
 and `tsconfig.json`), so the vgate CLI's runtime never installs them. It imports `packages/schema/bundle.ts`,
-`packages/schema/criteria.ts` and `packages/verification/signing.ts` by relative path; the build bundles them.
+`packages/schema/criteria.ts`, `packages/schema/journey.ts` and `packages/verification/signing.ts` by relative path; the build bundles them.
 
 ## Run it
 
@@ -112,7 +112,12 @@ release is judged by the one shared decision rule (`releaseDecisionCtes` in `src
 `decisionStateCtes` the GitHub status uses) over the runs whose `build.digest` is the release's digest, per stage and
 service. When a stage sets `requireCriteria: true`, eligibility also enforces the pure acceptance criteria rule in
 `src/criteria.ts` (`run_criteria` and `run_manual_criteria`, served by `src/routes/criteria.ts`; docs/criteria.md).
-Sign-off and promotion of one release are serialized with `SELECT ... FOR UPDATE` on its row.
+When it lists `requireJourneys`, it also enforces the pure journey rule in `src/journeys.ts` (`run_journeys` and
+`run_journey_members`, served by `src/routes/journeys.ts`; docs/journeys.md): per named journey, the newest completed
+journey run of the release commit at the stage that counts (not partial; every member that is a service of the release
+on exactly its release digest, every other member with a digest) must have passed. No counting run keeps the next stage
+waiting, a failed one blocks it. A journey bundle's `journey` block is checked against its signed `verdict.json` before
+it becomes a run (`validateJourneyBinding` in `src/bundles.ts`). Sign-off and promotion of one release are serialized with `SELECT ... FOR UPDATE` on its row.
 
 - **Token exchange** (`src/ci-oidc.ts`): RS256 and ES256 with Web Crypto, no dependency. The issuer must be in
   `VGATE_CI_OIDC_ISSUERS` (default `https://token.actions.githubusercontent.com,https://gitlab.com`) before any request is made for it; its JWKS comes from
