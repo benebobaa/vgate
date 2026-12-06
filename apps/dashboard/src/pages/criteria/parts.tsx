@@ -38,16 +38,27 @@ const STATE_ICON: Record<CriterionState, IconKey> = {
   retired: 'dash',
 };
 
-/** A criterion's state as a word with its own icon. A state this build does not know reads as untested. */
-export function StateBadge({ state, size = 'sm' }: { state: string; size?: 'sm' | 'md' }) {
+/**
+ * A criterion's state as a word with its own icon. A state this build does not know reads as untested. `unbacked`: the
+ * tests listed do not back the state, so it is drawn as a warning (never the green of a proof), still with its word.
+ */
+export function StateBadge({
+  state,
+  size = 'sm',
+  unbacked,
+}: {
+  state: string;
+  size?: 'sm' | 'md';
+  unbacked?: boolean;
+}) {
   const { t } = useI18n();
-  const known = state in STATE_TONE ? (state as CriterionState) : 'untested';
+  const known = Object.hasOwn(STATE_TONE, state) ? (state as CriterionState) : 'untested';
   return (
     <span
-      className={`badge badge--${STATE_TONE[known]} badge--${size} crit-state crit-state--${known}`}
-      title={t.criteria.stateHints[known]}
+      className={`badge badge--${unbacked ? 'failed' : STATE_TONE[known]} badge--${size} crit-state crit-state--${unbacked ? 'unbacked' : known}`}
+      title={unbacked ? t.criteria.unbackedHint : t.criteria.stateHints[known]}
     >
-      <Icon name={STATE_ICON[known]} size={14} />
+      <Icon name={unbacked ? 'alert' : STATE_ICON[known]} size={14} />
       <span>{t.criteria.states[known]}</span>
     </span>
   );
@@ -68,8 +79,9 @@ export function OutcomeWord({ outcome }: { outcome: CriterionTest['outcome'] }) 
 /** A ticket reference: a link only when the story's `url` is http(s); otherwise the bare text. */
 export function TicketLink({ story, plain }: { story: Pick<CriteriaStory, 'ticket' | 'url'>; plain?: boolean }) {
   const { t } = useI18n();
-  if (!story.ticket && !story.url) return null;
   const href = safeHttpUrl(story.url);
+  // An unsafe url with no ticket text has nothing to show: no dangling "Ticket:" label.
+  if (!story.ticket && !href) return null;
   const label = story.ticket ?? href ?? '';
   return (
     <span className="crit-ticket">
@@ -77,7 +89,7 @@ export function TicketLink({ story, plain }: { story: Pick<CriteriaStory, 'ticke
       {href ? (
         plain ? (
           <>
-            <a href={href} target="_blank" rel="noopener noreferrer">
+            <a href={href} target="_blank" rel="noopener noreferrer nofollow" referrerPolicy="no-referrer">
               {label}
             </a>{' '}
             <Mono>({href})</Mono>
@@ -110,7 +122,7 @@ export function RunLink({
   /** Extra words for a screen reader, after the visible label. */
   hidden: string;
 }) {
-  const path = `/p/${slug}/runs/${runId}`;
+  const path = `/p/${encodeURIComponent(slug)}/runs/${encodeURIComponent(runId)}`;
   if (print) {
     const href = `${window.location.origin}${path}`;
     return (
@@ -128,7 +140,7 @@ export function RunLink({
 }
 
 function ManualEvidenceList({ items, slug, print }: { items: ManualEvidence[]; slug: string; print?: boolean }) {
-  const { t } = useI18n();
+  const { t, fmt } = useI18n();
   return (
     <div className="crit__manual">
       <p className="crit__label">{t.releaseCriteria.manualEvidence}</p>
@@ -147,7 +159,7 @@ function ManualEvidenceList({ items, slug, print }: { items: ManualEvidence[]; s
                 <span>{e.approved ? t.releaseCriteria.approvedYes : t.releaseCriteria.approvedNo}</span>
               </span>
               {e.approved && e.approvedBy && <span>{t.releaseCriteria.approvedBy(e.approvedBy)}</span>}
-              <RelativeTime iso={e.at} />
+              {print ? <span>{fmt.dateTime(e.at)}</span> : <RelativeTime iso={e.at} />}
               <RunLink
                 slug={slug}
                 runId={e.runId}
@@ -199,10 +211,10 @@ export function CriterionCard({
   const { t } = useI18n();
   const backed = stateBacked(c);
   return (
-    <li className={`crit crit--${c.state}`}>
+    <li className={`crit crit--${backed ? c.state : 'unbacked'}`}>
       <div className="crit__head">
         <code className="crit__id">{c.id}</code>
-        <StateBadge state={c.state} />
+        <StateBadge state={c.state} unbacked={!backed} />
         <span className="chip" title={t.criteria.statusLabel(t.criteria.statuses[c.status])}>
           {t.criteria.statuses[c.status]}
         </span>
@@ -279,7 +291,7 @@ export function StoryBlock({
         t.criteria.storyHeading(story.story, story.title),
       )}
       <p className="crit-story__meta">
-        <TicketLink story={story} />
+        <TicketLink story={story} plain={print} />
         {story.file && (
           <span>
             {t.criteria.storyFile}: <Mono>{story.file}</Mono>
@@ -320,7 +332,7 @@ export function UnknownIds({ items }: { items: ServiceCriteria['unknown'] }) {
 /** Where a service's criteria came from: the gate run, its commit, build digest and time. */
 export function RunFacts({ service, slug, plain }: { service: ServiceCriteria; slug: string; plain?: boolean }) {
   const { t, fmt } = useI18n();
-  const runUrl = service.runId ? `/p/${slug}/runs/${service.runId}` : null;
+  const runUrl = service.runId ? `/p/${encodeURIComponent(slug)}/runs/${encodeURIComponent(service.runId)}` : null;
   return (
     <dl className="facts facts--inline crit-facts">
       {service.runId && runUrl && (

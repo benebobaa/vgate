@@ -12,7 +12,7 @@
  *
  * States come from the shared `expectedState` (the CLI's rule): the mock, like the server, never invents one.
  */
-import { CRITERION_ID, expectedState, summarize, type StoryResult } from '../../../../packages/schema/criteria.ts';
+import { expectedState, summarize, type StoryResult } from '../../../../packages/schema/criteria.ts';
 import type {
   BuildRef,
   CriteriaStory,
@@ -353,24 +353,26 @@ export function criteriaRule(
   stage: string,
   builds: readonly BuildRef[],
   records: Record<string, ServiceCriteria> | undefined,
+  /** The release's commit: a gate run of another commit on the same digest never counts. */
+  commit?: string,
 ): { blocked: string[]; waiting: string[] } {
   const blocked: string[] = [];
   const waiting: string[] = [];
   for (const b of builds) {
     const rec = records?.[b.service];
-    if (!rec || !rec.runId || rec.digest !== b.digest) {
-      waiting.push(`${b.service} has no completed gate run on its build at ${stage}`);
+    if (!rec || !rec.runId || rec.digest !== b.digest || (commit !== undefined && rec.commitSha !== commit)) {
+      waiting.push(`${b.service} has no gate run of the release commit on ${b.digest} at ${stage}`);
       continue;
     }
     if (rec.stories.length === 0) {
-      waiting.push(`${b.service} has no criteria.json at ${stage}`);
+      waiting.push(`${b.service} gate run at ${stage} has no acceptance criteria document`);
       continue;
     }
     for (const story of rec.stories)
       for (const c of story.criteria) {
         if (c.status !== 'accepted') continue;
         if (c.state === 'failed') blocked.push(`${b.service} ${c.id} failed at ${stage}`);
-        else if (c.state === 'untested') waiting.push(`${b.service} ${c.id} has no passing test at ${stage}`);
+        else if (c.state === 'untested') waiting.push(`${b.service} ${c.id} is untested at ${stage}`);
         else if (c.state === 'manual' && !c.manualEvidence?.some((e) => e.approved))
           waiting.push(`${b.service} ${c.id} (manual) has no approved manual evidence at ${stage}`);
       }
@@ -392,22 +394,9 @@ export function releaseCriteriaAnswer(
     const policy = stages.find((s) => s.name === name) as Stage;
     const records = data[rec.version]?.[name];
     const services = rec.builds.map((b) => records?.[b.service] ?? missingService(b));
-    const { blocked, waiting } = criteriaRule(name, rec.builds, records);
+    const { blocked, waiting } = criteriaRule(name, rec.builds, records, rec.commitSha);
     const reasons = [...blocked, ...waiting];
     return { stage: name, required: policy.requireCriteria === true, met: reasons.length === 0, services, reasons };
   });
   return { version: rec.version, stages: out };
-}
-
-/** The contract's rule for `criteria` in a manual bundle's manifest; null when it is fine. */
-export function manifestCriteriaProblem(manifest: { kind?: unknown; criteria?: unknown }): string | null {
-  if (manifest.criteria === undefined) return null;
-  if (manifest.kind !== 'manual') return 'criteria is only for manual bundles';
-  const list = manifest.criteria;
-  if (!Array.isArray(list) || list.length === 0 || list.length > 200)
-    return 'criteria must list 1 to 200 criterion ids';
-  if (list.some((id) => typeof id !== 'string' || !CRITERION_ID.test(id)))
-    return 'criteria must hold criterion ids (<STORY>-AC<n>)';
-  if (new Set(list).size !== list.length) return 'criteria must not repeat an id';
-  return null;
 }

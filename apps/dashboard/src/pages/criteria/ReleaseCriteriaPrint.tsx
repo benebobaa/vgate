@@ -6,7 +6,6 @@
  */
 import { useQuery } from '@tanstack/react-query';
 import { Link, useParams, useSearchParams } from 'react-router';
-import { isApiError } from '../../api/client.ts';
 import { api, keys } from '../../api/endpoints.ts';
 import { Icon } from '../../components/Icon.tsx';
 import { Button, ErrorState, Mono, Skeleton } from '../../components/ui.tsx';
@@ -15,7 +14,7 @@ import { isLocale, LOCALES, LOCALE_NAMES } from '../../i18n/locale.ts';
 import type { Locale } from '../../api/types.ts';
 import { STAGE_PATTERN } from '../../lib/manifest.ts';
 import { Contradictions } from './Criteria.tsx';
-import { StageCriteriaBlock, stageVerdict, printPath } from './ReleaseCriteria.tsx';
+import { StageCriteriaBlock, isNoLadder, stageVerdict, printPath } from './ReleaseCriteria.tsx';
 
 function Report({ slug, version, stage, lang }: { slug: string; version: string; stage: string; lang: Locale }) {
   const { t, fmt } = useI18n();
@@ -26,7 +25,7 @@ function Report({ slug, version, stage, lang }: { slug: string; version: string;
   });
   const rel = release.data;
   const failed = release.isError ? release : criteria.isError ? criteria : null;
-  const noLadder = failed?.error && isApiError(failed.error) && failed.error.status === 409;
+  const noLadder = !!failed && isNoLadder(failed.error);
   const stages = criteria.data?.stages ?? [];
   const generated = criteria.dataUpdatedAt ? new Date(criteria.dataUpdatedAt).toISOString() : null;
 

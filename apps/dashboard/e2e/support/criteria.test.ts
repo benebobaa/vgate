@@ -2,14 +2,7 @@
 import { validateCriteriaDocument } from '../../../../packages/schema/criteria.ts';
 import { describe, expect, it } from 'vitest';
 import { releasesFixture, STAGES, type ReleaseRecord } from './fixtures.ts';
-import {
-  criteriaRule,
-  manifestCriteriaProblem,
-  projectCriteria,
-  releaseCriteriaAnswer,
-  releaseCriteriaFixture,
-  sum,
-} from './criteria.ts';
+import { criteriaRule, projectCriteria, releaseCriteriaAnswer, releaseCriteriaFixture, sum } from './criteria.ts';
 import { releaseOf } from './releases.ts';
 
 const releases = () => structuredClone(releasesFixture());
@@ -67,7 +60,7 @@ describe('the requireCriteria rule', () => {
     expect(rule.blocked).toEqual(['orders REFUND-AC1 failed at sit']);
     expect(rule.waiting).toEqual([
       'orders CHECKOUT-AC2 (manual) has no approved manual evidence at sit',
-      'orders CHECKOUT-AC3 has no passing test at sit',
+      'orders CHECKOUT-AC3 is untested at sit',
     ]);
   });
 
@@ -76,12 +69,20 @@ describe('the requireCriteria rule', () => {
     const records = structuredClone(at('1.4.0', 'sit')) ?? {};
     const orders = records.orders;
     if (orders) orders.stories = [];
-    expect(criteriaRule('sit', builds, records).waiting).toEqual(['orders has no criteria.json at sit']);
+    expect(criteriaRule('sit', builds, records).waiting).toEqual([
+      'orders gate run at sit has no acceptance criteria document',
+    ]);
     const other = structuredClone(at('1.4.0', 'sit')) ?? {};
     if (other.payments) other.payments.digest = `sha256:${'0'.repeat(64)}`;
     expect(criteriaRule('sit', builds, other).waiting).toEqual([
-      'payments has no completed gate run on its build at sit',
+      `payments has no gate run of the release commit on ${builds[1]?.digest} at sit`,
     ]);
+    // A gate run of another commit on the release's own digest is not evidence for the release either.
+    const sameDigest = at('1.4.0', 'sit') ?? {};
+    expect(criteriaRule('sit', builds, sameDigest, rec('1.4.0').commitSha)).toEqual({ blocked: [], waiting: [] });
+    expect(criteriaRule('sit', builds, sameDigest, 'f'.repeat(40)).waiting).toEqual(
+      builds.map((b) => `${b.service} has no gate run of the release commit on ${b.digest} at sit`),
+    );
   });
 
   it('only matters to the ladder when the stage requires it, and then it holds the next stage back', () => {
@@ -125,16 +126,19 @@ describe('release criteria answer', () => {
   });
 });
 
-describe('criteria in a manual manifest', () => {
-  it('may be left out, and may hold up to 200 unique criterion ids on a manual bundle', () => {
-    expect(manifestCriteriaProblem({ kind: 'manual' })).toBeNull();
-    expect(manifestCriteriaProblem({ kind: 'manual', criteria: ['CHECKOUT-AC2'] })).toBeNull();
-  });
-  it('is refused on any other kind, when empty, malformed or repeated', () => {
-    expect(manifestCriteriaProblem({ kind: 'gate', criteria: ['CHECKOUT-AC2'] })).toMatch(/only for manual/);
-    expect(manifestCriteriaProblem({ kind: 'manual', criteria: [] })).toMatch(/1 to 200/);
-    expect(manifestCriteriaProblem({ kind: 'manual', criteria: ['nope'] })).toMatch(/criterion ids/);
-    expect(manifestCriteriaProblem({ kind: 'manual', criteria: ['A-AC1', 'A-AC1'] })).toMatch(/repeat/);
-    expect(manifestCriteriaProblem({ kind: 'manual', criteria: 'A-AC1' })).toMatch(/1 to 200/);
+describe('the reasons are the server’s own words (apps/server/src/criteria.ts evaluateStageCriteria)', () => {
+  it('words a missing gate run, a missing document, an untested, a failed and a manual criterion as the server does', () => {
+    const r = rec('1.4.2');
+    const answer = releaseCriteriaAnswer(r, STAGES, releaseOf(r, STAGES, data()['1.4.2']).ladder, data());
+    expect(answer.stages[0]?.reasons).toEqual([
+      'orders REFUND-AC1 failed at sit',
+      'orders CHECKOUT-AC2 (manual) has no approved manual evidence at sit',
+      'orders CHECKOUT-AC3 is untested at sit',
+    ]);
+    const none = rec('1.5.0-rc2');
+    const bare = releaseCriteriaAnswer(none, STAGES, releaseOf(none, STAGES, {}).ladder, {});
+    expect(bare.stages[0]?.reasons).toEqual(
+      none.builds.map((b) => `${b.service} has no gate run of the release commit on ${b.digest} at sit`),
+    );
   });
 });

@@ -91,23 +91,41 @@ function normalizeTest(t: Criterion['tests'][number]) {
 export interface Inconsistency {
   service: string;
   id: string;
-  reason: 'state' | 'summary';
+  reason: 'state' | 'summary' | 'totals';
+}
+
+const ZERO: CriteriaSummary = { accepted: 0, passed: 0, failed: 0, untested: 0, manual: 0, draft: 0, retired: 0 };
+
+/** The sum of some summaries: what a project's totals must be. */
+export function sumSummaries(summaries: readonly CriteriaSummary[]): CriteriaSummary {
+  const total = { ...ZERO };
+  for (const s of summaries)
+    for (const key of Object.keys(total) as Array<keyof CriteriaSummary>) total[key] += count(s[key]);
+  return total;
 }
 
 /**
- * Where the answer contradicts itself: a criterion whose state its tests do not back, and a service whose summary is
- * not the count of its criteria's states. Each is shown as a warning; the page never presents such a number as proof.
+ * Where the answer contradicts itself: a criterion whose state its tests do not back, a service whose summary is not
+ * the count of its criteria's states (a service with no stories must then have an all-zero summary), and, given the
+ * project's `totals`, totals that are not the sum of the services' summaries. Each is shown as a warning; the page
+ * never presents such a number as proof.
  */
-export function inconsistencies(services: readonly ServiceCriteria[]): Inconsistency[] {
+export function inconsistencies(services: readonly ServiceCriteria[], totals?: CriteriaSummary): Inconsistency[] {
   const out: Inconsistency[] = [];
   for (const service of services) {
     for (const story of service.stories)
       for (const c of story.criteria)
         if (!stateBacked(c)) out.push({ service: service.service, id: c.id, reason: 'state' });
-    if (service.stories.length > 0 && !sameSummary(service.summary, summarize(service.stories.map(asStoryResult))))
-      out.push({ service: service.service, id: '', reason: 'summary' });
+    if (!summaryMatches(service)) out.push({ service: service.service, id: '', reason: 'summary' });
   }
+  if (totals && !sameSummary(totals, sumSummaries(services.map((s) => s.summary))))
+    out.push({ service: '', id: '', reason: 'totals' });
   return out;
+}
+
+/** Whether a service's summary is the count of the states of the criteria it lists. */
+export function summaryMatches(service: Pick<ServiceCriteria, 'summary' | 'stories'>): boolean {
+  return sameSummary(service.summary, summarize(service.stories.map(asStoryResult)));
 }
 
 /** The shared `summarize` reads only states and statuses; the answer's stories have all of that. */
@@ -154,16 +172,17 @@ export function filtersFromSearch(params: URLSearchParams): CriteriaFilters {
   const state = oneOf(CRITERION_STATES, params.get('state'));
   const status = oneOf(CRITERION_STATUSES, params.get('status'));
   const story = params.get('story')?.trim().slice(0, 200);
-  const q = params.get('q')?.trim().slice(0, 200);
+  // Not trimmed: a space typed between two words must stay in the box (matching trims it).
+  const q = params.get('q')?.slice(0, 200);
   if (state) filters.state = state;
   if (status) filters.status = status;
   if (story) filters.story = story;
-  if (q) filters.q = q;
+  if (q?.trim()) filters.q = q;
   return filters;
 }
 
 export function activeFilters(filters: CriteriaFilters): number {
-  return FILTER_KEYS.filter((k) => !!filters[k]).length;
+  return FILTER_KEYS.filter((k) => !!filters[k]?.trim()).length;
 }
 
 /** Case-insensitive substring match over the id, the three clauses, the reason and the story's ticket and id. */
@@ -203,32 +222,46 @@ export function criterionCount(stories: readonly CriteriaStory[]): number {
 
 // ----------------------------------------------------------------------------------------------- stage check
 
+/** One thing the evidence on screen lacks for a stage's rule. Worded in the person's language by the page. */
+export type StageGap =
+  | { kind: 'noService'; stage: string }
+  | { kind: 'noRun'; service: string }
+  | { kind: 'noDigest'; service: string }
+  | { kind: 'noCriteria'; service: string }
+  | { kind: 'summary'; service: string }
+  | { kind: 'unbacked'; service: string; id: string; state: string }
+  | { kind: 'manual'; service: string; id: string }
+  | { kind: 'state'; service: string; id: string; state: string };
+
 /**
  * What the evidence on screen says about a stage's `requireCriteria` rule, independent of the server's `met`. Empty
  * means the evidence shown does meet it. The server's answer wins when it says not met; when it says met and this
  * finds a gap, the page shows the gap instead of a green "met" (missing evidence never passes).
  */
-export function stageGaps(stage: Pick<StageCriteria, 'stage' | 'services'>): string[] {
-  const gaps: string[] = [];
-  if (stage.services.length === 0) gaps.push(`${stage.stage}: no service evidence`);
+export function stageGaps(stage: Pick<StageCriteria, 'stage' | 'services'>): StageGap[] {
+  const gaps: StageGap[] = [];
+  if (stage.services.length === 0) gaps.push({ kind: 'noService', stage: stage.stage });
   for (const svc of stage.services) {
-    const at = `${svc.service}`;
+    const service = svc.service;
     if (!svc.runId) {
-      gaps.push(`${at}: no completed gate run on this build`);
+      gaps.push({ kind: 'noRun', service });
       continue;
     }
-    if (!svc.digest) gaps.push(`${at}: the gate run has no build digest`);
+    if (!svc.digest) gaps.push({ kind: 'noDigest', service });
+    // A summary that is not the count of the criteria listed (including numbers over no criteria at all) is a
+    // contradiction: the counts shown beside the stage must not outrun the evidence.
+    if (!summaryMatches(svc)) gaps.push({ kind: 'summary', service });
     if (svc.stories.length === 0) {
-      gaps.push(`${at}: the gate run carries no criteria`);
+      gaps.push({ kind: 'noCriteria', service });
       continue;
     }
     for (const story of svc.stories)
       for (const c of story.criteria) {
         if (c.status !== 'accepted') continue;
-        if (!stateBacked(c)) gaps.push(`${at} ${c.id}: ${c.state} is not backed by its tests`);
+        if (!stateBacked(c)) gaps.push({ kind: 'unbacked', service, id: c.id, state: c.state });
         else if (c.state === 'manual') {
-          if (!c.manualEvidence?.some((e) => e.approved)) gaps.push(`${at} ${c.id}: manual, no approved evidence`);
-        } else if (c.state !== 'passed') gaps.push(`${at} ${c.id}: ${c.state}`);
+          if (!c.manualEvidence?.some((e) => e.approved)) gaps.push({ kind: 'manual', service, id: c.id });
+        } else if (c.state !== 'passed') gaps.push({ kind: 'state', service, id: c.id, state: c.state });
       }
   }
   return gaps;
@@ -262,12 +295,18 @@ export function parseCriterionIds(text: string): ParsedIds {
   return { ids, invalid, tooMany: ids.length > MAX_MANUAL_CRITERIA };
 }
 
-/** The criteria a manual run may name: the accepted, manual ones of the project's criteria view, in id order. */
-export function manualCriterionIds(services: readonly ServiceCriteria[]): string[] {
+/**
+ * The criteria a manual run may name: the accepted, manual ones of the project's criteria view, in id order. With
+ * `service`, only that service's: manual evidence counts for the service and build it names, so another service's
+ * criterion is never offered.
+ */
+export function manualCriterionIds(services: readonly ServiceCriteria[], service?: string): string[] {
   const ids = new Set<string>();
-  for (const svc of services)
+  for (const svc of services) {
+    if (service !== undefined && svc.service !== service) continue;
     for (const story of svc.stories)
       for (const c of story.criteria) if (c.status === 'accepted' && c.verifiedBy === 'manual') ids.add(c.id);
+  }
   return [...ids].sort();
 }
 
@@ -303,7 +342,12 @@ export interface CsvLabels {
 /**
  * The criteria of some services as CSV (header first, CRLF line ends): one row per criterion with its state, its
  * Given/When/Then, its tests and, in the release view, its manual evidence. Always built from the full answer, never
- * from the filtered view, so an export cannot quietly leave a failing criterion out.
+ * from the filtered view, so an export cannot quietly leave anything out:
+ * - a service with no completed gate run, or whose gate run carries no criteria, still gets a row (state `no-gate-run`
+ *   or `no-criteria`), so the sheet shows the gap that keeps its stage from being met;
+ * - a test carrying an id no criteria file declares gets a row (state `unknown-id`);
+ * - a criterion whose state its tests do not back is written `unbacked:<state>`, never as the bare state.
+ * The state words are the contract's machine words, the same in every language.
  */
 export function criteriaCsv(
   rows: ReadonlyArray<{ stage?: string; service: ServiceCriteria }>,
@@ -311,6 +355,11 @@ export function criteriaCsv(
 ): string {
   const lines = [csvRow(labels.header)];
   for (const { stage, service } of rows) {
+    const where = [service.runId ?? '', service.commitSha ?? '', service.digest ?? ''];
+    const bare = (id: string, state: string, tests = '') =>
+      csvRow([stage ?? '', service.service, '', '', id, '', '', '', state, '', '', '', tests, '', ...where]);
+    if (!service.runId) lines.push(bare('', 'no-gate-run'));
+    else if (service.stories.length === 0) lines.push(bare('', 'no-criteria'));
     for (const story of service.stories)
       for (const c of story.criteria) {
         lines.push(
@@ -323,7 +372,7 @@ export function criteriaCsv(
             c.status,
             c.verifiedBy,
             c.priority ?? '',
-            c.state,
+            stateBacked(c) ? c.state : `unbacked:${c.state}`,
             c.given,
             c.when,
             c.then,
@@ -331,15 +380,14 @@ export function criteriaCsv(
             c.manualEvidence
               ?.map(
                 (e) =>
-                  `${e.uploadedBy}, ${e.approved ? labels.yes : labels.no}${e.approvedBy ? `, ${e.approvedBy}` : ''}`,
+                  `${e.uploadedBy}, ${e.approved ? labels.yes : labels.no}${e.approved && e.approvedBy ? `, ${e.approvedBy}` : ''}`,
               )
               .join(' | ') ?? '',
-            service.runId ?? '',
-            service.commitSha ?? '',
-            service.digest ?? '',
+            ...where,
           ]),
         );
       }
+    for (const u of service.unknown) lines.push(bare(u.id, 'unknown-id', u.test));
   }
   return `${lines.join('\r\n')}\r\n`;
 }

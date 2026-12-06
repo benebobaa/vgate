@@ -480,7 +480,7 @@ export function ReleaseDetail() {
           />
         ))}
       </div>
-      <ReleaseCriteriaSection slug={slug} version={data.version} />
+      <ReleaseCriteriaSection key={data.version} slug={slug} version={data.version} />
       <ConfirmDialog
         open={promoting !== null}
         onClose={closePromote}

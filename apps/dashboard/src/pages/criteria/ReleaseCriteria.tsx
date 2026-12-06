@@ -13,18 +13,50 @@ import { Icon } from '../../components/Icon.tsx';
 import { Button, EmptyState, ErrorState, Field, Notice, Section, Select, Skeleton } from '../../components/ui.tsx';
 import { isApiError } from '../../api/client.ts';
 import { useI18n } from '../../i18n/index.tsx';
-import { criteriaCsv, inconsistencies, safeFileName, stageGaps } from '../../lib/criteria.ts';
+import { criteriaCsv, inconsistencies, safeFileName, stageGaps, type StageGap } from '../../lib/criteria.ts';
 import { downloadText } from '../../lib/download.ts';
 import { Contradictions } from './Criteria.tsx';
 import { RunFacts, ServiceBody, SummaryLine, UnknownIds } from './parts.tsx';
 
+type Words = ReturnType<typeof useI18n>['t'];
+
+/** A gap in the evidence in the language of the page (a state is named by its own word, lower-case). */
+export function gapText(t: Words, gap: StageGap): string {
+  const g = t.releaseCriteria.gap;
+  const word = (state: string) =>
+    (state in t.criteria.states ? t.criteria.states[state as keyof typeof t.criteria.states] : state).toLowerCase();
+  switch (gap.kind) {
+    case 'noService':
+      return g.noService(gap.stage);
+    case 'noRun':
+      return g.noRun(gap.service);
+    case 'noDigest':
+      return g.noDigest(gap.service);
+    case 'noCriteria':
+      return g.noCriteria(gap.service);
+    case 'summary':
+      return g.summary(gap.service);
+    case 'unbacked':
+      return g.unbacked(gap.service, gap.id, word(gap.state));
+    case 'manual':
+      return g.manual(gap.service, gap.id);
+    case 'state':
+      return g.state(gap.service, gap.id, word(gap.state));
+  }
+}
+
+/** Whether an error is the server's "this project has no stage ladder" (409): the only 409 the criteria view has. */
+export function isNoLadder(error: unknown): boolean {
+  return isApiError(error) && error.status === 409 && /no stage ladder/i.test(error.message);
+}
+
 /** What a stage's criteria rule stands at: the server's answer, held back when the evidence on screen disagrees. */
-export function stageVerdict(stage: StageCriteria): { met: boolean; gaps: string[] } {
+export function stageVerdict(stage: StageCriteria): { met: boolean; gaps: StageGap[] } {
   const gaps = stage.met ? stageGaps(stage) : [];
   return { met: stage.met && gaps.length === 0, gaps };
 }
 
-function MetBadge({ stage, gaps }: { stage: StageCriteria; gaps: string[] }) {
+function MetBadge({ stage, gaps }: { stage: StageCriteria; gaps: StageGap[] }) {
   const { t } = useI18n();
   if (stage.met && gaps.length > 0)
     return (
@@ -84,7 +116,7 @@ export function StageCriteriaBlock({
           <p className="crit__label">{t.releaseCriteria.gaps}</p>
           <ul className="lines">
             {gaps.map((gap, i) => (
-              <li key={i}>{gap}</li>
+              <li key={i}>{gapText(t, gap)}</li>
             ))}
           </ul>
         </Notice>
@@ -137,7 +169,7 @@ export function printPath(slug: string, version: string, stage: string, lang: st
   const query = new URLSearchParams();
   if (stage) query.set('stage', stage);
   query.set('lang', lang);
-  return `/p/${slug}/releases/${encodeURIComponent(version)}/criteria/print?${query.toString()}`;
+  return `/p/${encodeURIComponent(slug)}/releases/${encodeURIComponent(version)}/criteria/print?${query.toString()}`;
 }
 
 export function ReleaseCriteriaSection({ slug, version }: { slug: string; version: string }) {
@@ -147,14 +179,19 @@ export function ReleaseCriteriaSection({ slug, version }: { slug: string; versio
     queryKey: keys.releaseCriteria(slug, version, ''),
     queryFn: () => api.releaseCriteria(slug, version),
   });
-  const noLadder = answer.isError && isApiError(answer.error) && answer.error.status === 409;
+  const noLadder = answer.isError && isNoLadder(answer.error);
   const data: ReleaseCriteriaAnswer | undefined = answer.data;
-  const shown = data ? data.stages.filter((s) => !stage || s.stage === stage) : [];
+  // A stage chosen on another release may not exist here: then every stage shows, as the box says.
+  const chosen = data?.stages.some((s) => s.stage === stage) ? stage : '';
+  const shown = data ? data.stages.filter((s) => !chosen || s.stage === chosen) : [];
   const services = shown.flatMap((s) => s.services);
 
   const download = () => {
     if (!data) return;
-    downloadText(`${safeFileName(t.releaseCriteria.csvFile, slug, version, stage || 'all')}.csv`, csvOf(shown, t));
+    downloadText(
+      `${safeFileName(t.releaseCriteria.csvFile, slug, version, chosen || t.releaseCriteria.allStagesFile)}.csv`,
+      csvOf(shown, t),
+    );
   };
 
   return (
@@ -168,7 +205,7 @@ export function ReleaseCriteriaSection({ slug, version }: { slug: string; versio
             <Button icon="download" onClick={download}>
               {t.releaseCriteria.csv}
             </Button>
-            <Link className="btn btn--secondary btn--md" to={printPath(slug, version, stage, locale)}>
+            <Link className="btn btn--secondary btn--md" to={printPath(slug, version, chosen, locale)}>
               <Icon name="file" size={16} />
               {t.releaseCriteria.printView}
             </Link>
@@ -189,7 +226,7 @@ export function ReleaseCriteriaSection({ slug, version }: { slug: string; versio
           <div className="stack-lg">
             <Field label={t.releaseCriteria.stage} className="crit-stage-pick">
               {(props) => (
-                <Select {...props} value={stage} onChange={(e) => setStage(e.target.value)}>
+                <Select {...props} value={chosen} onChange={(e) => setStage(e.target.value)}>
                   <option value="">{t.releaseCriteria.allStages}</option>
                   {data.stages.map((s) => (
                     <option key={s.stage} value={s.stage}>

@@ -20,6 +20,8 @@ import {
   stageGaps,
   stateBacked,
   storyIds,
+  sumSummaries,
+  summaryMatches,
 } from './criteria.ts';
 
 const crit = (id: string, over: Partial<Criterion> = {}): Criterion => ({
@@ -146,6 +148,30 @@ describe('a state must be backed by its tests', () => {
     });
     expect(inconsistencies([wrongSummary])).toEqual([{ service: 'orders', id: '', reason: 'summary' }]);
   });
+
+  it('flags numbers over no criteria at all: a summary of 5 proven with no stories is a contradiction', () => {
+    const empty = svc('orders', [], { summary: { ...counts([]), accepted: 5, passed: 5 } });
+    expect(summaryMatches(empty)).toBe(false);
+    expect(inconsistencies([empty])).toEqual([{ service: 'orders', id: '', reason: 'summary' }]);
+    // A service with nothing and an all-zero summary is not a contradiction.
+    expect(inconsistencies([svc('storefront', [])])).toEqual([]);
+  });
+
+  it('flags totals that are not the sum of the services’ summaries', () => {
+    const a = svc('orders', [story('A', [crit('A-AC1')])]);
+    const b = svc('payments', [story('B', [crit('B-AC1', { state: 'untested', tests: [] })])]);
+    const honest = sumSummaries([a.summary, b.summary]);
+    expect(honest).toEqual({ accepted: 2, passed: 1, failed: 0, untested: 1, manual: 0, draft: 0, retired: 0 });
+    expect(inconsistencies([a, b], honest)).toEqual([]);
+    expect(inconsistencies([a, b], { ...honest, passed: 2, untested: 0 })).toEqual([
+      { service: '', id: '', reason: 'totals' },
+    ]);
+    // Totals of 5 proven over no services at all.
+    expect(inconsistencies([], { ...honest, accepted: 5, passed: 5 })).toEqual([
+      { service: '', id: '', reason: 'totals' },
+    ]);
+    expect(inconsistencies([], sumSummaries([]))).toEqual([]);
+  });
 });
 
 describe('filters', () => {
@@ -227,10 +253,14 @@ describe('filters', () => {
     const filters = filtersFromSearch(
       new URLSearchParams('state=failed&status=weird&story= CHECKOUT &q=%20coupon%20&evil=1'),
     );
-    expect(filters).toEqual({ state: 'failed', story: 'CHECKOUT', q: 'coupon' });
+    // The search text keeps its spaces (they are typed between words); matching trims it.
+    expect(filters).toEqual({ state: 'failed', story: 'CHECKOUT', q: ' coupon ' });
     expect(filtersFromSearch(new URLSearchParams('state=<script>'))).toEqual({});
     expect(activeFilters(filters)).toBe(3);
     expect(activeFilters({})).toBe(0);
+    expect(filtersFromSearch(new URLSearchParams('q=paid+'))).toEqual({ q: 'paid ' });
+    expect(filtersFromSearch(new URLSearchParams('q=%20%20'))).toEqual({});
+    expect(activeFilters({ q: '  ' })).toBe(0);
   });
 
   it('lists story ids across services', () => {
@@ -317,8 +347,59 @@ describe('csv', () => {
     expect(lines).toHaveLength(4);
   });
 
-  it('writes only the header for an answer with no criteria', () => {
-    expect(criteriaCsv([{ service: svc('storefront', []) }], labels)).toBe(`${labels.header.join(',')}\r\n`);
+  it('writes a row for a service with no gate run or no criteria, so the sheet shows the gap', () => {
+    const none = svc('payments', [], { runId: null, commitSha: null, at: null });
+    const bare = svc('storefront', []);
+    const csv = criteriaCsv(
+      [
+        { stage: 'uat', service: none },
+        { stage: 'uat', service: bare },
+      ],
+      labels,
+    );
+    const rows = csv.split('\r\n').slice(1, -1);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain('uat,payments,');
+    expect(rows[0]).toContain(',no-gate-run,');
+    expect(rows[1]).toContain('uat,storefront,');
+    expect(rows[1]).toContain(',no-criteria,');
+    expect(rows[1]).toContain('7a1e0c00-0000-4000-8000-000000000001');
+  });
+
+  it('writes the ids no criteria file declares, and never writes an unbacked state as the bare state', () => {
+    const liar = crit('A-AC1', { tests: [] });
+    const csv = criteriaCsv(
+      [
+        {
+          service: svc('orders', [story('A', [liar, crit('A-AC2')])], {
+            unknown: [{ id: 'A-AC9', test: '[A-AC9] a typo in a tag' }],
+          }),
+        },
+      ],
+      labels,
+    );
+    const rows = csv.split('\r\n').slice(1, -1);
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toContain(',unbacked:passed,');
+    expect(rows[0]).not.toContain(',passed,');
+    expect(rows[1]).toContain(',passed,');
+    expect(rows[2]).toContain('A-AC9');
+    expect(rows[2]).toContain(',unknown-id,');
+    expect(rows[2]).toContain('a typo in a tag');
+  });
+
+  it('names an approver only for approved evidence', () => {
+    const manual = crit('A-AC2', {
+      verifiedBy: 'manual',
+      state: 'manual',
+      tests: [],
+      manualEvidence: [
+        { runId: 'r1', uploadedBy: 'Agus', approved: false, approvedBy: 'Dewi', at: '2026-11-27T09:00:00Z' },
+      ],
+    });
+    const csv = criteriaCsv([{ service: svc('orders', [story('A', [manual])]) }], labels);
+    expect(csv).toContain('Agus, no');
+    expect(csv).not.toContain('Dewi');
   });
 
   it('makes a file name of letters, digits, dot, dash and underscore', () => {
@@ -378,6 +459,10 @@ describe('criterion ids', () => {
       svc('payments', [story('PAYMENT', [crit('PAYMENT-AC2', { verifiedBy: 'manual', state: 'manual', tests: [] })])]),
     ];
     expect(manualCriterionIds(list)).toEqual(['CHECKOUT-AC2', 'PAYMENT-AC2']);
+    // Evidence counts for the service it names: another service's criterion is never offered.
+    expect(manualCriterionIds(list, 'orders')).toEqual(['CHECKOUT-AC2']);
+    expect(manualCriterionIds(list, 'payments')).toEqual(['PAYMENT-AC2']);
+    expect(manualCriterionIds(list, 'nobody')).toEqual([]);
     expect(manualCriterionIds([])).toEqual([]);
   });
 
@@ -403,14 +488,24 @@ describe('what the stage evidence says (independent of the server)', () => {
   });
 
   it('is a gap when there are no services, no gate run, no digest or no criteria', () => {
-    expect(stageGaps(stage([]))).toHaveLength(1);
-    expect(stageGaps(stage([svc('orders', [], { runId: null })]))).toEqual([
-      'orders: no completed gate run on this build',
-    ]);
+    expect(stageGaps(stage([]))).toEqual([{ kind: 'noService', stage: 'uat' }]);
+    expect(stageGaps(stage([svc('orders', [], { runId: null })]))).toEqual([{ kind: 'noRun', service: 'orders' }]);
     expect(stageGaps(stage([svc('orders', [story('A', [crit('A-AC1')])], { digest: undefined })]))).toEqual([
-      'orders: the gate run has no build digest',
+      { kind: 'noDigest', service: 'orders' },
     ]);
-    expect(stageGaps(stage([svc('orders', [])]))).toEqual(['orders: the gate run carries no criteria']);
+    expect(stageGaps(stage([svc('orders', [])]))).toEqual([{ kind: 'noCriteria', service: 'orders' }]);
+  });
+
+  it('is a gap when a service’s summary contradicts its criteria, even over no criteria at all', () => {
+    // met by the server, stories all passed, but the summary says one failed
+    const liar = svc('orders', [story('A', [crit('A-AC1')])], { summary: { ...counts([crit('A-AC1')]), failed: 1 } });
+    expect(stageGaps(stage([liar]))).toEqual([{ kind: 'summary', service: 'orders' }]);
+    // five proven and no criteria listed
+    const empty = svc('orders', [], { summary: { ...counts([]), accepted: 5, passed: 5 } });
+    expect(stageGaps(stage([empty]))).toEqual([
+      { kind: 'summary', service: 'orders' },
+      { kind: 'noCriteria', service: 'orders' },
+    ]);
   });
 
   it('is a gap for untested, failed, unbacked and unapproved manual criteria', () => {
@@ -426,11 +521,11 @@ describe('what the stage evidence says (independent of the server)', () => {
       ]),
     );
     expect(gaps).toEqual([
-      'orders A-AC1: untested',
-      'orders A-AC2: failed',
-      'orders A-AC3: passed is not backed by its tests',
-      'payments CHECKOUT-AC2: manual, no approved evidence',
-      'payments B-AC2: manual, no approved evidence',
+      { kind: 'state', service: 'orders', id: 'A-AC1', state: 'untested' },
+      { kind: 'state', service: 'orders', id: 'A-AC2', state: 'failed' },
+      { kind: 'unbacked', service: 'orders', id: 'A-AC3', state: 'passed' },
+      { kind: 'manual', service: 'payments', id: 'CHECKOUT-AC2' },
+      { kind: 'manual', service: 'payments', id: 'B-AC2' },
     ]);
   });
 

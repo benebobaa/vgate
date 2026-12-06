@@ -187,7 +187,7 @@ function Sidebar({ me, onNavigate }: { me: Me; onNavigate?: () => void }) {
                       {t.nav.integrations}
                     </Item>
                   )}
-                  {can.manageStages(manage) && (
+                  {can.manageStages(role) && (
                     <Item to={`/p/${slug}/settings/stages`} icon="layers">
                       {t.nav.stages}
                     </Item>
