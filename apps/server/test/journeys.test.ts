@@ -398,6 +398,61 @@ describe('journey bundles and storage', () => {
     );
   });
 
+  test('422 when the verdict states no verdict word, or judged another commit than the bundle is filed under', async () => {
+    const b = block(s);
+    for (const [what, extra] of [
+      ['no verdict word', { verdict: undefined }],
+      ['a null verdict word', { verdict: null }],
+      ['an empty verdict word', { verdict: '' }],
+    ] as const) {
+      const pushed = await pushJourney(w, runner, b, 'pass', { files: [verdictFile(b, 'pass', extra)] });
+      await refused(what, pushed, 'complete', /states no verdict/);
+    }
+    const otherCommit = await pushJourney(w, runner, b, 'pass', {
+      commit: commitOf(1),
+      files: [verdictFile(b, 'pass', { commit: { sha: commitOf(2), dirty: false } })],
+    });
+    await refused('another commit', otherCommit, 'complete', /judged commit .* filed under/);
+    const sameCommit = await pushJourney(w, runner, b, 'pass', {
+      commit: commitOf(1),
+      files: [verdictFile(b, 'pass', { commit: { sha: commitOf(1), dirty: false } })],
+    });
+    assertStatus(sameCommit.reply, 200);
+  });
+
+  test('a large verdict keeps complete, service and commit for the checks', async () => {
+    const titles = Array.from({ length: 1000 }, (_, i) => `checkout journey test ${i} ${'x'.repeat(300)}`);
+    const b = block(s, { notRun: titles });
+    const partialOf = async (runId: string) =>
+      (await w.server.sql.query('SELECT partial FROM run_journeys WHERE run_id = $1', [runId])).rows[0].partial;
+
+    const complete = await pushJourney(w, runner, b, 'pass', { files: [verdictFile(b)] });
+    assertStatus(complete.reply, 200);
+    assert.equal(await partialOf(complete.reply.body.runId), false);
+
+    const incomplete = await pushJourney(w, runner, b, 'pass', {
+      files: [verdictFile(b, 'pass', { complete: false })],
+    });
+    assertStatus(incomplete.reply, 200);
+    assert.equal(await partialOf(incomplete.reply.body.runId), true);
+
+    for (const service of [null, 123]) {
+      const files = [verdictFile(b, 'pass', { service })];
+      assert.ok(files[0].bytes.length > 256 * 1024);
+      await refused(
+        `large verdict with service ${String(service)}`,
+        await pushJourney(w, runner, b, 'pass', { files }),
+        'complete',
+        /verdict\.json is for/,
+      );
+    }
+    const otherCommit = await pushJourney(w, runner, b, 'pass', {
+      commit: commitOf(1),
+      files: [verdictFile(b, 'pass', { commit: { sha: commitOf(2), dirty: false } })],
+    });
+    await refused('large verdict of another commit', otherCommit, 'complete', /judged commit/);
+  });
+
   test('a verdict past the inline size (a long notRun list) is still checked and stored', async () => {
     const titles = Array.from(
       { length: 1000 },

@@ -436,7 +436,7 @@ export interface JourneyRunBlock {
  * journey block in its verdict is refused as well. Returns null for a bundle that is not a journey bundle.
  */
 export function validateJourneyBinding(
-  manifest: Pick<BundleManifest, 'kind' | 'service' | 'journey'>,
+  manifest: Pick<BundleManifest, 'kind' | 'service' | 'journey' | 'commit'>,
   documents: readonly LoadedDocument[],
 ): JourneyRunBlock | null {
   const isVerdict = (d: LoadedDocument) =>
@@ -467,6 +467,11 @@ export function validateJourneyBinding(
   if (typeof vDoc.payload !== 'object' || vDoc.payload === null || Array.isArray(vDoc.payload))
     throw unprocessable(`${vDoc.path} is not a JSON object.`);
   const verdict = vDoc.payload as Record<string, unknown>;
+  // The verdict's own word decides the run's outcome (crossCheck); a verdict that states none must not leave the
+  // manifest's claim standing alone.
+  const word = documentVerdict(VERDICT_SCHEMA, verdict);
+  if (verdict.schema !== VERDICT_SCHEMA || word === null || word === '')
+    throw unprocessable('verdict.json states no verdict; a journey bundle needs the verdict it judged.');
   if (verdict.journey === undefined || verdict.journey === null)
     throw unprocessable('verdict.json carries no journey block; a journey bundle needs one.');
   const problems = validateJourneyBlock(verdict.journey);
@@ -479,6 +484,20 @@ export function validateJourneyBinding(
     throw unprocessable(`manifest.service (${manifest.service ?? 'none'}) must be the journey's name (${block.name}).`);
   if (verdict.service !== undefined && verdict.service !== block.name)
     throw unprocessable(`verdict.json is for ${JSON.stringify(verdict.service)}, not the journey ${block.name}.`);
+  // The commit the verdict judged must be the commit the run is filed under (requireJourneys counts by commit).
+  const judged =
+    typeof verdict.commit === 'object' && verdict.commit !== null
+      ? (verdict.commit as Record<string, unknown>).sha
+      : undefined;
+  // A full SHA must equal the manifest's; a short one (an older verdict) must be its prefix.
+  if (
+    judged !== undefined &&
+    judged !== null &&
+    (typeof judged !== 'string' || judged.length < 7 || !(manifest.commit.sha ?? '').startsWith(judged))
+  )
+    throw unprocessable(
+      `verdict.json judged commit ${String(judged)}, but the bundle is filed under ${manifest.commit.sha ?? 'no commit'}.`,
+    );
   // Partial (never counts for a release): a member without a digest, or a run that left steps out (`--steps`), whatever
   // the manifest claims. Only a verdict that says `complete: true` ran every step.
   return { block, partial: isPartial(block) || verdict.complete !== true };
@@ -927,7 +946,11 @@ async function readDocument(
   if (p.criteria !== undefined) summary.criteria = p.criteria;
   // And a journey run's block (checked against the manifest at completion), with the service the verdict is for.
   if (p.journey !== undefined) summary.journey = p.journey;
-  if (typeof p.service === 'string') summary.service = p.service;
+  if (p.service !== undefined) summary.service = p.service;
+  // Whether every step ran (a journey run that left steps out is partial) and the commit the verdict judged.
+  if (p.complete !== undefined) summary.complete = p.complete;
+  if (typeof p.commit === 'object' && p.commit !== null)
+    summary.commit = { sha: (p.commit as Record<string, unknown>).sha };
   // What documentOutcome reads of the agent documents: whether a FAIL is backed (one regression is enough), the job.
   if (typeof p.evidenceBacked === 'boolean') summary.evidenceBacked = p.evidenceBacked;
   if (typeof p.reproduced === 'boolean') summary.reproduced = p.reproduced;

@@ -207,16 +207,18 @@ export async function loadProjectJourneys(
   journey?: string,
 ): Promise<{ branch: string; journeys: JourneyRunJson[] }> {
   const { rows } = await db.query(
-    `SELECT DISTINCT ON (j.journey)
+    // runs.service is the journey's name (validateJourneyBinding), so the partial index on it serves DISTINCT ON.
+    `SELECT DISTINCT ON (x.service)
             x.id AS run_id, x.commit_sha, x.verdict, x.outcome, x.received_at,
             j.journey, j.env, j.sealed, j.partial, j.edges, j.not_run
        FROM runs x
        JOIN run_journeys j ON j.run_id = x.id
       WHERE x.project_id = $1
         AND x.kind = 'journey'
+        AND x.service IS NOT NULL
         AND x.branch = $2
-        AND ($3::text IS NULL OR j.journey = $3)
-      ORDER BY j.journey, x.seq DESC`,
+        AND ($3::text IS NULL OR x.service = $3)
+      ORDER BY x.service, x.seq DESC`,
     [projectId, branch, journey ?? null],
   );
   const runs = await journeyRuns(db, rows);
