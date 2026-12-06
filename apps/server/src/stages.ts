@@ -8,6 +8,7 @@
  */
 import { z } from 'zod';
 import { appendAudit, type Actor as AuditActor } from './audit.ts';
+import { evaluateReleasesCriteria } from './criteria.ts';
 import { transaction, type Db, type Queryable, type Row } from './db.ts';
 import { releaseDecisionCtes } from './decisions.ts';
 import { badRequest, conflict, forbidden, HttpError, notFound } from './errors.ts';
@@ -25,6 +26,7 @@ export const CHANGE_RE = /^(pr-[1-9][0-9]{0,9}|mr-[1-9][0-9]{0,9}|branch-[a-z0-9
 export interface Stage {
   name: string;
   signOff: { required: number; roles: SignOffRole[] };
+  requireCriteria: boolean;
 }
 
 export const StageName = z.string().regex(STAGE_NAME_RE, 'must be lower-case letters, digits, - or _ (1 to 32)');
@@ -47,7 +49,15 @@ const SignOffPolicy = z
 export const StageLadderInput = z
   .object({
     stages: z
-      .array(z.object({ name: StageName, signOff: SignOffPolicy.default({ required: 0, roles: [] }) }).strict())
+      .array(
+        z
+          .object({
+            name: StageName,
+            signOff: SignOffPolicy.default({ required: 0, roles: [] }),
+            requireCriteria: z.boolean().default(false),
+          })
+          .strict(),
+      )
       .min(1)
       .max(10),
   })
@@ -72,7 +82,16 @@ export async function loadLadder(db: Queryable, projectId: string): Promise<Ladd
   );
   const row = rows[0];
   if (!row) return { stages: [], updatedAt: null, updatedBy: null };
-  return { stages: row.stages as Stage[], updatedAt: row.updated_at, updatedBy: row.updated_by ?? null };
+  const raw = row.stages as Array<Omit<Stage, 'requireCriteria'> & { requireCriteria?: boolean }>;
+  return {
+    stages: raw.map((s) => ({
+      name: s.name,
+      signOff: s.signOff,
+      requireCriteria: s.requireCriteria === true,
+    })),
+    updatedAt: row.updated_at,
+    updatedBy: row.updated_by ?? null,
+  };
 }
 
 export const ladderJson = (l: LadderRecord) => ({
@@ -256,7 +275,8 @@ export async function evaluateReleases(
   if (releases.length === 0) return out;
   const ids = releases.map((r) => r.id as string);
   const names = ladder.map((s) => s.name);
-  const [promotionRows, signOffRows, groupRows] = await Promise.all([
+  const criteriaStageNames = ladder.filter((s) => s.requireCriteria).map((s) => s.name);
+  const [promotionRows, signOffRows, groupRows, criteriaEval] = await Promise.all([
     db.query(
       `SELECT p.*, u.name AS user_name, rn.name AS runner_name, ci.name AS ci_name
          FROM release_promotions p LEFT JOIN users u ON u.id = p.by_user
@@ -277,6 +297,9 @@ export async function evaluateReleases(
          FROM grp_state g JOIN subject_state s ON s.subject = g.subject`,
       [projectId, ids, names],
     ),
+    criteriaStageNames.length > 0
+      ? evaluateReleasesCriteria(db, projectId, releases, criteriaStageNames)
+      : Promise.resolve(new Map()),
   ]);
   const groups = new Map<string, GroupRow[]>();
   for (const g of groupRows.rows) groups.set(g.subject, [...(groups.get(g.subject) ?? []), g]);
@@ -300,6 +323,7 @@ export async function evaluateReleases(
       const counting = all.filter((s) => stage.signOff.roles.includes(s.role));
       const approvals = counting.filter((s) => s.decision === 'approve');
       const rejections = counting.filter((s) => s.decision === 'reject');
+      const criteria = stage.requireCriteria ? (criteriaEval.get(`${release.id}|${stage.name}`) ?? null) : null;
       return {
         services: services.map((s) => s.json),
         signOffs: all.map((s): SignOffJson => ({
@@ -314,7 +338,8 @@ export async function evaluateReleases(
         approvals,
         rejections,
         met: approvals.length >= stage.signOff.required && rejections.length === 0,
-        runIds: [...new Set(services.flatMap((s) => s.runIds))],
+        criteria,
+        runIds: [...new Set([...services.flatMap((s) => s.runIds), ...(criteria ? criteria.runIds : [])])],
         signOffIds: approvals.map((s) => s.id as string),
       };
     });
@@ -358,6 +383,7 @@ export async function evaluateReleases(
       const e = evidence[k - 1];
       const failed = e.services.filter((s) => s.state === 'failure');
       const pending = e.services.filter((s) => s.state === 'pending');
+      const crit = e.criteria;
       const reasons = [
         ...failed.map((s) => `${s.service} at ${prev.name}: ${s.reason}`),
         ...e.rejections.map(
@@ -367,11 +393,12 @@ export async function evaluateReleases(
         ...(e.approvals.length < prev.signOff.required
           ? [`sign-off at ${prev.name}: ${e.approvals.length} of ${prev.signOff.required} approvals`]
           : []),
+        ...(crit && !crit.met ? crit.reasons : []),
       ];
       const state =
-        failed.length > 0 || e.rejections.length > 0
+        failed.length > 0 || e.rejections.length > 0 || (crit?.blocked ?? false)
           ? 'blocked'
-          : pending.length > 0 || !e.met
+          : pending.length > 0 || !e.met || (crit !== null && !crit.met)
             ? 'waiting'
             : 'eligible';
       return { ...base, state, promotedAt: null, promotedBy: null, reasons: state === 'eligible' ? [] : reasons };

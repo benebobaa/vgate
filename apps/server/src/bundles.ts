@@ -10,6 +10,13 @@ import { join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { outcomeOf, type BundleManifest, type Outcome } from '../../../packages/schema/bundle.ts';
+import {
+  CRITERIA_SCHEMA,
+  sameSummary,
+  validateCriteriaDocument,
+  type CriteriaDocument,
+  type CriteriaSummary,
+} from '../../../packages/schema/criteria.ts';
 import { canonicalJson } from '../../../packages/verification/signing.ts';
 import { appendAudit, type Actor } from './audit.ts';
 import { createPool, LOCKS, transaction, type Db, type Queryable, type Tx } from './db.ts';
@@ -297,7 +304,106 @@ export function documentProblems(m: BundleManifest): string[] {
     if (other) problems.push(`documents ${other} and ${d.path} are the same file; list it once`);
     else seen.set(d.sha256, d.path);
   }
+  const criteriaDocs = m.documents.filter((d) => d.schema === CRITERIA_SCHEMA);
+  if (criteriaDocs.length > 0 && m.kind !== 'gate')
+    problems.push(`a ${CRITERIA_SCHEMA} document is only allowed in a gate bundle`);
+  if (criteriaDocs.length > 1) problems.push(`a gate bundle may carry at most one ${CRITERIA_SCHEMA} document`);
   return problems;
+}
+
+const FULL_COMMIT_RE = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
+const CRITERIA_SHA_RE = /^[0-9a-f]{64}$/;
+
+interface LoadedDocument extends ParsedDocument {
+  sha256: string;
+  parsed: unknown;
+  truncated: boolean;
+  authorFamily: string | null;
+  /** Full parsed JSON when the document is (or claims to be) vgate.criteria/1, even past inlineBytes. */
+  fullCriteria: unknown;
+}
+
+/**
+ * Validates the binding between a gate bundle's `vgate.criteria/1` document, its `vgate.verdict/1` document, and the
+ * manifest (docs/criteria.md, "Evidence"). Throws 422 on any violation so a bundle can never become a run unless it
+ * passes. Returns the validated CriteriaDocument when present, or null when the bundle carries no criteria.
+ */
+export function validateCriteriaBinding(
+  manifest: Pick<BundleManifest, 'kind' | 'service' | 'commit'>,
+  documents: readonly LoadedDocument[],
+): CriteriaDocument | null {
+  const isSchema = (d: LoadedDocument, target: string) =>
+    d.schema === target ||
+    (typeof d.payload === 'object' &&
+      d.payload !== null &&
+      !Array.isArray(d.payload) &&
+      (d.payload as Record<string, unknown>).schema === target);
+
+  const criteriaDocs = documents.filter((d) => isSchema(d, CRITERIA_SCHEMA));
+  if (manifest.kind !== 'gate') {
+    if (criteriaDocs.length > 0) throw unprocessable(`A ${CRITERIA_SCHEMA} document is only allowed in a gate bundle.`);
+    return null;
+  }
+  if (criteriaDocs.length > 1) throw unprocessable(`A gate bundle may carry at most one ${CRITERIA_SCHEMA} document.`);
+
+  const verdictDocs = documents.filter((d) => isSchema(d, 'vgate.verdict/1'));
+  const verdictsWithCriteria = verdictDocs.filter((d) => {
+    if (typeof d.payload !== 'object' || d.payload === null || Array.isArray(d.payload)) return false;
+    const c = (d.payload as Record<string, unknown>).criteria;
+    return c !== undefined && c !== null;
+  });
+
+  if (criteriaDocs.length === 0) {
+    if (verdictsWithCriteria.length > 0)
+      throw unprocessable(`verdict.json records criteria, but the bundle carries no ${CRITERIA_SCHEMA} document.`);
+    return null;
+  }
+
+  const cDoc = criteriaDocs[0];
+  if (cDoc.schema !== CRITERIA_SCHEMA)
+    throw unprocessable(`${cDoc.path} carries ${CRITERIA_SCHEMA} but is declared as ${cDoc.schema}.`);
+  if (cDoc.fullCriteria === undefined) throw unprocessable(`${cDoc.path} is not valid JSON.`);
+  const problems = validateCriteriaDocument(cDoc.fullCriteria);
+  if (problems.length > 0) throw unprocessable('The criteria document is not valid.', problems);
+  const criteria = cDoc.fullCriteria as CriteriaDocument;
+
+  if (!manifest.service || criteria.service !== manifest.service)
+    throw unprocessable(
+      `criteria.json service (${criteria.service}) does not match manifest.service (${manifest.service ?? 'none'}).`,
+    );
+  if (
+    criteria.commit === null ||
+    manifest.commit.sha === null ||
+    !FULL_COMMIT_RE.test(manifest.commit.sha) ||
+    criteria.commit !== manifest.commit.sha
+  )
+    throw unprocessable('criteria.json commit must be a full commit SHA matching manifest.commit.sha.');
+
+  if (verdictDocs.length === 0)
+    throw unprocessable(
+      `A gate bundle carrying ${CRITERIA_SCHEMA} must also carry a vgate.verdict/1 document binding it.`,
+    );
+  if (verdictDocs.length > 1)
+    throw unprocessable(`A gate bundle carrying ${CRITERIA_SCHEMA} must carry a single vgate.verdict/1 document.`);
+  if (verdictsWithCriteria.length === 0) throw unprocessable('verdict.json does not bind criteria.json.');
+  const vDoc = verdictDocs[0];
+  if (vDoc.schema !== 'vgate.verdict/1')
+    throw unprocessable(`${vDoc.path} carries vgate.verdict/1 but is declared as ${vDoc.schema}.`);
+  const binding = (vDoc.payload as Record<string, unknown>).criteria;
+  if (typeof binding !== 'object' || binding === null || Array.isArray(binding))
+    throw unprocessable('verdict.json criteria binding must be an object with sha256 and summary.');
+  const b = binding as Record<string, unknown>;
+  if (typeof b.sha256 !== 'string' || !CRITERIA_SHA_RE.test(b.sha256) || b.sha256 !== cDoc.sha256)
+    throw unprocessable('criteria.json SHA-256 does not match verdict.json.');
+  if (
+    typeof b.summary !== 'object' ||
+    b.summary === null ||
+    Array.isArray(b.summary) ||
+    !sameSummary(criteria.summary, b.summary as CriteriaSummary)
+  )
+    throw unprocessable('criteria.json summary does not match verdict.json.');
+
+  return criteria;
 }
 
 /** Stored bytes a project's bundles and runs reference (each blob once). */
@@ -585,12 +691,13 @@ export async function completeBundle(
   if (problemsBefore.length > 0) throw unprocessable('The manifest is not valid.', problemsBefore);
   const release = manifest.documents.length > 0 ? DOCUMENT_SLOTS.tryAcquire() : () => undefined;
   if (!release) throw new HttpError('rate_limited', 'The server is checking other bundles; retry in a few seconds.');
-  const documents: (ParsedDocument & { parsed: unknown; truncated: boolean; authorFamily: string | null })[] = [];
+  const documents: LoadedDocument[] = [];
   try {
     for (const doc of manifest.documents) documents.push(await readDocument(storage, bundle.id, doc));
   } finally {
     release();
   }
+  const criteriaDoc = validateCriteriaBinding(manifest, documents);
   const { outcome, problems } = crossCheck(manifest, documents);
 
   return transaction(db, async (tx) => {
@@ -628,7 +735,7 @@ export async function completeBundle(
       if (policy.stopped)
         throw conflict(`Agent work in this project is stopped: ${policy.stoppedReason ?? 'no reason given'}`);
     }
-    const runId = await insertRun(tx, bundle, outcome, problems, documents);
+    const runId = await insertRun(tx, bundle, outcome, problems, documents, criteriaDoc);
     await tx.query(`UPDATE bundles SET state = 'complete', completed_at = now() WHERE id = $1`, [bundle.id]);
     await appendAudit(tx, {
       projectId: bundle.project_id,
@@ -694,7 +801,7 @@ async function readDocument(
   storage: Storage,
   bundleId: string,
   doc: BundleManifest['documents'][number],
-): Promise<ParsedDocument & { parsed: unknown; truncated: boolean; authorFamily: string | null }> {
+): Promise<LoadedDocument> {
   let payload: unknown;
   try {
     // The stored size was checked against the manifest (at most 16 MB per document, 32 MB per bundle).
@@ -704,18 +811,30 @@ async function readDocument(
     log('warn', 'document could not be parsed', { bundle: bundleId, path: doc.path, error: (error as Error).message });
     return {
       path: doc.path,
+      sha256: doc.sha256,
       schema: doc.schema,
       payload: undefined,
       parsed: null,
       truncated: false,
       authorFamily: null,
+      fullCriteria: undefined,
     };
   }
   const authorFamily = extractAuthorFamily(doc.schema, payload);
-  if (doc.size <= DOCUMENT_LIMITS.inlineBytes)
-    return { path: doc.path, schema: doc.schema, payload, parsed: payload, truncated: false, authorFamily };
-  // Large: keep only the fields the verdict check reads (authorFamily was already extracted above).
   const p = (typeof payload === 'object' && payload !== null ? payload : {}) as Record<string, unknown>;
+  const isCriteria = doc.schema === CRITERIA_SCHEMA || p.schema === CRITERIA_SCHEMA;
+  if (doc.size <= DOCUMENT_LIMITS.inlineBytes)
+    return {
+      path: doc.path,
+      sha256: doc.sha256,
+      schema: doc.schema,
+      payload,
+      parsed: payload,
+      truncated: false,
+      authorFamily,
+      fullCriteria: isCriteria ? payload : undefined,
+    };
+  // Large: keep only the fields the verdict check reads (authorFamily was already extracted above).
   const summary: Record<string, unknown> = {};
   for (const key of ['schema', 'verdict', 'decision']) {
     const value = p[key];
@@ -725,12 +844,23 @@ async function readDocument(
       if (typeof inner === 'string') summary[key] = { [key]: inner };
     }
   }
+  // Preserve verdict.json's criteria binding even for large verdict documents.
+  if (p.criteria !== undefined) summary.criteria = p.criteria;
   // What documentOutcome reads of the agent documents: whether a FAIL is backed (one regression is enough), the job.
   if (typeof p.evidenceBacked === 'boolean') summary.evidenceBacked = p.evidenceBacked;
   if (typeof p.reproduced === 'boolean') summary.reproduced = p.reproduced;
   if (Array.isArray(p.tests)) summary.tests = p.tests.filter(isRegression).slice(0, 1);
   if (p.job !== undefined) summary.job = { id: agentJobOf(p) };
-  return { path: doc.path, schema: doc.schema, payload: summary, parsed: null, truncated: true, authorFamily };
+  return {
+    path: doc.path,
+    sha256: doc.sha256,
+    schema: doc.schema,
+    payload: summary,
+    parsed: null,
+    truncated: true,
+    authorFamily,
+    fullCriteria: isCriteria ? payload : undefined,
+  };
 }
 
 export function runPayload(runId: string, m: BundleManifest, outcome: Outcome): NotificationPayload['run'] {
@@ -755,6 +885,7 @@ async function insertRun(
   outcome: Outcome,
   problems: string[],
   documents: { path: string; parsed: unknown; truncated: boolean; authorFamily: string | null }[],
+  criteriaDoc: CriteriaDocument | null,
 ): Promise<string> {
   const m = bundle.manifest;
   const manual = bundle.uploader_id !== null;
@@ -841,6 +972,46 @@ async function insertRun(
       ),
     ],
   );
+  if (criteriaDoc) {
+    const criteriaRows = criteriaDoc.stories.flatMap((s) =>
+      s.criteria.map((c) => ({
+        service: criteriaDoc.service,
+        story: s.story,
+        criterion_id: c.id,
+        status: c.status,
+        verified_by: c.verifiedBy,
+        reason: c.reason,
+        given: c.given,
+        when_: c.when,
+        then_: c.then,
+        ticket: s.ticket,
+        url: s.url,
+        priority: c.priority,
+        state: c.state,
+        tests: c.tests,
+      })),
+    );
+    if (criteriaRows.length > 0) {
+      await tx.query(
+        `INSERT INTO run_criteria (run_id, project_id, service, story, criterion_id, status, verified_by, reason,
+                                   given, when_, then_, ticket, url, priority, state, tests)
+         SELECT $1, $2, c.service, c.story, c.criterion_id, c.status, c.verified_by, c.reason,
+                c.given, c.when_, c.then_, c.ticket, c.url, c.priority, c.state, c.tests
+           FROM jsonb_to_recordset($3::text::jsonb) AS c(service text, story text, criterion_id text, status text,
+                                                         verified_by text, reason text, given text, when_ text,
+                                                         then_ text, ticket text, url text, priority text, state text,
+                                                         tests jsonb)`,
+        [runId, bundle.project_id, JSON.stringify(criteriaRows)],
+      );
+    }
+  }
+  if (m.kind === 'manual' && m.criteria && m.criteria.length > 0) {
+    await tx.query(
+      `INSERT INTO run_manual_criteria (run_id, criterion_id)
+       SELECT $1, criterion_id FROM unnest($2::text[]) AS criterion_id`,
+      [runId, m.criteria],
+    );
+  }
   return runId;
 }
 

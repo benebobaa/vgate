@@ -22,6 +22,7 @@
     "test",
     "scripts/**/*.ts",
     "../../packages/schema/bundle.ts",
+    "../../packages/schema/criteria.ts",
     "../../packages/verification/signing.ts"
   ]
 }

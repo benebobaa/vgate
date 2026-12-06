@@ -113,22 +113,23 @@ describe('stage ladder and releases', () => {
     const first = await w.admin.put('/projects/shop/stages', { stages: [{ name: 'sit' }, { name: 'production' }] });
     assertStatus(first, 200);
     assert.deepEqual(first.body.stages, [
-      { name: 'sit', signOff: { required: 0, roles: [] } },
-      { name: 'production', signOff: { required: 0, roles: [] } },
+      { name: 'sit', signOff: { required: 0, roles: [] }, requireCriteria: false },
+      { name: 'production', signOff: { required: 0, roles: [] }, requireCriteria: false },
     ]);
     assert.equal(first.body.updatedBy, 'Ayu Admin');
     await setLadder(w);
+    const expectedLadder = LADDER.map((s) => ({ ...s, requireCriteria: false }));
     for (const who of [qa, engineer, stakeholder]) {
       const read = await who.client.get('/projects/shop/stages');
       assertStatus(read, 200);
-      assert.deepEqual(read.body.stages, LADDER);
+      assert.deepEqual(read.body.stages, expectedLadder);
     }
     assert.equal((await outsider.client.get('/projects/shop/stages')).status, 404);
     const [latest, earlier] = await audit('stages.updated');
-    assert.deepEqual(latest.details.new, LADDER);
+    assert.deepEqual(latest.details.new, expectedLadder);
     assert.deepEqual(latest.details.old, [
-      { name: 'sit', signOff: { required: 0, roles: [] } },
-      { name: 'production', signOff: { required: 0, roles: [] } },
+      { name: 'sit', signOff: { required: 0, roles: [] }, requireCriteria: false },
+      { name: 'production', signOff: { required: 0, roles: [] }, requireCriteria: false },
     ]);
     assert.deepEqual(earlier.details.old, []);
   });
