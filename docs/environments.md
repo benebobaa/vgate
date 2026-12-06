@@ -112,7 +112,7 @@ not listed.
 
 ## Journeys
 
-A cross-service journey (`journey.yaml`, docs/journeys.md) runs every member in one Compose project (`vgate-j-<journey>-<runId>`), on one `sealed` network with one `dns` and one `edge` (Toxiproxy, started with `-proxy-metrics`), labelled `dev.vgate.reports` and `dev.vgate.journey`:
+A cross-service journey (`journey.yaml`, docs/journeys.md) runs every member in one Compose project (`vgate-journey_<journey>_<runId>`), on one `sealed` network with one `dns` and one `edge` (Toxiproxy, started with `-proxy-metrics`), labelled `dev.vgate.reports` and `dev.vgate.journey`:
 
 - **Apps and dependencies.** Each member's app gets the compose name `<member>-app`, and each of its private dependencies gets `<member>-<dependency>`. In-project members reuse the same context-hashed image name as `vgate up --service`; external members run their pinned digest image.
 - **Wiring edges.** A dependency listed in `journey.yaml`'s `wiring` (`<consumer>.<dependency>: <target>`) has no stub container at all: its placeholders in the consumer's `app.env` resolve to `<target>-app` through an edge proxy named `<consumer>-<dependency>`, whether or not the stub had `faults: true`. Unwired HTTP stubs stay WireMock containers held to their contracts.

@@ -35,7 +35,14 @@ import {
 import type { Values } from '../env/placeholders.ts';
 import { frameworkFetch } from '../http/write-guard.ts';
 import type { JourneyConfig } from './config.ts';
-import { journeyLabels, journeyPortKeys, parseToxiproxyMetrics, planJourney, startupWaves } from './plan.ts';
+import {
+  journeyLabels,
+  journeyPortKeys,
+  journeyProjectPrefix,
+  parseToxiproxyMetrics,
+  planJourney,
+  startupWaves,
+} from './plan.ts';
 
 export interface JourneyMemberState {
   /** The image run: `vgate/<service>-app:<hash>` for an in-project member, the pinned ref for an external one. */
@@ -79,7 +86,8 @@ export interface JourneyEnvOptions {
 interface JourneyRuntimeMeta {
   addresses: Record<string, string>;
   serviceMember: Record<string, string | null>;
-  edgeBaseline: Record<string, number>;
+  /** Recorded only after all health checks pass and Toxiproxy counters settle; absent until then. */
+  edgeBaseline?: Record<string, number>;
   builtImages: string[];
 }
 
@@ -115,46 +123,121 @@ async function healthOkClose(url: string): Promise<boolean> {
   return response.ok;
 }
 
+export interface EdgeMetricsOptions {
+  fetchFn?: typeof fetch;
+  /** Minimum interval between two identical `/metrics` reads to consider counters settled. Default 250 ms. */
+  settleIntervalMs?: number;
+  /** Maximum time to wait for counters to settle before throwing. Default 10_000 ms. */
+  timeoutMs?: number;
+  /** Injectable sleep/clock for unit tests. */
+  sleepFn?: (ms: number) => Promise<void>;
+  nowFn?: () => number;
+}
+
+const DEFAULT_SETTLE_INTERVAL_MS = 250;
+const DEFAULT_SETTLE_TIMEOUT_MS = 10_000;
+const sleepMs = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
+
 /**
- * Toxiproxy 2.12.0 updates `toxiproxy_proxy_sent_bytes_total` / `received_bytes_total` when a link's `io.Copy`
- * completes (when the TCP connection closes). HTTP/1.1 keep-alive connections stay open across calls, so disabling
- * and immediately re-enabling each currently-enabled tracked proxy closes idle keep-alive sockets and flushes their
- * exact byte counters to `/metrics` without resetting the monotonic counters or touching already-disabled proxies.
+ * Toxiproxy 2.12.0 updates `toxiproxy_proxy_received_bytes_total` in link goroutines after `io.Copy` returns (when
+ * the TCP connection closes). Disabling and re-enabling each currently-enabled tracked proxy closes idle keep-alive
+ * sockets so those goroutines finish, without resetting monotonic counters or touching already-disabled proxies.
+ * Any non-ok response fails loudly.
  */
-async function flushProxyCounters(edgeApi: string, proxyNames: string[]): Promise<void> {
+async function flushProxyCounters(edgeApi: string, proxyNames: string[], fetchFn: typeof fetch): Promise<void> {
   const base = edgeApi.replace(/\/$/, '');
-  const listRes = await frameworkFetch(`${base}/proxies`, { signal: AbortSignal.timeout(10_000) });
-  if (!listRes.ok) return;
+  const listUrl = `${base}/proxies`;
+  const listRes = await fetchFn(listUrl, { signal: AbortSignal.timeout(10_000) });
+  if (!listRes.ok) {
+    throw new Error(`Toxiproxy GET ${listUrl} failed with status ${listRes.status}`);
+  }
   const proxies = (await listRes.json()) as Record<string, { enabled?: boolean }>;
   const enabled = proxyNames.filter((name) => proxies[name]?.enabled === true);
   await Promise.all(
     enabled.map(async (name) => {
       const path = `${base}/proxies/${encodeURIComponent(name)}`;
       const headers = { 'Content-Type': 'application/json' };
-      await frameworkFetch(path, {
+      const offRes = await fetchFn(path, {
         method: 'POST',
         headers,
         body: JSON.stringify({ enabled: false }),
         signal: AbortSignal.timeout(5000),
       });
-      await frameworkFetch(path, {
+      if (!offRes.ok) {
+        throw new Error(`Toxiproxy disable proxy "${name}" (${path}) failed with status ${offRes.status}`);
+      }
+      const onRes = await fetchFn(path, {
         method: 'POST',
         headers,
         body: JSON.stringify({ enabled: true }),
         signal: AbortSignal.timeout(5000),
       });
+      if (!onRes.ok) {
+        throw new Error(`Toxiproxy re-enable proxy "${name}" (${path}) failed with status ${onRes.status}`);
+      }
     }),
   );
 }
 
-async function fetchRawEdgeBytes(edgeApi: string, proxyNames: string[]): Promise<Record<string, number>> {
-  await flushProxyCounters(edgeApi, proxyNames);
+/**
+ * Flushes keep-alive connections on tracked proxies, then reads `/metrics` repeatedly until every tracked proxy's
+ * byte total is identical across two reads at least `settleIntervalMs` (default 250 ms) apart, proving Toxiproxy's
+ * link goroutines have finished updating the counters. Throws if counters do not settle within `timeoutMs` (10 s) or
+ * if any Toxiproxy request fails. Exported for unit tests.
+ */
+export async function readSettledEdgeBytes(
+  edgeApi: string,
+  proxyNames: string[],
+  options: EdgeMetricsOptions = {},
+): Promise<Record<string, number>> {
+  const fetchFn = options.fetchFn ?? frameworkFetch;
+  const settleIntervalMs = options.settleIntervalMs ?? DEFAULT_SETTLE_INTERVAL_MS;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_SETTLE_TIMEOUT_MS;
+  const sleepFn = options.sleepFn ?? sleepMs;
+  const nowFn = options.nowFn ?? (() => Date.now());
+
+  await flushProxyCounters(edgeApi, proxyNames, fetchFn);
+
   const url = `${edgeApi.replace(/\/$/, '')}/metrics`;
-  const response = await frameworkFetch(url, { signal: AbortSignal.timeout(10_000) });
-  if (!response.ok) {
-    throw new Error(`Toxiproxy metrics GET ${url} failed with status ${response.status}`);
+  const readOnce = async (): Promise<Record<string, number>> => {
+    const response = await fetchFn(url, { signal: AbortSignal.timeout(10_000) });
+    if (!response.ok) {
+      throw new Error(`Toxiproxy metrics GET ${url} failed with status ${response.status}`);
+    }
+    return parseToxiproxyMetrics(await response.text(), proxyNames);
+  };
+
+  const deadline = nowFn() + timeoutMs;
+  let prev = await readOnce();
+  let prevAt = nowFn();
+
+  for (;;) {
+    const waitUntil = prevAt + settleIntervalMs;
+    while (nowFn() < waitUntil) {
+      const remaining = deadline - nowFn();
+      if (remaining <= 0) {
+        throw new Error(
+          `Toxiproxy metrics at ${url} did not settle within ${timeoutMs}ms (proxies: ${proxyNames.join(', ')})`,
+        );
+      }
+      await sleepFn(Math.min(waitUntil - nowFn(), remaining));
+    }
+    if (nowFn() > deadline) {
+      throw new Error(
+        `Toxiproxy metrics at ${url} did not settle within ${timeoutMs}ms (proxies: ${proxyNames.join(', ')})`,
+      );
+    }
+    const next = await readOnce();
+    const nextAt = nowFn();
+    if (proxyNames.every((name) => prev[name] === next[name])) return next;
+    prev = next;
+    prevAt = nextAt;
+    if (nowFn() >= deadline) {
+      throw new Error(
+        `Toxiproxy metrics at ${url} did not settle within ${timeoutMs}ms (proxies: ${proxyNames.join(', ')})`,
+      );
+    }
   }
-  return parseToxiproxyMetrics(await response.text(), proxyNames);
 }
 
 /** Starts the journey's sealed environment from nothing (never adopts one); removes everything started on failure. */
@@ -163,7 +246,8 @@ export async function journeyUp(options: JourneyEnvOptions): Promise<JourneyEnvS
   const live = options.live ?? false;
 
   // Never adopt a leftover environment: remove any prior run of this journey (state file or labelled orphans).
-  await journeyDown(reportsDir, journey.name, live);
+  // Do not prune images here: the previous run's image list may be older than a newer image of the same service.
+  await tearDownJourney(reportsDir, journey.name, live, false);
 
   const dir = journeyEnvDir(reportsDir, journey.name);
   rmSync(dir, { recursive: true, force: true });
@@ -226,6 +310,7 @@ export async function journeyUp(options: JourneyEnvOptions): Promise<JourneyEnvS
     };
 
     // Written before starting containers so `journeyDown` can always find what to remove.
+    // `edgeBaseline` is deliberately omitted until health checks pass and Toxiproxy counters settle.
     mkdirSync(dirname(journeyStatePath(reportsDir, journey.name)), { recursive: true });
     writeFileSync(journeyStatePath(reportsDir, journey.name), JSON.stringify(state, null, 2));
     writeFileSync(
@@ -234,7 +319,6 @@ export async function journeyUp(options: JourneyEnvOptions): Promise<JourneyEnvS
         {
           addresses: {},
           serviceMember: planned.serviceMember,
-          edgeBaseline: {},
           builtImages,
         } satisfies JourneyRuntimeMeta,
         null,
@@ -250,7 +334,7 @@ export async function journeyUp(options: JourneyEnvOptions): Promise<JourneyEnvS
       if (img && (await imageExists(img))) continue;
       const built = await compose(state, ['build', plannedMember.composeName], live);
       if (built.code !== 0) {
-        await journeyDown(reportsDir, journey.name);
+        await tearDownJourney(reportsDir, journey.name, live, false);
         throw new Error(
           `The app of ${member.name} in journey ${journey.name} did not build:\n${tailOf(built.out, 40)}`,
         );
@@ -262,7 +346,7 @@ export async function journeyUp(options: JourneyEnvOptions): Promise<JourneyEnvS
     const started = await compose(state, ['up', '-d', '--remove-orphans', ...infrastructure], live);
     if (started.code !== 0) {
       lastError = started.out;
-      await journeyDown(reportsDir, journey.name);
+      await tearDownJourney(reportsDir, journey.name, live, false);
       mkdirSync(dir, { recursive: true });
       if (/overlap|address already in use|port is already allocated|Pool overlaps/i.test(started.out)) continue;
       throw new Error(`The environment of journey ${journey.name} did not start:\n${tailOf(started.out, 30)}`);
@@ -294,8 +378,8 @@ export async function journeyUp(options: JourneyEnvOptions): Promise<JourneyEnvS
       }
 
       const addresses = await collectAddresses(state);
-      // Record Toxiproxy byte counters right after health checks so startup probes never count as test traffic.
-      const edgeBaseline = await fetchRawEdgeBytes(state.edgeApi, trackedProxyNames(state));
+      // Record settled Toxiproxy byte counters right after health checks so startup probes never count as test traffic.
+      const edgeBaseline = await readSettledEdgeBytes(state.edgeApi, trackedProxyNames(state));
       const meta: JourneyRuntimeMeta = {
         addresses,
         serviceMember: planned.serviceMember,
@@ -306,7 +390,7 @@ export async function journeyUp(options: JourneyEnvOptions): Promise<JourneyEnvS
       return state;
     } catch (error) {
       const logs = await compose(state, ['logs', '--no-color', '--tail', '40']);
-      await journeyDown(reportsDir, journey.name);
+      await tearDownJourney(reportsDir, journey.name, live, false);
       throw new Error(`${(error as Error).message}\n${tailOf(logs.out, 60)}`, { cause: error });
     }
   }
@@ -316,10 +400,14 @@ export async function journeyUp(options: JourneyEnvOptions): Promise<JourneyEnvS
   );
 }
 
-/** Removes the journey's containers, networks and volumes; also finds a run whose state file is gone (by label). */
-export async function journeyDown(reportsDir: string, journey: string, live = false): Promise<boolean> {
+async function tearDownJourney(
+  reportsDir: string,
+  journey: string,
+  live: boolean,
+  pruneImages: boolean,
+): Promise<boolean> {
   const state = readJourneyState(reportsDir, journey);
-  const prefix = `vgate-j-${journey.toLowerCase()}-`;
+  const prefix = journeyProjectPrefix(journey);
   const orphans = (await labelledProjectsBy(journeyLabels(reportsDir, journey), prefix)).filter(
     (p) => p !== state?.project,
   );
@@ -336,10 +424,17 @@ export async function journeyDown(reportsDir: string, journey: string, live = fa
   } else {
     await removeProject(state.project, live);
   }
-  for (const img of meta?.builtImages ?? []) await removeSupersededImages(img);
+  if (pruneImages) {
+    for (const img of meta?.builtImages ?? []) await removeSupersededImages(img);
+  }
   rmSync(journeyStatePath(reportsDir, journey), { force: true });
   rmSync(journeyEnvDir(reportsDir, journey), { recursive: true, force: true });
   return true;
+}
+
+/** Removes the journey's containers, networks and volumes; also finds a run whose state file is gone (by label). */
+export async function journeyDown(reportsDir: string, journey: string, live = false): Promise<boolean> {
+  return tearDownJourney(reportsDir, journey, live, true);
 }
 
 /** The state of the journey's running environment, or undefined. */
@@ -362,19 +457,40 @@ export async function journeyStatus(reportsDir: string, journey: string): Promis
   return statusOfProject(state);
 }
 
+/** Reads settled edge bytes minus the post-startup baseline; throws if the baseline is missing or incomplete. Exported for unit tests. */
+export async function readJourneyEdgeBytes(
+  state: JourneyEnvState,
+  options: EdgeMetricsOptions = {},
+): Promise<Record<string, number>> {
+  const names = trackedProxyNames(state);
+  const meta = readRuntimeMeta(state.composeFile);
+  const baseline = meta?.edgeBaseline;
+  if (!baseline || typeof baseline !== 'object') {
+    throw new Error(
+      `Missing or unreadable edge baseline for journey ${state.journey} (${runtimeMetaPath(state.composeFile)}); cannot separate startup probes from test traffic`,
+    );
+  }
+  for (const name of names) {
+    if (typeof baseline[name] !== 'number' || !Number.isFinite(baseline[name])) {
+      throw new Error(
+        `Incomplete edge baseline for journey ${state.journey}: missing proxy "${name}" in ${runtimeMetaPath(state.composeFile)}`,
+      );
+    }
+  }
+  const raw = await readSettledEdgeBytes(state.edgeApi, names, options);
+  const out: Record<string, number> = {};
+  for (const name of names) {
+    out[name] = Math.max(0, (raw[name] ?? 0) - baseline[name]);
+  }
+  return out;
+}
+
 /**
  * Bytes each edge proxy carried since the environment started (both directions), keyed by proxy name: every wiring
  * edge, and the front proxy of every member's app (`<member>-app`, the tests' way in). From the edge's own counters.
  */
 export async function journeyEdgeBytes(state: JourneyEnvState): Promise<Record<string, number>> {
-  const names = trackedProxyNames(state);
-  const raw = await fetchRawEdgeBytes(state.edgeApi, names);
-  const baseline = readRuntimeMeta(state.composeFile)?.edgeBaseline ?? {};
-  const out: Record<string, number> = {};
-  for (const name of names) {
-    out[name] = Math.max(0, (raw[name] ?? 0) - (baseline[name] ?? 0));
-  }
-  return out;
+  return readJourneyEdgeBytes(state);
 }
 
 function memberForService(
@@ -391,13 +507,24 @@ function memberForService(
   return null;
 }
 
-/** Every name a container of the journey tried to resolve outside it, with the member (or dependency) that asked. */
-export async function journeyOutbound(state: JourneyEnvState): Promise<Array<Outbound & { member: string | null }>> {
+/** Reads DNS logs and attributes outbound lookups to members; throws on non-zero compose exit. Exported for unit tests. */
+export async function readJourneyOutbound(
+  state: JourneyEnvState,
+  ops: {
+    collectAddresses?: typeof collectAddresses;
+    compose?: typeof compose;
+  } = {},
+): Promise<Array<Outbound & { member: string | null }>> {
   const meta = readRuntimeMeta(state.composeFile);
-  const liveAddresses = await collectAddresses(state);
+  const liveAddresses = await (ops.collectAddresses ?? collectAddresses)(state);
   const addresses: Record<string, string> = { ...(meta?.addresses ?? {}), ...liveAddresses };
   const serviceMember: Record<string, string | null> = meta?.serviceMember ?? {};
-  const logs = await compose(state, ['logs', '--no-color', '--no-log-prefix', 'dns']);
+  const logs = await (ops.compose ?? compose)(state, ['logs', '--no-color', '--no-log-prefix', 'dns']);
+  if (logs.code !== 0) {
+    throw new Error(
+      `Could not read DNS logs for journey ${state.journey} (exit ${logs.code ?? 'none'}): ${tailOf(logs.out, 20)}`,
+    );
+  }
   const own = [
     ...new Set([
       'edge',
@@ -411,4 +538,9 @@ export async function journeyOutbound(state: JourneyEnvState): Promise<Array<Out
     ...entry,
     member: memberForService(entry.from, serviceMember, state),
   }));
+}
+
+/** Every name a container of the journey tried to resolve outside it, with the member (or dependency) that asked. */
+export async function journeyOutbound(state: JourneyEnvState): Promise<Array<Outbound & { member: string | null }>> {
+  return readJourneyOutbound(state);
 }

@@ -8,7 +8,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { parse } from 'yaml';
-import { loadService, type SeededUser, type ServiceConfig } from '../config.ts';
+import { loadService, parseAllowWrites, type SeededUser, type ServiceConfig } from '../config.ts';
 import { parseEnvironment, type EnvironmentDecl } from '../env/declare.ts';
 import { readProject } from '../project.ts';
 import { JOURNEY_NAME, RELEASE_DIGEST } from '../../packages/schema/journey.ts';
@@ -69,6 +69,12 @@ export interface SharedMemberEnv {
   users: Record<string, SeededUser>;
   /** A path that answers the deployed build's digest (JSON `{ "digest": … }` or the digest as text). */
   versionPath?: string;
+  /**
+   * Non-read-only operations the journey may send to this member on this shared environment (`METHOD /path/template`
+   * or `/path/template`, same grammar as service.yaml `allowWrites`, docs/after-deploy.md). Every other write is
+   * refused by the write guard before leaving the machine.
+   */
+  allowWrites?: string[];
 }
 
 export interface JourneyEnvironment {
@@ -111,8 +117,9 @@ function ref(value: unknown): { member: string; dependency: string } | null {
 }
 
 /**
- * Reads and checks `<servicesDir>/<name>/journey.yaml`. In-project members are loaded with their `local` environment
- * (their service.yaml must declare an `environment`). Throws JourneyConfigError listing every problem.
+ * Reads and checks `<servicesDir>/<name>/journey.yaml`. In-project members are loaded with their raw `local`
+ * environment (never reading single-service state; their service.yaml must declare an `environment`). Throws
+ * JourneyConfigError listing every problem.
  */
 export function readJourney(root: string, name: string): JourneyConfig {
   const project = readProject(root);
@@ -168,7 +175,8 @@ export function readJourney(root: string, name: string): JourneyConfig {
         }
         let config: ServiceConfig;
         try {
-          config = loadService(service, LOCAL, project.root);
+          // Never the single-service state: placeholders stay raw for the journey's own environment.
+          config = loadService(service, LOCAL, root, { state: false });
         } catch (error) {
           add(`${at}: ${(error as Error).message}`);
           continue;
@@ -339,6 +347,10 @@ export function readJourney(root: string, name: string): JourneyConfig {
         add(`${at}.members.${m.name} is missing: every member must be reachable`);
         continue;
       }
+      for (const extraKey of Object.keys(mv)) {
+        if (!['baseUrl', 'users', 'versionPath', 'allowWrites'].includes(extraKey))
+          add(`${at}.members.${m.name}: unknown key ${extraKey}`);
+      }
       const baseUrl = mv.baseUrl;
       if (typeof baseUrl !== 'string' || !/^https?:\/\/[^\s]+$/.test(baseUrl)) {
         add(`${at}.members.${m.name}.baseUrl must be an http(s) URL`);
@@ -352,7 +364,18 @@ export function readJourney(root: string, name: string): JourneyConfig {
       const versionPath = mv.versionPath;
       if (versionPath !== undefined && (typeof versionPath !== 'string' || !versionPath.startsWith('/')))
         add(`${at}.members.${m.name}.versionPath must be a path starting with /`);
-      envMembers[m.name] = { baseUrl, users, ...(typeof versionPath === 'string' ? { versionPath } : {}) };
+      let allowWrites: string[] | undefined;
+      try {
+        allowWrites = parseAllowWrites(mv.allowWrites, `${at}.members.${m.name}.allowWrites`);
+      } catch (error) {
+        add((error as Error).message);
+      }
+      envMembers[m.name] = {
+        baseUrl,
+        users,
+        ...(typeof versionPath === 'string' ? { versionPath } : {}),
+        ...(allowWrites ? { allowWrites } : {}),
+      };
     }
     for (const extra of Object.keys(value.members))
       if (!byName.has(extra)) add(`${at}.members.${extra}: not a member of this journey`);

@@ -8,10 +8,12 @@ import { stringify } from 'yaml';
 import { Db } from './db/postgres.ts';
 import { CallRecorder } from './http/client.ts';
 import type { OpenApiContract } from './http/openapi.ts';
+import { WriteRefused } from './http/write-guard.ts';
 import {
   buildJourneyMembers,
   buildJourneyStubs,
   eventually,
+  guardJourneyRequest,
   JourneyFaults,
   journeyFaultProxies,
   journeyKafkaDeps,
@@ -33,6 +35,13 @@ const OPENAPI = stringify({
   info: { title: 'Test', version: '1.0.0' },
   paths: {
     '/health': { get: { responses: { '200': { description: 'ok' } } } },
+    '/orders': { post: { responses: { '201': { description: 'created' } } } },
+    '/orders/{id}': {
+      put: { responses: { '200': { description: 'ok' } } },
+      patch: { responses: { '200': { description: 'ok' } } },
+      delete: { responses: { '204': { description: 'deleted' } } },
+    },
+    '/refunds': { post: { responses: { '200': { description: 'ok' } } } },
     '/charges': { post: { responses: { '200': { description: 'ok' } } } },
   },
 });
@@ -142,6 +151,7 @@ function makeProject(withJourneyState = true, withStaleServiceState = false): { 
             orders: {
               baseUrl: 'https://orders.sit.example.test',
               users: { clerk: { token: '${SIT_ORDERS_KEY:-sit-fallback}' } },
+              allowWrites: ['POST /orders'],
             },
             payments: {
               baseUrl: 'https://payments.sit.example.test',
@@ -160,7 +170,8 @@ function makeProject(withJourneyState = true, withStaleServiceState = false): { 
   }
 
   if (withStaleServiceState) {
-    // A stale single-service state with DIFFERENT ports: the journey MUST ignore it completely.
+    // A stale, incomplete single-service state with DIFFERENT ports and missing placeholders:
+    // neither readJourney nor any journey fixture may read or break on it.
     const stalePath = statePath(reports, 'orders');
     mkdirSync(dirname(stalePath), { recursive: true });
     writeFileSync(
@@ -178,7 +189,6 @@ function makeProject(withJourneyState = true, withStaleServiceState = false): { 
           db: { url: 'postgres://app:app@127.0.0.1:19998/orders' },
           events: { brokers: '127.0.0.1:19997' },
           mail: { apiUrl: 'http://127.0.0.1:19996' },
-          payments: { adminUrl: 'http://127.0.0.1:19994' },
           edge: { api: 'http://127.0.0.1:19995' },
         },
         published: [],
@@ -193,7 +203,7 @@ function makeProject(withJourneyState = true, withStaleServiceState = false): { 
       schema: 'vgate.journey-env/1',
       journey: 'checkout',
       runId: 'r1',
-      project: 'vgate-j-checkout-r1',
+      project: 'vgate-journey_checkout_r1',
       composeFile: join(reports, 'env/journey-checkout/compose.yaml'),
       edgeApi: 'http://127.0.0.1:42001',
       edges: [{ from: 'orders', dependency: 'payments', to: 'payments', proxy: 'orders-payments' }],
@@ -264,17 +274,112 @@ describe('journey fixtures on a shared environment (TEST_ENV != local)', () => {
     assert.throws(() => members.orders.db, /members\.orders\.db needs the sealed environment \(tag the test @sealed\)/);
   });
 
-  it('uses journey.yaml environments.<env> baseUrl and users while preserving member auth config', () => {
+  it('uses journey.yaml environments.<env> baseUrl, users, allowWrites and disposable: false while enforcing the write guard', async () => {
     const { root } = makeProject(false);
     const ctx = loadJourneyRuntime({ journeyName: 'checkout', envName: 'sit', projectRoot: root });
     const ordersCfg = memberServiceConfig(ctx, ctx.journey.members[0], { SIT_ORDERS_KEY: 'live-sit-token' });
     assert.equal(ordersCfg.env.baseUrl, 'https://orders.sit.example.test');
     assert.deepEqual(ordersCfg.env.users, { clerk: { token: 'live-sit-token' } });
     assert.deepEqual(ordersCfg.env.auth, { header: 'X-Api-Key', scheme: '' });
+    assert.equal(ordersCfg.env.disposable, false);
+    assert.deepEqual(ordersCfg.env.allowWrites, ['POST /orders']);
+
+    // ApiClient on a shared env allows GET and allowWrites (POST /orders), refuses DELETE/PUT/PATCH and unlisted POST.
+    const sent: string[] = [];
+    const fakeReq = {
+      fetch: (url: string, init?: { method?: string }) => {
+        sent.push(`${init?.method ?? 'GET'} ${url}`);
+        return Promise.resolve({
+          status: () => (init?.method === 'POST' ? 201 : 200),
+          headers: () => ({}),
+          text: () => Promise.resolve(''),
+        });
+      },
+      post: (url: string) => {
+        sent.push(`POST ${url}`);
+        return Promise.resolve({});
+      },
+      delete: (url: string) => {
+        sent.push(`DELETE ${url}`);
+        return Promise.resolve({});
+      },
+    } as unknown as APIRequestContext;
+
+    const { members } = buildJourneyMembers(
+      ctx,
+      fakeReq,
+      new Map<string, OpenApiContract>(),
+      new Map<string, Db>(),
+      () => new CallRecorder(undefined, 'test'),
+    );
+    await members.orders.api.as('clerk').get('/health');
+    await members.orders.api.as('clerk').post('/orders', { body: {} });
+    assert.equal(sent.length, 2);
+
+    await assert.rejects(
+      () => members.orders.api.as('clerk').delete('/orders/{id}', { params: { id: '1' } }),
+      WriteRefused,
+    );
+    await assert.rejects(
+      () => members.orders.api.as('clerk').put('/orders/{id}', { params: { id: '1' }, body: {} }),
+      WriteRefused,
+    );
+    await assert.rejects(
+      () => members.orders.api.as('clerk').patch('/orders/{id}', { params: { id: '1' }, body: {} }),
+      WriteRefused,
+    );
+    await assert.rejects(() => members.orders.api.as('clerk').post('/refunds', { body: {} }), WriteRefused);
+    // Refused calls never reached request.fetch.
+    assert.equal(sent.length, 2);
+
+    // Playwright `request` fixture guard allows member's allowWrites and refuses other operations & other hosts.
+    const guarded = guardJourneyRequest(
+      fakeReq,
+      ctx,
+      ctx.journey.members.map((m) => memberServiceConfig(ctx, m)),
+    );
+    await guarded.post('https://orders.sit.example.test/orders');
+    await assert.rejects(() => guarded.delete('https://orders.sit.example.test/orders/1'), WriteRefused);
+    await assert.rejects(() => guarded.post('https://other-host.example.test/orders'), WriteRefused);
+  });
+
+  it('drops placeholder-bearing local origin and refuses placeholder-bearing local auth on shared environments', () => {
+    const { root } = makeProject(false, true);
+    const ctx = loadJourneyRuntime({ journeyName: 'checkout', envName: 'sit', projectRoot: root });
+    const orders = structuredClone(ctx.journey.members[0]);
+    orders.config!.env.origin = '{app.url}';
+    const cfg = memberServiceConfig(ctx, orders);
+    assert.equal(cfg.env.origin, undefined);
+
+    const withAuthPlaceholder = structuredClone(ctx.journey.members[0]);
+    withAuthPlaceholder.config!.env.auth = {
+      session: { login: { path: '/login', body: { url: '{idp.url}' } }, cookie: 'sid' },
+    };
+    assert.throws(
+      () => memberServiceConfig(ctx, withAuthPlaceholder),
+      /local auth config uses a sealed placeholder and cannot be used on shared environment sit/,
+    );
   });
 });
 
 describe('journey fixtures on a sealed environment (TEST_ENV = local)', () => {
+  it('resolves local origin, keycloak, users and auth placeholders against journey state and throws when missing', () => {
+    const { root } = makeProject(true, true);
+    const ctx = loadJourneyRuntime({ journeyName: 'checkout', envName: 'local', projectRoot: root });
+    ctx.state!.members.orders.external.idp = { url: 'http://127.0.0.1:42099' };
+
+    const orders = structuredClone(ctx.journey.members[0]);
+    orders.config!.env.origin = '{app.url}';
+    orders.config!.env.keycloak = { url: '{idp.url}', realm: 'shop', clientId: 'orders' };
+    const cfg = memberServiceConfig(ctx, orders);
+    assert.equal(cfg.env.origin, 'http://127.0.0.1:42010');
+    assert.equal(cfg.env.keycloak?.url, 'http://127.0.0.1:42099');
+    assert.equal(cfg.env.disposable, true);
+
+    const missing = structuredClone(ctx.journey.members[0]);
+    missing.config!.env.origin = '{ghost.url}';
+    assert.throws(() => memberServiceConfig(ctx, missing), /unknown placeholder \{ghost\.url\}/);
+  });
   it('refuses when the sealed journey environment is not up', () => {
     const { root } = makeProject(false);
     assert.throws(

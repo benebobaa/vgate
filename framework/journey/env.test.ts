@@ -17,7 +17,11 @@ import {
   journeyStatePath,
   journeyStatus,
   journeyUp,
+  readJourneyEdgeBytes,
+  readJourneyOutbound,
   readJourneyState,
+  readSettledEdgeBytes,
+  type JourneyEnvState,
 } from './env.ts';
 
 const RUN_DOCKER = process.env.VGATE_DOCKER_TESTS === '1';
@@ -172,6 +176,208 @@ function createFixtureProject(): { root: string; reports: string } {
   return { root, reports };
 }
 
+function sampleState(composeFile: string): JourneyEnvState {
+  return {
+    schema: 'vgate.journey-env/1',
+    journey: 'mini-checkout',
+    runId: 'r1',
+    project: 'vgate-journey_mini-checkout_r1',
+    composeFile,
+    edgeApi: 'http://127.0.0.1:44444',
+    edges: [{ from: 'orders', dependency: 'payments', to: 'payments', proxy: 'orders-payments' }],
+    members: {
+      orders: { image: 'shop/orders:dev', digest: null, external: {} },
+      payments: { image: 'shop/payments:dev', digest: null, external: {} },
+    },
+    startedAt: '2026-12-07T00:00:00.000Z',
+  };
+}
+
+function metricsBody(counts: Record<string, number>): string {
+  return Object.entries(counts)
+    .map(
+      ([proxy, bytes]) =>
+        `toxiproxy_proxy_received_bytes_total{direction="upstream",listener="0.0.0.0:30000",proxy="${proxy}",upstream="x:80"} ${bytes}`,
+    )
+    .join('\n');
+}
+
+describe('readSettledEdgeBytes (unit, no Docker)', () => {
+  it('flushes enabled proxies only and waits until two /metrics reads >= 250ms apart match', async () => {
+    let now = 0;
+    const sleeps: number[] = [];
+    const calls: Array<{ method: string; url: string; body?: string }> = [];
+    // Simulate Toxiproxy link goroutine finishing AFTER disable returns: read 1 sees 0, read 2 sees 420, read 3 sees 420.
+    const snapshots = [
+      { 'orders-payments': 0, 'orders-app': 100 },
+      { 'orders-payments': 420, 'orders-app': 100 },
+      { 'orders-payments': 420, 'orders-app': 100 },
+    ];
+    let metricReads = 0;
+    const readTimes: number[] = [];
+
+    const fetchFn = ((input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' ? init.body : undefined;
+      calls.push({ method, url, body });
+      if (url.endsWith('/proxies')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              'orders-payments': { enabled: true },
+              'orders-app': { enabled: true },
+              'payments-app': { enabled: false },
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url.includes('/proxies/')) {
+        return Promise.resolve(new Response('{}', { status: 200 }));
+      }
+      if (url.endsWith('/metrics')) {
+        readTimes.push(now);
+        const snap = snapshots[Math.min(metricReads++, snapshots.length - 1)];
+        return Promise.resolve(new Response(metricsBody(snap), { status: 200 }));
+      }
+      return Promise.resolve(new Response('not found', { status: 404 }));
+    }) as typeof fetch;
+
+    const result = await readSettledEdgeBytes(
+      'http://127.0.0.1:44444',
+      ['orders-payments', 'orders-app', 'payments-app'],
+      {
+        fetchFn,
+        nowFn: () => now,
+        sleepFn: (ms) => {
+          sleeps.push(ms);
+          now += ms;
+          return Promise.resolve();
+        },
+      },
+    );
+
+    assert.deepEqual(result, { 'orders-payments': 420, 'orders-app': 100, 'payments-app': 0 });
+    assert.equal(metricReads, 3);
+    // Final two identical reads were at least 250ms apart.
+    assert.ok(readTimes[2] - readTimes[1] >= 250);
+    // Already-disabled `payments-app` was NOT toggled; enabled proxies were disabled then re-enabled.
+    assert.ok(!calls.some((c) => c.url.includes('/proxies/payments-app')));
+    assert.ok(calls.some((c) => c.url.endsWith('/proxies/orders-payments') && c.body === '{"enabled":false}'));
+    assert.ok(calls.some((c) => c.url.endsWith('/proxies/orders-payments') && c.body === '{"enabled":true}'));
+  });
+
+  it('throws when counters do not settle before the deadline', async () => {
+    let now = 0;
+    let tick = 0;
+    const fetchFn = ((input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith('/proxies')) return Promise.resolve(new Response('{}', { status: 200 }));
+      return Promise.resolve(new Response(metricsBody({ 'orders-payments': ++tick * 10 }), { status: 200 }));
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        readSettledEdgeBytes('http://127.0.0.1:44444', ['orders-payments'], {
+          fetchFn,
+          timeoutMs: 1000,
+          nowFn: () => now,
+          sleepFn: (ms) => {
+            now += ms;
+            return Promise.resolve();
+          },
+        }),
+      /did not settle within 1000ms/,
+    );
+  });
+
+  it('throws on any non-ok /proxies, disable, or enable response', async () => {
+    const failOn =
+      (match: (url: string, body?: string) => boolean, status = 500): typeof fetch =>
+      (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        const body = typeof init?.body === 'string' ? init.body : undefined;
+        if (match(url, body)) return Promise.resolve(new Response('boom', { status }));
+        if (url.endsWith('/proxies'))
+          return Promise.resolve(
+            new Response(JSON.stringify({ 'orders-payments': { enabled: true } }), { status: 200 }),
+          );
+        return Promise.resolve(new Response('{}', { status: 200 }));
+      };
+
+    await assert.rejects(
+      () =>
+        readSettledEdgeBytes('http://127.0.0.1:44444', ['orders-payments'], {
+          fetchFn: failOn((u) => u.endsWith('/proxies')),
+        }),
+      /GET .*\/proxies failed with status 500/,
+    );
+    await assert.rejects(
+      () =>
+        readSettledEdgeBytes('http://127.0.0.1:44444', ['orders-payments'], {
+          fetchFn: failOn((u, b) => u.includes('/proxies/') && b === '{"enabled":false}'),
+        }),
+      /disable proxy "orders-payments".*status 500/,
+    );
+    await assert.rejects(
+      () =>
+        readSettledEdgeBytes('http://127.0.0.1:44444', ['orders-payments'], {
+          fetchFn: failOn((u, b) => u.includes('/proxies/') && b === '{"enabled":true}', 503),
+        }),
+      /re-enable proxy "orders-payments".*status 503/,
+    );
+  });
+});
+
+describe('readJourneyEdgeBytes & readJourneyOutbound fail closed (unit, no Docker)', () => {
+  it('throws when runtime.json or its baseline is missing, unreadable, or incomplete', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vgate-jbase-'));
+    temps.push(dir);
+    const composeFile = join(dir, 'compose.yaml');
+    const state = sampleState(composeFile);
+    const runtimeFile = join(dir, 'runtime.json');
+
+    // Missing runtime.json
+    await assert.rejects(() => readJourneyEdgeBytes(state), /Missing or unreadable edge baseline/);
+
+    // Corrupt JSON
+    writeFileSync(runtimeFile, '{not json');
+    await assert.rejects(() => readJourneyEdgeBytes(state), /Missing or unreadable edge baseline/);
+
+    // Pre-start runtime.json with no edgeBaseline
+    writeFileSync(runtimeFile, JSON.stringify({ addresses: {}, serviceMember: {}, builtImages: [] }));
+    await assert.rejects(() => readJourneyEdgeBytes(state), /Missing or unreadable edge baseline/);
+
+    // Incomplete baseline (missing payments-app)
+    writeFileSync(
+      runtimeFile,
+      JSON.stringify({
+        addresses: {},
+        serviceMember: {},
+        edgeBaseline: { 'orders-payments': 0, 'orders-app': 100 },
+        builtImages: [],
+      }),
+    );
+    await assert.rejects(() => readJourneyEdgeBytes(state), /Incomplete edge baseline.*payments-app/);
+  });
+
+  it('throws when compose logs dns exits non-zero instead of returning an empty outbound list', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vgate-jout-'));
+    temps.push(dir);
+    const state = sampleState(join(dir, 'compose.yaml'));
+
+    await assert.rejects(
+      () =>
+        readJourneyOutbound(state, {
+          collectAddresses: () => Promise.resolve({}),
+          compose: () => Promise.resolve({ code: 1, out: 'no such service: dns' }),
+        }),
+      /Could not read DNS logs for journey mini-checkout \(exit 1\): no such service: dns/,
+    );
+  });
+});
+
 describe('sealed journey environment (Docker integration)', { skip: !RUN_DOCKER }, () => {
   it('up -> orders reaches payments through edge -> journeyEdgeBytes counts orders-payments -> outbound watch catches DNS -> down leaves nothing', async () => {
     const { root, reports } = createFixtureProject();
@@ -207,9 +413,9 @@ describe('sealed journey environment (Docker integration)', { skip: !RUN_DOCKER 
       );
       assert.equal(afterCall['payments-app'], 0, 'payments front proxy was not called directly');
 
-      // Verify real Toxiproxy `/metrics` exposes per-proxy byte counters for `orders-payments`.
+      // Verify real Toxiproxy `/metrics` exposes per-proxy received byte counters for `orders-payments`.
       const rawMetrics = await (await fetch(`${state.edgeApi}/metrics`)).text();
-      assert.match(rawMetrics, /toxiproxy_proxy_sent_bytes_total\{[^}]*proxy="orders-payments"/);
+      assert.match(rawMetrics, /toxiproxy_proxy_received_bytes_total\{[^}]*proxy="orders-payments"/);
 
       // Re-reading without new traffic returns identical counts (monotonic, never reset or inflated).
       const reread = await journeyEdgeBytes(state);

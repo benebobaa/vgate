@@ -65,9 +65,18 @@ export interface JourneyPlan {
   dnsIp: string;
 }
 
-/** `vgate-j-<journey>-<run id>`, lower-case and compose-safe (distinct from single-service `vgate-<svc>-<run>`). */
+/**
+ * `vgate-journey_<journey>_<runId>`, lower-case and compose-safe. Uses `_` separators that valid service slugs
+ * (`[a-z0-9-]`) cannot contain, so a journey can never collide with a service such as `j-checkout` or `journey-checkout`,
+ * and journey `a`'s orphan prefix (`vgate-journey_a_`) never matches journey `a-b`.
+ */
+export function journeyProjectPrefix(journey: string): string {
+  return `vgate-journey_${journey.toLowerCase().replace(/[^a-z0-9-]/g, '-')}_`;
+}
+
 export function journeyProjectName(journey: string, runId: string): string {
-  return `vgate-j-${journey}-${runId}`.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+  const safeRun = runId.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+  return `${journeyProjectPrefix(journey)}${safeRun}`;
 }
 
 /** Labels on every container and network of a journey run: project (reportsDir) and journey name. */
@@ -225,6 +234,27 @@ export function planJourney(input: JourneyPlanInput): JourneyPlan {
   const sharedContainerByRef = new Map<string, string>();
   const serviceMember: Record<string, string | null> = { dns: null, edge: null };
 
+  // Refuse any compose service or edge proxy name collision (e.g. member `a` dep `b-c` vs member `a-b` dep `c`).
+  const claimedServices = new Map<string, string>([
+    ['dns', 'reserved service "dns"'],
+    ['edge', 'reserved service "edge"'],
+  ]);
+  const claimedProxies = new Map<string, string>();
+  const claimService = (name: string, owner: string) => {
+    const prev = claimedServices.get(name);
+    if (prev) {
+      throw new Error(`journey ${journey.name}: compose service name "${name}" collides between ${prev} and ${owner}`);
+    }
+    claimedServices.set(name, owner);
+  };
+  const claimProxy = (name: string, owner: string) => {
+    const prev = claimedProxies.get(name);
+    if (prev) {
+      throw new Error(`journey ${journey.name}: edge proxy name "${name}" collides between ${prev} and ${owner}`);
+    }
+    claimedProxies.set(name, owner);
+  };
+
   const dependencies: DependencyUnit[] = [];
   const migByMemberDep = new Map<string, MigrateConfig>();
   for (const m of journey.members) {
@@ -236,8 +266,12 @@ export function planJourney(input: JourneyPlanInput): JourneyPlan {
   // 1. Shared dependency groups: one container per group, named after its first entry.
   for (const group of journey.shared) {
     const { composeName, decl } = mergeSharedGroup(group, byMember);
+    const groupOwner = `shared [${group.entries.map((e) => `${e.member}.${e.dependency}`).join(', ')}]`;
+    claimService(composeName, groupOwner);
+    if (decl.faults) claimProxy(composeName, `${groupOwner} fault proxy`);
     const firstRef = `${group.entries[0].member}.${group.entries[0].dependency}`;
     const migrate = migByMemberDep.get(firstRef);
+    if (migrate) claimService(`migrate-${composeName}`, `${groupOwner} migration`);
     dependencies.push({
       composeName,
       decl,
@@ -254,7 +288,11 @@ export function planJourney(input: JourneyPlanInput): JourneyPlan {
       const ref = `${member.name}.${depName}`;
       if (wiringByRef.has(ref) || sharedContainerByRef.has(ref)) continue;
       const composeName = `${member.name}-${depName}`;
+      const owner = `member "${member.name}" dependency "${depName}"`;
+      claimService(composeName, owner);
+      if (dep.faults) claimProxy(composeName, `${owner} fault proxy`);
       const migrate = migByMemberDep.get(ref);
+      if (migrate) claimService(`migrate-${composeName}`, `${owner} migration`);
       dependencies.push({
         composeName,
         decl: dep,
@@ -263,6 +301,15 @@ export function planJourney(input: JourneyPlanInput): JourneyPlan {
       });
       serviceMember[composeName] = member.name;
     }
+  }
+
+  for (const edge of journey.wiring) {
+    claimProxy(`${edge.from}-${edge.dependency}`, `wiring "${edge.from}.${edge.dependency} -> ${edge.to}"`);
+  }
+  for (const member of journey.members) {
+    const appName = `${member.name}-app`;
+    claimService(appName, `member "${member.name}" app`);
+    claimProxy(appName, `member "${member.name}" front proxy`);
   }
 
   const edges: JourneyEdgeState[] = [];
@@ -391,14 +438,15 @@ export function startupWaves(members: string[], edges: Array<{ from: string; to:
 
 /**
  * Parses Prometheus text exposition output from Toxiproxy's `/metrics` (`-proxy-metrics`) into per-proxy total bytes
- * across both directions (`upstream` + `downstream`). Uses `toxiproxy_proxy_sent_bytes_total` so bytes are counted
- * once when forwarded (summing both `received` and `sent` would double-count every byte). Every proxy in `proxyNames`
- * is present in the output (0 when no traffic flowed).
+ * across both directions (`upstream` + `downstream`). Uses `toxiproxy_proxy_received_bytes_total` rather than
+ * `sent_bytes_total`: in Toxiproxy's link.go, `read()` updates `ReceivedBytesTotal` even when a connection is cut
+ * mid-flight (`faults.down`, TCP RST), whereas `write()` only updates `SentBytesTotal` when `io.Copy` exits cleanly.
+ * Every proxy in `proxyNames` is present in the output (0 when no traffic flowed).
  */
 export function parseToxiproxyMetrics(metricsText: string, proxyNames: string[]): Record<string, number> {
   const tracked = new Set(proxyNames);
   const out: Record<string, number> = Object.fromEntries(proxyNames.map((name) => [name, 0]));
-  const sampleRe = /^toxiproxy_proxy_sent_bytes_total\{([^}]*)\}\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)/;
+  const sampleRe = /^toxiproxy_proxy_received_bytes_total\{([^}]*)\}\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)/;
   const labelRe = /([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"/g;
 
   for (const rawLine of metricsText.split('\n')) {
