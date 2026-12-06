@@ -110,7 +110,8 @@
   --crit-tone: var(--passed-line);
 }
 
-.crit--failed {
+.crit--failed,
+.crit--unbacked {
   --crit-tone: var(--failed);
 }
 

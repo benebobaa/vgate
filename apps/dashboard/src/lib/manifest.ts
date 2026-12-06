@@ -132,6 +132,11 @@ export interface ManualForm {
   changeId?: string;
   /** The manual acceptance criteria this run evidences (docs/criteria.md); left out of the manifest when empty. */
   criteria?: readonly string[];
+  /**
+   * The build tested (an image digest). Manual evidence counts for a release only on the release's own digest of the
+   * service, so a run that names criteria should name it; left out of the manifest when empty.
+   */
+  buildDigest?: string;
 }
 
 export interface BuildOptions {
@@ -174,6 +179,7 @@ export function buildManualManifest(form: ManualForm, files: ManualFile[], optio
     summary: form.summary.trim(),
     commit: { sha, ...(branch ? { branch } : {}), dirty: false },
     ...(form.changeId ? { change: { id: form.changeId } } : {}),
+    ...(form.buildDigest?.trim() ? { build: { digest: form.buildDigest.trim() } } : {}),
     ...(form.criteria && form.criteria.length > 0 ? { criteria: [...form.criteria] } : {}),
     startedAt: now,
     finishedAt: now,
@@ -198,4 +204,7 @@ export class ManifestError extends Error {
 export const MANUAL_LIMITS = { maxFiles: LIMITS.maxFiles, maxFileBytes: LIMITS.maxFileBytes } as const;
 export const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
 export const STAGE_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+/** An OCI content digest (`algorithm:encoded`, at most 256 characters): packages/schema/bundle.ts's own grammar. */
+export const BUILD_DIGEST_PATTERN = /^[a-z0-9]+(?:[+._-][a-z0-9]+)*:[a-zA-Z0-9=_-]+$/;
+export const isBuildDigest = (value: string): boolean => value.length <= 256 && BUILD_DIGEST_PATTERN.test(value);
 export const COMMIT_PATTERN = /^[0-9a-f]{7,64}$/;

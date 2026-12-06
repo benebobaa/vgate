@@ -55,7 +55,7 @@ export function leaving(
   for (const s of signOffs.filter((x) => x.decision === 'reject'))
     blocked.push(`${s.user} rejected at ${policy.name}${s.comment ? `: ${s.comment}` : ''}`);
   if (policy.requireCriteria) {
-    const rule = criteriaRule(policy.name, rec.builds, criteria?.[policy.name]);
+    const rule = criteriaRule(policy.name, rec.builds, criteria?.[policy.name], rec.commitSha);
     blocked.push(...rule.blocked);
     waiting.push(...rule.waiting);
   }

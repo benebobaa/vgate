@@ -260,7 +260,9 @@ function LadderForm({ ladder, slug, editable }: { ladder: StageLadder; slug: str
 
 export function Stages() {
   const { t } = useI18n();
-  const { slug, manage } = useProjectContext();
+  // The server checks the caller's role in the project (an instance admin who is no member may not even read the
+  // ladder), so the page does too: `manage`, which lets an instance admin manage, would show controls that only 403.
+  const { slug, role } = useProjectContext();
   const ladder = useQuery({ queryKey: keys.stages(slug), queryFn: () => api.stages(slug) });
   return (
     <div className="page page--narrow">
@@ -275,7 +277,7 @@ export function Stages() {
         <ErrorState error={ladder.error} onRetry={() => void ladder.refetch()} />
       ) : (
         <Section title={t.stages.summary(ladder.data.stages.length)}>
-          <LadderForm ladder={ladder.data} slug={slug} editable={can.manageStages(manage)} />
+          <LadderForm ladder={ladder.data} slug={slug} editable={can.manageStages(role)} />
         </Section>
       )}
     </div>

@@ -20,6 +20,7 @@ import type {
   Me,
   ReadToken,
   Release,
+  ReleaseCriteria,
   ReleasePage,
   RunDetail,
   SetupState,
@@ -37,6 +38,19 @@ import {
   SCREENSHOTS,
 } from './support/evidence.ts';
 import { agentFixture } from './support/agent-fixture.ts';
+import {
+  AUTO,
+  criteriaGate,
+  DRAFT,
+  FIXED,
+  M4_DIGEST,
+  M4_RELEASE,
+  M4_SERVICE,
+  mainBranchEnv,
+  MANUAL,
+  repoHead,
+  tamperWithCriteria,
+} from './support/criteria.ts';
 import {
   ORDERS,
   ORDERS_DIGEST,
@@ -961,9 +975,9 @@ test('ladder: the admin defines sit, uat and production in Settings, Stage ladde
 
   const ladder = await get<StageLadder>(admin, `/api/v1/projects/${SLUG}/stages`);
   expect(ladder.stages).toEqual([
-    { name: 'sit', signOff: { required: 1, roles: ['qa_lead', 'admin'] } },
-    { name: 'uat', signOff: { required: 1, roles: ['stakeholder'] } },
-    { name: 'production', signOff: { required: 2, roles: ['qa_lead', 'admin'] } },
+    { name: 'sit', requireCriteria: false, signOff: { required: 1, roles: ['qa_lead', 'admin'] } },
+    { name: 'uat', requireCriteria: false, signOff: { required: 1, roles: ['stakeholder'] } },
+    { name: 'production', requireCriteria: false, signOff: { required: 2, roles: ['qa_lead', 'admin'] } },
   ]);
   expect(ladder.updatedBy).toBe(ADMIN.name);
   await admin.reload();
@@ -1416,6 +1430,422 @@ test('release: a direct link to a release with a dotted version opens the page',
   const response = await admin.goto(`/p/${SLUG}/releases/${RELEASE}`);
   expect(response?.status()).toBe(200);
   await expect(admin.getByRole('heading', { name: RELEASE, level: 1 })).toBeVisible({ timeout: 3_000 });
+});
+
+// ------------------------------------------------------------------------------------------------ M4: acceptance criteria
+// docs/criteria.md against the real server and the real CLI: a stage that requires criteria, a gate run whose
+// criteria.json is bound by its verdict (a tampered file is refused by `vgate push`), the release's criteria view with
+// the server's reasons, a manual criterion proven by a manual run someone else approved, and the printed report.
+// Release 1.1.0 has one service so that one push is all the criteria evidence the release needs. The stage ladder
+// tests above must have run: these use its project, runner, people, read token and ladder.
+// VGATE_E2E_M4=0 skips them (a server and CLI built before M4).
+const M4 = process.env.VGATE_E2E_M4 !== '0';
+const m4Path = `/api/v1/projects/${SLUG}/releases/${M4_RELEASE}`;
+// The server counts only a gate run of the release's own commit on its digest; a run of another commit does not count.
+const noRunReason = `${M4_SERVICE} has no gate run of the release commit on ${M4_DIGEST} at sit`;
+const sitReasons = {
+  untested: `${M4_SERVICE} ${FIXED} is untested at sit`,
+  manual: `${M4_SERVICE} ${MANUAL} (manual) has no approved manual evidence at sit`,
+};
+let m4RunId = '';
+let m4ManualRunId = '';
+
+const m4Release = () => get<Release>(admin, m4Path);
+const m4Criteria = (page: Page = admin) => get<ReleaseCriteria>(page, `${m4Path}/criteria`);
+const m4Check = (to: string) =>
+  vgate(['promote', '--release', M4_RELEASE, '--to', to, '--check', '--server', state.url, '--project', SLUG], home, {
+    VGATE_READ_TOKEN: readToken,
+  });
+const gateRunIds = async () =>
+  (
+    await get<{ items: Array<{ id: string }> }>(
+      admin,
+      `/api/v1/projects/${SLUG}/runs?kind=gate&stage=sit&service=${M4_SERVICE}`,
+    )
+  ).items.map((r) => r.id);
+
+/** The real `vgate push` of a gate run on release 1.1.0's build at sit, as the CI job of a push to main. */
+function pushCriteriaGate(dir: string, sha: string) {
+  return vgate(
+    ['push', '--root', dir, '--project', SLUG, '--stage', 'sit', '--build-digest', M4_DIGEST],
+    home,
+    mainBranchEnv(sha, state.tmp),
+  );
+}
+
+const m4Open = async (page: Page) => {
+  await page.goto(`/p/${SLUG}/releases/${M4_RELEASE}`);
+  await expect(page.getByRole('heading', { name: M4_RELEASE, level: 1 })).toBeVisible();
+};
+const chipOf = (page: Page, stage: string) =>
+  page
+    .getByRole('list', { name: `Stage ladder of release ${M4_RELEASE}` })
+    .locator('.ladder__chip', { hasText: stage });
+const critSection = (page: Page) => page.locator('section#criteria');
+const critStage = (page: Page, stage: string) =>
+  critSection(page)
+    .locator('.crit-stage')
+    .filter({ has: page.getByRole('heading', { name: `Criteria at ${stage}` }) });
+const critCard = (scope: Page | ReturnType<Page['locator']>, id: string) =>
+  scope.locator('.crit').filter({ hasText: new RegExp(`${id}(?![0-9])`) });
+const headline = (page: Page, label: string) =>
+  page
+    .locator('.crit-headline .kpi')
+    .filter({ has: page.locator('.kpi__label', { hasText: new RegExp(`^${label}$`) }) });
+
+test('criteria: the admin makes sit require them in Settings, Stage ladder; a stakeholder only reads that', async () => {
+  test.skip(!M2C || !M4, 'VGATE_E2E_M2C=0 or VGATE_E2E_M4=0: a server without the stage ladder or criteria');
+  await admin.goto(`/p/${SLUG}/settings/stages`);
+  const sit = admin.locator('.stage-row').nth(0);
+  await expect(sit.getByLabel('Stage name')).toHaveValue('sit');
+  const toggle = sit.getByLabel('Require acceptance criteria');
+  await expect(toggle).not.toBeChecked();
+  await expect(admin.locator('.stage-row').nth(1).getByLabel('Require acceptance criteria')).not.toBeChecked();
+  await toggle.check();
+  await admin.getByRole('button', { name: 'Save the ladder' }).click();
+  await expect(admin.getByText('Stage ladder saved.')).toBeVisible();
+
+  // Only sit changed, and the sign-off rules next to it are as they were.
+  const ladder = await get<StageLadder>(admin, `/api/v1/projects/${SLUG}/stages`);
+  expect(ladder.stages).toMatchObject([
+    { name: 'sit', requireCriteria: true, signOff: { required: 1, roles: ['qa_lead', 'admin'] } },
+    { name: 'uat', requireCriteria: false, signOff: { required: 1, roles: ['stakeholder'] } },
+    { name: 'production', requireCriteria: false, signOff: { required: 2, roles: ['qa_lead', 'admin'] } },
+  ]);
+  await admin.reload();
+  await expect(admin.locator('.stage-row').nth(0).getByLabel('Require acceptance criteria')).toBeChecked();
+  await expectAccessible(admin);
+
+  await inEnglish(stakeholder);
+  await stakeholder.goto(`/p/${SLUG}/settings/stages`);
+  await expect(stakeholder.getByLabel('Require acceptance criteria')).toHaveCount(0);
+  await expect(stakeholder.locator('.stage-row').nth(0)).toContainText('Criteria required');
+  await expect(stakeholder.locator('.stage-row').nth(1)).toContainText('Criteria not required');
+  // The server does not trust the page: the stakeholder cannot flip it with a direct call either.
+  const refused = await send(stakeholder, 'PUT', `/api/v1/projects/${SLUG}/stages`, {
+    stages: ladder.stages.map((s) => ({ ...s, requireCriteria: false })),
+  });
+  expect(refused.status()).toBe(403);
+  expect((await get<StageLadder>(admin, `/api/v1/projects/${SLUG}/stages`)).stages[0]).toMatchObject({
+    requireCriteria: true,
+  });
+});
+
+test('criteria: the real CLI creates release 1.1.0 (one service); with no evidence its sit criteria are not met', async () => {
+  test.skip(!M2C || !M4, 'VGATE_E2E_M2C=0 or VGATE_E2E_M4=0: a server without the stage ladder or criteria');
+  const created = vgate(
+    ['release', 'create', '--version', M4_RELEASE, '--build', `${M4_SERVICE}=${M4_DIGEST}`, '--commit', repoHead()],
+    home,
+  );
+  expect(created.code, `${created.stdout}\n${created.stderr}`).toBe(0);
+
+  // Missing evidence never passes: no gate run on the digest, so the stage is not met and uat waits.
+  const view = await m4Criteria();
+  expect(view.version).toBe(M4_RELEASE);
+  expect(view.stages).toHaveLength(1);
+  expect(view.stages[0]).toMatchObject({
+    stage: 'sit',
+    required: true,
+    met: false,
+    reasons: [noRunReason],
+  });
+  expect(view.stages[0]?.services[0]).toMatchObject({ service: M4_SERVICE, runId: null, stories: [] });
+  const released = await m4Release();
+  expect(released.ladder.map((s) => [s.stage, s.state])).toEqual([
+    ['sit', 'promoted'],
+    ['uat', 'waiting'],
+    ['production', 'not-reached'],
+  ]);
+  expect(released.ladder[1]?.reasons).toContain(noRunReason);
+
+  await m4Open(admin);
+  const sit = critStage(admin, 'sit');
+  await expect(sit).toContainText('Not met');
+  await expect(sit).toContainText('Required to leave this stage');
+  await expect(sit.getByText(noRunReason)).toBeVisible();
+  await expect(sit.getByText('No completed gate run on this build at this stage.')).toBeVisible();
+});
+
+test('criteria: a tampered criteria.json is refused by the CLI; the bound one is pushed and the release shows what is missing', async () => {
+  test.skip(!M2C || !M4, 'VGATE_E2E_M2C=0 or VGATE_E2E_M4=0: a server without the stage ladder or criteria');
+  // The other things sit asks for are satisfied first, so that only criteria keep the next stage waiting: a passing
+  // decision on the build, and the QA lead's sign-off.
+  pushDecision('m4-sit-orders-pass', 'sit', M4_SERVICE, 'merge', M4_DIGEST);
+  const signed = await send(engineer, 'POST', `${m4Path}/signoffs`, {
+    stage: 'sit',
+    decision: 'approve',
+    comment: 'SIT sheet reviewed.',
+  });
+  expect(signed.ok(), await signed.text()).toBe(true);
+
+  // A gate run of another commit on the same digest (a branch build) is evidence of that commit, not of the release:
+  // however clean it is, the stage still waits for a run of the release commit.
+  const branchGate = criteriaGate(join(state.tmp, 'm4-branch'), { fixed: true, marker: 7, commit: 'b'.repeat(40) });
+  const branchPush = pushCriteriaGate(branchGate.dir, branchGate.sha);
+  expect(branchPush.code, `${branchPush.stdout}\n${branchPush.stderr}`).toBe(0);
+  const other = (await m4Criteria()).stages[0];
+  expect(other).toMatchObject({ stage: 'sit', required: true, met: false, reasons: [noRunReason] });
+  expect((await m4Release()).ladder[1]).toMatchObject({ stage: 'uat', state: 'waiting' });
+  expect((await m4Release()).ladder[1]?.reasons).toContain(noRunReason);
+  expect(checkData(m4Check('uat'))).toMatchObject({ state: 'waiting' });
+
+  // Bytes changed after the verdict bound them: the push stops, and nothing reaches the server.
+  const before = await gateRunIds();
+  const forged = criteriaGate(join(state.tmp, 'm4-forged'), { fixed: false, marker: 1 });
+  tamperWithCriteria(forged);
+  const refused = pushCriteriaGate(forged.dir, forged.sha);
+  expect(refused.code, `${refused.stdout}\n${refused.stderr}`).not.toBe(0);
+  expect(refused.json?.ok).toBe(false);
+  expect(`${refused.stdout}\n${refused.stderr}`).toMatch(/does not match verdict\.json/);
+  expect(await gateRunIds()).toEqual(before);
+  expect((await m4Criteria()).stages[0]?.services[0]?.runId).toBeNull();
+
+  // The same evidence untouched: signed, bound and pushed. The gate failed (a criterion has no passing test).
+  const gate = criteriaGate(join(state.tmp, 'm4-gate-1'), { fixed: false, marker: 2 });
+  const pushed = pushCriteriaGate(gate.dir, gate.sha);
+  expect(pushed.code, `${pushed.stdout}\n${pushed.stderr}`).toBe(0);
+  expect(pushed.json?.ok).toBe(true);
+  const after = await gateRunIds();
+  expect(after).toHaveLength(before.length + 1);
+  m4RunId = after.find((id) => !before.includes(id)) ?? '';
+
+  // The server's view of sit: not met, and it names exactly what is missing.
+  const view = (await m4Criteria()).stages[0];
+  expect(view).toMatchObject({ stage: 'sit', required: true, met: false });
+  expect(view?.reasons).toEqual([sitReasons.untested, sitReasons.manual]);
+  const svc = view?.services[0];
+  expect(svc).toMatchObject({ service: M4_SERVICE, runId: m4RunId, commitSha: gate.sha, digest: M4_DIGEST });
+  expect(svc?.summary).toEqual({ accepted: 3, passed: 1, failed: 0, untested: 1, manual: 1, draft: 1, retired: 0 });
+  const criteria = svc?.stories.flatMap((s) => s.criteria) ?? [];
+  expect(criteria.map((c) => [c.id, c.state])).toEqual([
+    [AUTO, 'passed'],
+    [FIXED, 'untested'],
+    [MANUAL, 'manual'],
+    [DRAFT, 'draft'],
+  ]);
+  expect(criteria[0]?.tests).toEqual([
+    { title: `[${AUTO}] paying a cart creates an order`, file: 'tests/checkout.spec.ts', outcome: 'passed' },
+  ]);
+  expect(criteria[2]?.manualEvidence).toEqual([]);
+
+  // The next stage waits for the criteria and for nothing else; a pipeline is told no, with the same reasons.
+  const waiting = (await m4Release()).ladder[1];
+  expect(waiting).toMatchObject({ stage: 'uat', state: 'waiting', reasons: [sitReasons.untested, sitReasons.manual] });
+  const asked = m4Check('uat');
+  expect(asked.code, `${asked.stdout}\n${asked.stderr}`).toBe(1);
+  expect(checkData(asked)).toMatchObject({ state: 'waiting', reasons: [sitReasons.untested, sitReasons.manual] });
+
+  // What a person sees on the release page.
+  await m4Open(admin);
+  const sit = critStage(admin, 'sit');
+  await expect(sit).toContainText('Not met');
+  await expect(sit.getByText(sitReasons.untested)).toBeVisible();
+  await expect(sit.getByText(sitReasons.manual)).toBeVisible();
+  await expect(sit.getByRole('link', { name: new RegExp(`^${m4RunId.slice(0, 8)}`) })).toBeVisible();
+  await expect(sit.locator('code[title^="sha256:"]')).toHaveText(M4_DIGEST.slice(7, 19));
+  await expect(critCard(sit, AUTO).locator('.crit-state')).toHaveText('Passed');
+  await expect(critCard(sit, FIXED).locator('.crit-state')).toHaveText('Untested');
+  await expect(critCard(sit, MANUAL).locator('.crit-state')).toHaveText('Manual');
+  await expect(critCard(sit, MANUAL)).toContainText('needs a physical 3-D Secure device until M8');
+  await expect(critCard(sit, MANUAL)).toContainText('No completed manual run at this stage names this criterion');
+  await expect(critCard(sit, DRAFT).locator('.crit-state')).toHaveText('Draft');
+  await expect(critCard(sit, AUTO)).toContainText(`[${AUTO}] paying a cart creates an order`);
+  await expect(critCard(sit, AUTO)).toContainText('a signed-in customer with 2 items in the cart');
+  await expect(chipOf(admin, 'uat')).toContainText('Waiting');
+  await expect(card(admin, 'uat').locator('.stage-card__reasons')).toContainText(sitReasons.untested);
+  await expect(card(admin, 'uat').locator('.stage-card__reasons')).toContainText(sitReasons.manual);
+  await expect(card(admin, 'uat').locator('.stage-card__reasons')).not.toContainText('sign-off at sit');
+  await expect(card(admin, 'uat').locator('.stage-card__reasons')).not.toContainText('decision run');
+  await expectAccessible(admin);
+
+  // The project's Criteria page, on the branch the commit was pushed from (main).
+  await admin.goto(`/p/${SLUG}/criteria`);
+  await expect(admin.getByRole('heading', { name: 'Acceptance criteria', level: 1 })).toBeVisible();
+  await expect(headline(admin, 'Accepted')).toContainText('3');
+  await expect(headline(admin, 'Proven automatically')).toContainText('1');
+  await expect(headline(admin, 'Manual share')).toContainText('33%');
+  await expect(headline(admin, 'Untested')).toContainText('1');
+  await expect(admin.getByRole('heading', { name: M4_SERVICE, level: 2 })).toBeVisible();
+  await expect(admin.getByText('CHECKOUT: Customers can pay for their cart')).toBeVisible();
+  await expect(admin.getByRole('link', { name: 'SHOP-412' })).toHaveAttribute(
+    'href',
+    'https://tracker.tokokopi.example/browse/SHOP-412',
+  );
+  await expect(critCard(admin, FIXED).locator('.crit-state')).toHaveText('Untested');
+  await expect(admin.locator('.crit__id')).toHaveText([AUTO, FIXED, MANUAL, DRAFT]);
+  await expectAccessible(admin);
+  await admin.getByLabel('State', { exact: true }).selectOption('untested');
+  await expect(admin.locator('.crit__id')).toHaveText([FIXED]);
+  await expect(headline(admin, 'Accepted')).toContainText('3');
+  await critCard(admin, FIXED)
+    .getByRole('link', { name: /Open run/ })
+    .click();
+  await expect(admin).toHaveURL(new RegExp(`/runs/${m4RunId}$`));
+});
+
+test('criteria: a second push fixes the untested criterion; a manual run on the build, approved by someone else, proves the last', async () => {
+  test.skip(!M2C || !M4, 'VGATE_E2E_M2C=0 or VGATE_E2E_M4=0: a server without the stage ladder or criteria');
+  const gate = criteriaGate(join(state.tmp, 'm4-gate-2'), { fixed: true, marker: 3 });
+  const pushed = pushCriteriaGate(gate.dir, gate.sha);
+  expect(pushed.code, `${pushed.stdout}\n${pushed.stderr}`).toBe(0);
+  const latest = (await m4Criteria()).stages[0];
+  expect(latest?.services[0]?.runId).not.toBe(m4RunId);
+  expect(latest?.services[0]?.summary).toEqual({
+    accepted: 3,
+    passed: 2,
+    failed: 0,
+    untested: 0,
+    manual: 1,
+    draft: 1,
+    retired: 0,
+  });
+  // Only the manual criterion is left.
+  expect(latest).toMatchObject({ met: false, reasons: [sitReasons.manual] });
+  expect(checkData(m4Check('uat'))).toMatchObject({ state: 'waiting', reasons: [sitReasons.manual] });
+
+  // The engineer uploads a manual result in the dashboard, naming the criterion with the picker. First without saying
+  // which build it tested: the form warns, and the run belongs to no release, so it can never prove the criterion.
+  const manualGroup = engineer.getByRole('group', { name: `Manual criteria of ${M4_SERVICE}` });
+  const fillManualForm = async (title: string) => {
+    await engineer.getByLabel('What was tested').fill(title);
+    await engineer.getByLabel(/^Service/).fill(M4_SERVICE);
+    await engineer.getByLabel(/^Stage/).fill('sit');
+    await engineer.getByLabel(/^Summary/).fill('Approved the challenge on a Pixel 6; the order was paid.');
+    await expect(manualGroup.getByText(MANUAL)).toBeVisible();
+    // Only the chosen service's manual criteria are offered: not the automated ones, not the draft.
+    await expect(manualGroup.getByText(AUTO)).toHaveCount(0);
+    await expect(manualGroup.getByText(DRAFT)).toHaveCount(0);
+    await manualGroup.getByLabel(MANUAL).check();
+  };
+  const attachAndUpload = async (seed: number) => {
+    await engineer
+      .locator('input[type=file]')
+      .setInputFiles([
+        { name: '3ds.png', mimeType: 'image/png', buffer: shopScreenshot(seed, { width: 360, height: 640 }) },
+      ]);
+    await engineer.getByRole('button', { name: 'Upload result' }).click();
+    await expect(engineer).toHaveURL(/\/runs\/[0-9a-f-]{36}$/, { timeout: 30_000 });
+    return engineer.url().split('/').pop() ?? '';
+  };
+
+  await engineer.goto(`/p/${SLUG}/upload`);
+  await expect(engineer.getByText('Give a service above to see its manual criteria.')).toBeVisible();
+  await fillManualForm('3-D Secure checkout on Android');
+  await expect(engineer.getByText(/No build digest is given/)).toBeVisible();
+  await engineer.getByLabel('Other criterion ids').fill('NOT-A-CRITERION');
+  await engineer.getByRole('button', { name: 'Upload result' }).click();
+  await expect(engineer.getByText('Not a criterion id (STORY-AC1): NOT-A-CRITERION')).toBeVisible();
+  await engineer.getByLabel('Other criterion ids').fill('');
+  const formRunId = await attachAndUpload(5);
+  const stakeholderOnlyApproves = await send(stakeholder, 'POST', `/api/v1/runs/${formRunId}/approvals`, {
+    decision: 'approve',
+  });
+  expect(stakeholderOnlyApproves.ok(), await stakeholderOnlyApproves.text()).toBe(true);
+  expect((await m4Criteria()).stages[0]?.reasons).toEqual([sitReasons.manual]);
+
+  // The same form, choosing release 1.1.0 and its service: the build digest is filled in, so the run is on the
+  // release's own build and can count once someone else approves it.
+  await engineer.goto(`/p/${SLUG}/upload`);
+  await engineer.getByLabel(/^Release/).selectOption(M4_RELEASE);
+  await fillManualForm('3-D Secure checkout on Android, release build');
+  await expect(engineer.getByLabel('Build digest')).toHaveValue(M4_DIGEST);
+  await expect(engineer.getByText(/No build digest is given/)).toHaveCount(0);
+  await expectAccessible(engineer);
+  m4ManualRunId = await attachAndUpload(6);
+  // Uploaded is not approved: the evidence is listed and does not count, and its uploader cannot approve it.
+  const pending = (await m4Criteria()).stages[0];
+  expect(pending?.reasons).toEqual([sitReasons.manual]);
+  const manual = pending?.services[0]?.stories.flatMap((s) => s.criteria).find((c) => c.id === MANUAL);
+  expect(manual?.manualEvidence).toMatchObject([{ runId: m4ManualRunId, uploadedBy: ENGINEER.name, approved: false }]);
+  const own = await send(engineer, 'POST', `/api/v1/runs/${m4ManualRunId}/approvals`, { decision: 'approve' });
+  expect(own.status()).toBe(403);
+  expect((await m4Criteria()).stages[0]?.met).toBe(false);
+  await m4Open(admin);
+  await expect(critCard(critStage(admin, 'sit'), MANUAL)).toContainText(`Uploaded by ${ENGINEER.name}`);
+  await expect(critCard(critStage(admin, 'sit'), MANUAL)).toContainText('Not approved');
+
+  // The stakeholder reads the run and approves it; now the criterion is proven and the stage is met.
+  await stakeholder.goto(`/p/${SLUG}/runs/${m4ManualRunId}`);
+  await stakeholder.getByRole('radio', { name: 'Approve' }).click();
+  await stakeholder.getByRole('button', { name: 'Approve this run' }).click();
+  await expect(stakeholder.locator('.history')).toContainText(`${STAKEHOLDER.name} approved`);
+  const met = (await m4Criteria()).stages[0];
+  expect(met).toMatchObject({ stage: 'sit', required: true, met: true, reasons: [] });
+  const proven = met?.services[0]?.stories.flatMap((s) => s.criteria).find((c) => c.id === MANUAL);
+  expect(proven?.manualEvidence).toMatchObject([
+    { runId: m4ManualRunId, uploadedBy: ENGINEER.name, approved: true, approvedBy: STAKEHOLDER.name },
+  ]);
+
+  // The next stage is eligible: its criteria reasons are gone (and nothing else was in the way).
+  const eligible = (await m4Release()).ladder[1];
+  expect(eligible).toMatchObject({ stage: 'uat', state: 'eligible', reasons: [] });
+  const passed = m4Check('uat');
+  expect(passed.code, `${passed.stdout}\n${passed.stderr}`).toBe(0);
+  expect(checkData(passed).state).toBe('eligible');
+
+  await m4Open(admin);
+  const sit = critStage(admin, 'sit');
+  await expect(sit.locator('.badge', { hasText: /^Met$/ })).toBeVisible();
+  await expect(sit).not.toContainText('Not met');
+  await expect(sit.getByText('Why not')).toHaveCount(0);
+  await expect(critCard(sit, FIXED).locator('.crit-state')).toHaveText('Passed');
+  await expect(critCard(sit, MANUAL)).toContainText(`Uploaded by ${ENGINEER.name}`);
+  await expect(critCard(sit, MANUAL)).toContainText('Approved');
+  await expect(critCard(sit, MANUAL)).toContainText(`by ${STAKEHOLDER.name}`);
+  await expect(critCard(sit, MANUAL).getByRole('link', { name: new RegExp(`${ENGINEER.name}`) })).toHaveAttribute(
+    'href',
+    `/p/${SLUG}/runs/${m4ManualRunId}`,
+  );
+  await expect(chipOf(admin, 'uat')).toContainText('Eligible');
+  await expect(card(admin, 'uat').locator('.stage-card__reasons')).toHaveCount(0);
+  await expectAccessible(admin);
+  await admin.screenshot({ path: test.info().outputPath('real-release-criteria-met.png'), fullPage: true });
+
+  // The Criteria page now shows the newest gate run: nothing untested, one manual criterion.
+  await admin.goto(`/p/${SLUG}/criteria`);
+  await expect(headline(admin, 'Proven automatically')).toContainText('2');
+  await expect(headline(admin, 'Untested')).toContainText('0');
+  await expect(critCard(admin, FIXED).locator('.crit-state')).toHaveText('Passed');
+  await expectAccessible(admin);
+});
+
+test('criteria: the print view is the acceptance report, in Bahasa Indonesia and in English', async () => {
+  test.skip(!M2C || !M4, 'VGATE_E2E_M2C=0 or VGATE_E2E_M4=0: a server without the stage ladder or criteria');
+  const sha = repoHead();
+  await m4Open(admin);
+  await critSection(admin).getByLabel('Stage').selectOption('sit');
+  await critSection(admin).getByRole('link', { name: 'Print view' }).click();
+  await expect(admin).toHaveURL(
+    new RegExp(`/releases/${M4_RELEASE.replace(/\./g, '\\.')}/criteria/print\\?stage=sit&lang=`),
+  );
+
+  await admin.goto(`/p/${SLUG}/releases/${M4_RELEASE}/criteria/print?stage=sit&lang=id`);
+  await expect(admin.getByRole('heading', { name: 'Laporan penerimaan', level: 1 })).toBeVisible();
+  const sheet = admin.locator('.paper__sheet');
+  await expect(admin.getByRole('navigation')).toHaveCount(0);
+  await expect(sheet).toContainText(M4_RELEASE);
+  await expect(sheet).toContainText(sha.slice(0, 7));
+  await expect(sheet).toContainText(M4_DIGEST);
+  await expect(admin.locator('.crit__id')).toHaveText([AUTO, FIXED, MANUAL, DRAFT]);
+  await expect(critCard(sheet, AUTO).locator('.crit-state')).toHaveText('Lulus');
+  await expect(critCard(sheet, FIXED).locator('.crit-state')).toHaveText('Lulus');
+  await expect(critCard(sheet, MANUAL).locator('.crit-state')).toHaveText('Manual');
+  await expect(critCard(sheet, DRAFT).locator('.crit-state')).toHaveText('Draf');
+  await expect(critCard(sheet, MANUAL)).toContainText(STAKEHOLDER.name);
+  await expect(sheet.getByRole('list', { name: 'Tahap' })).toContainText('sit: kriteria wajib, terpenuhi');
+  await expectAccessible(admin);
+
+  await admin.goto(`/p/${SLUG}/releases/${M4_RELEASE}/criteria/print?stage=sit&lang=en`);
+  await expect(admin.getByRole('heading', { name: 'Acceptance report', level: 1 })).toBeVisible();
+  await expect(admin.locator('.crit__id')).toHaveText([AUTO, FIXED, MANUAL, DRAFT]);
+  await expect(critCard(sheet, AUTO).locator('.crit-state')).toHaveText('Passed');
+  await expect(critCard(sheet, FIXED).locator('.crit-state')).toHaveText('Passed');
+  await expect(critCard(sheet, MANUAL).locator('.crit-state')).toHaveText('Manual');
+  await expect(critCard(sheet, DRAFT).locator('.crit-state')).toHaveText('Draft');
+  await expect(sheet.getByRole('list', { name: 'Stages' })).toContainText('sit: criteria required, met');
+  await expect(sheet).toContainText(`[${AUTO}] paying a cart creates an order`);
+  await expectAccessible(admin);
+  await admin.screenshot({ path: test.info().outputPath('real-criteria-report.png'), fullPage: true });
 });
 
 test('the server log has no errors', () => {

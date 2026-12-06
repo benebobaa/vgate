@@ -95,9 +95,15 @@ export function Headline({ totals }: { totals: ProjectCriteria['totals'] }) {
 }
 
 /** Warnings for an answer that contradicts itself: a state its tests do not back, a summary that is not the count. */
-export function Contradictions({ services }: { services: ProjectCriteria['services'] }) {
+export function Contradictions({
+  services,
+  totals,
+}: {
+  services: ProjectCriteria['services'];
+  totals?: ProjectCriteria['totals'];
+}) {
   const { t } = useI18n();
-  const found = inconsistencies(services);
+  const found = inconsistencies(services, totals);
   if (found.length === 0) return null;
   return (
     <Notice tone="failed" title={t.criteria.inconsistentTitle}>
@@ -106,7 +112,9 @@ export function Contradictions({ services }: { services: ProjectCriteria['servic
           <li key={`${f.service}-${f.id}-${i}`}>
             {f.reason === 'state'
               ? t.criteria.inconsistentState(f.service, f.id)
-              : t.criteria.inconsistentSummary(f.service)}
+              : f.reason === 'summary'
+                ? t.criteria.inconsistentSummary(f.service)
+                : t.criteria.inconsistentTotals}
           </li>
         ))}
       </ul>
@@ -121,8 +129,30 @@ export function Criteria() {
   const branch = params.get('branch')?.trim().slice(0, 255) || DEFAULT_BRANCH;
   const rawService = params.get('service')?.trim() ?? '';
   const service = SLUG_PATTERN.test(rawService) ? rawService : '';
+  // The search box keeps its own text and mirrors it into the URL: the router answers a keystroke a moment later,
+  // and a box that shows what the URL holds would lose the letters typed meanwhile. An address the box did not write
+  // itself (Back, a link) replaces the text.
+  const urlQ = params.get('q')?.slice(0, 200) ?? '';
+  const [qDraft, setQDraft] = useState(urlQ);
+  const [seenQ, setSeenQ] = useState(urlQ);
+  const [written, setWritten] = useState<ReadonlySet<string>>(new Set());
+  if (seenQ !== urlQ) {
+    setSeenQ(urlQ);
+    if (!written.has(urlQ)) {
+      setQDraft(urlQ);
+      setWritten(new Set());
+    }
+  }
   const filters = filtersFromSearch(params);
+  if (qDraft.trim()) filters.q = qDraft;
+  else delete filters.q;
   const [branchDraft, setBranchDraft] = useState(branch);
+  // The branch in the box follows the URL (Back, a sidebar link) instead of keeping what was typed before.
+  const [seenBranch, setSeenBranch] = useState(branch);
+  if (seenBranch !== branch) {
+    setSeenBranch(branch);
+    setBranchDraft(branch);
+  }
 
   const answer = useQuery({
     queryKey: keys.criteria(slug, branch, service),
@@ -137,9 +167,24 @@ export function Criteria() {
     setParams(next, { replace: true });
   };
   const setFilter = (key: keyof CriteriaFilters, value: string) => setParam(key, value);
+  const typeQ = (value: string) => {
+    setQDraft(value);
+    setWritten(new Set(written).add(value));
+    setParam('q', value);
+  };
+  // Another service has other stories: a story chosen for the old one must not keep filtering the new one unseen.
+  const changeService = (value: string) => {
+    const next = new URLSearchParams(params);
+    if (value) next.set('service', value);
+    else next.delete('service');
+    next.delete('story');
+    setParams(next, { replace: true });
+  };
   const clear = () => {
     const next = new URLSearchParams(params);
     for (const key of ['state', 'status', 'story', 'q']) next.delete(key);
+    setQDraft('');
+    setWritten(new Set());
     setParams(next, { replace: true });
   };
   const submitBranch = (event: FormEvent) => {
@@ -150,8 +195,11 @@ export function Criteria() {
   };
 
   const services = answer.data?.services ?? [];
-  const serviceNames = [...new Set([...(facets.data?.services ?? []), ...services.map((s) => s.service)])].sort();
-  const stories = storyIds(services);
+  // The chosen service and story are always options, so the boxes never say "all" while a filter is on.
+  const serviceNames = [
+    ...new Set([...(facets.data?.services ?? []), ...services.map((s) => s.service), ...(service ? [service] : [])]),
+  ].sort();
+  const stories = [...new Set([...storyIds(services), ...(filters.story ? [filters.story] : [])])].sort();
   const total = services.reduce((n, s) => n + criterionCount(s.stories), 0);
   const filtered = services.map((s) => ({ service: s, stories: filterStories(s.stories, filters) }));
   const shown = filtered.reduce((n, f) => n + criterionCount(f.stories), 0);
@@ -182,7 +230,7 @@ export function Criteria() {
           <div className="crit-filters__grid">
             <Field label={t.criteria.service}>
               {(props) => (
-                <Select {...props} value={service} onChange={(e) => setParam('service', e.target.value)}>
+                <Select {...props} value={service} onChange={(e) => changeService(e.target.value)}>
                   <option value="">{t.criteria.allServices}</option>
                   {serviceNames.map((name) => (
                     <option key={name} value={name}>
@@ -233,10 +281,10 @@ export function Criteria() {
                 <Input
                   {...props}
                   type="search"
-                  value={filters.q ?? ''}
+                  value={qDraft}
                   maxLength={200}
                   autoComplete="off"
-                  onChange={(e) => setFilter('q', e.target.value)}
+                  onChange={(e) => typeQ(e.target.value)}
                 />
               )}
             </Field>
@@ -261,7 +309,7 @@ export function Criteria() {
           <p className="visually-hidden" aria-live="polite">
             {t.criteria.count(shown)}
           </p>
-          <Contradictions services={services} />
+          <Contradictions services={services} totals={answer.data.totals} />
           {services.length === 0 ? (
             <EmptyState icon="list" title={t.criteria.empty}>
               <p>{t.criteria.emptyFor(branch)}</p>

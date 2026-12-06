@@ -48,7 +48,7 @@ function ReleaseRow({ release, slug }: { release: Release; slug: string }) {
 
 export function Releases() {
   const { t } = useI18n();
-  const { slug, manage } = useProjectContext();
+  const { slug, role } = useProjectContext();
   const releases = useInfiniteQuery({
     queryKey: keys.releases(slug),
     queryFn: ({ pageParam }) => api.releases(slug, { cursor: pageParam, limit: 50 }),
@@ -74,7 +74,7 @@ export function Releases() {
           icon="layers"
           title={t.releases.noLadder}
           action={
-            can.manageStages(manage) ? (
+            can.manageStages(role) ? (
               <Link className="btn btn--primary btn--md" to={`/p/${slug}/settings/stages`}>
                 {t.releases.noLadderLink}
               </Link>
