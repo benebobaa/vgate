@@ -12,7 +12,7 @@
  */
 import type { DependencyKind, Endpoint, KindContext } from './catalog/index.ts';
 import { kindOf } from './catalog/index.ts';
-import type { EnvironmentDecl } from './declare.ts';
+import type { AppDecl, DependencyDecl, EnvironmentDecl } from './declare.ts';
 import { migrateConfigs, migrateService, type MigrateConfig } from './migrate.ts';
 import { resolvePlaceholders, type Values } from './placeholders.ts';
 
@@ -60,6 +60,83 @@ export interface PlannedDependency {
   ctx: KindContext;
   /** Host URL or port the lifecycle uses for http/tcp health checks. */
   hostPorts: Record<string, number>;
+}
+
+export interface PlannedApp {
+  composeName: string;
+  external: Values;
+  appEnv: Record<string, string>;
+  appInside: boolean;
+  appHealthUrl: string;
+  sealed: boolean;
+}
+
+export interface DependencyUnit {
+  /** Compose service name (`db` for one service, `<member>-<dep>` or shared `<first>-<dep>` for a journey). */
+  composeName: string;
+  decl: DependencyDecl;
+  /** Edge proxy name when `decl.faults` is true; defaults to `composeName`. */
+  faultProxyName?: string;
+  /** Migration config for this container, when `migrate:` is declared. */
+  migrate?: MigrateConfig;
+}
+
+export interface PlannedUnit {
+  composeName: string;
+  dep: PlannedDependency;
+  internal: Record<string, string>;
+  external: Record<string, string>;
+}
+
+export interface WiringProxySpec {
+  /** Edge proxy name (`<consumer>-<dependency>`). */
+  name: string;
+  /** Target upstream on the sealed network (`<target>-app:<port>`). */
+  upstream: string;
+}
+
+export interface AppUnit {
+  composeName: string;
+  decl: AppDecl;
+  sealed: boolean;
+  appImage?: string;
+  publishKey: string;
+  /** Explicit front proxy name on the edge (`<member>-app` for journeys); defaults to `pub-<publishKey>`. */
+  frontProxyName?: string;
+  dependsOn: string[];
+  internal: Values;
+  external: Values;
+  envWhere: string;
+}
+
+export interface MultiPlanInput {
+  project: string;
+  subnet: string;
+  envDir: string;
+  hostPort: (key: string) => number;
+  labels?: Record<string, string>;
+  /** Pass `-proxy-metrics` to Toxiproxy so `/metrics` exposes per-proxy byte counters. */
+  proxyMetrics?: boolean;
+  dependencies: DependencyUnit[];
+  buildApps: (ctx: {
+    edgeApi: string;
+    units: Map<string, PlannedUnit>;
+    addWiringProxy: (spec: WiringProxySpec) => number;
+  }) => AppUnit[];
+}
+
+export interface MultiPlan {
+  project: string;
+  compose: Record<string, unknown>;
+  edgeConfig: Array<{ name: string; listen: string; upstream: string; enabled: boolean }>;
+  corefile: string;
+  published: Array<{ key: string; hostPort: number; edgePort: number; upstream: string }>;
+  edgeApi: string;
+  apps: PlannedApp[];
+  dependencies: PlannedDependency[];
+  dnsIp: string;
+  sealed: boolean;
+  migrations: PlannedMigration[];
 }
 
 export interface Plan {
@@ -136,36 +213,44 @@ export const COREFILE = `# Every name not answered inside the environment is log
 }
 `;
 
-export function plan(input: PlanInput): Plan {
-  const { decl, service, runId } = input;
-  const project = projectName(service, runId);
+/** Plans a sealed environment with one or many apps and shared/private/wired dependencies on one network, dns and edge. */
+export function planEnvironment(input: MultiPlanInput): MultiPlan {
+  const { project } = input;
   const dnsIp = dnsAddress(input.subnet);
   const edgeNet = edgeAddress(input.subnet);
-  const edgeConfig: Plan['edgeConfig'] = [];
-  const published: Plan['published'] = [];
+  const edgeConfig: MultiPlan['edgeConfig'] = [];
+  const published: MultiPlan['published'] = [];
   let nextPublished = 20000;
   let nextFault = 30000;
 
-  const publish = (key: string, upstream: string): number => {
+  const publish = (key: string, upstream: string, proxyName?: string): number => {
     const edgePort = nextPublished++;
     const hostPort = input.hostPort(key);
     if (!Number.isInteger(hostPort) || hostPort < 1024 || hostPort > 65535)
       throw new Error(`environment: host port for ${key} must be chosen per run (1024-65535), got ${hostPort}`);
-    edgeConfig.push({ name: `pub-${key.replace(/\./g, '-')}`, listen: `0.0.0.0:${edgePort}`, upstream, enabled: true });
+    edgeConfig.push({
+      name: proxyName ?? `pub-${key.replace(/\./g, '-')}`,
+      listen: `0.0.0.0:${edgePort}`,
+      upstream,
+      enabled: true,
+    });
     published.push({ key, hostPort, edgePort, upstream });
     return hostPort;
   };
 
   const apiHostPort = input.hostPort('edge.api');
+  if (!Number.isInteger(apiHostPort) || apiHostPort < 1024 || apiHostPort > 65535)
+    throw new Error(`environment: host port for edge.api must be chosen per run (1024-65535), got ${apiHostPort}`);
   published.push({ key: 'edge.api', hostPort: apiHostPort, edgePort: EDGE_API, upstream: 'edge API' });
+  const edgeApi = `http://${LOOPBACK}:${apiHostPort}`;
 
-  const internal: Values = {};
-  const external: Values = { edge: { api: `http://${LOOPBACK}:${apiHostPort}` } };
   const dependencies: PlannedDependency[] = [];
+  const units = new Map<string, PlannedUnit>();
   const services: Record<string, Record<string, unknown>> = {};
   const labelled = input.labels && Object.keys(input.labels).length > 0 ? { labels: input.labels } : {};
 
-  for (const [name, dep] of Object.entries(decl.dependencies)) {
+  for (const unit of input.dependencies) {
+    const { composeName: name, decl: dep } = unit;
     const kind = kindOf(dep.kind);
     if (!kind) throw new Error(`environment.dependencies.${name}: unknown kind ${dep.kind}`);
     const portNames = Object.keys(kind.ports);
@@ -178,19 +263,27 @@ export function plan(input: PlanInput): Plan {
     }
     const externalEndpoint: Endpoint = { host: LOOPBACK, ports: hostPorts };
     let internalEndpoint: Endpoint = { host: name, ports: { ...kind.ports } };
+    const faultProxy = unit.faultProxyName ?? name;
     if (dep.faults) {
       // The app reaches a faulted dependency through the edge, on a proxy named after it. Every port keeps its
       // container number except the first, which becomes the edge's proxy port: kinds that tell clients where to
       // reconnect (Kafka's advertised listener) read ctx.internal, so they advertise the proxy too.
       const first = portNames[0];
       const edgePort = nextFault++;
-      edgeConfig.push({ name, listen: `0.0.0.0:${edgePort}`, upstream: `${name}:${kind.ports[first]}`, enabled: true });
+      edgeConfig.push({
+        name: faultProxy,
+        listen: `0.0.0.0:${edgePort}`,
+        upstream: `${name}:${kind.ports[first]}`,
+        enabled: true,
+      });
       internalEndpoint = { host: 'edge', ports: { ...kind.ports, [first]: edgePort } };
     }
     const ctx: KindContext = { name, options: dep.options, external: externalEndpoint, internal: internalEndpoint };
-    internal[name] = kind.exports(internalEndpoint, ctx);
-    external[name] = { ...kind.exports(externalEndpoint, ctx), ...(dep.faults ? { proxy: name } : {}) };
-    dependencies.push({ name, kind, ctx, hostPorts });
+    const internalExports = kind.exports(internalEndpoint, ctx);
+    const externalExports = { ...kind.exports(externalEndpoint, ctx), ...(dep.faults ? { proxy: faultProxy } : {}) };
+    const plannedDep: PlannedDependency = { name, kind, ctx, hostPorts };
+    dependencies.push(plannedDep);
+    units.set(name, { composeName: name, dep: plannedDep, internal: internalExports, external: externalExports });
 
     const mounts = kind.mounts?.(ctx) ?? {};
     services[name] = {
@@ -210,66 +303,87 @@ export function plan(input: PlanInput): Plan {
   // `migrate:` on a dependency: a tool service on the sealed network, with the dependency's own image by default (a
   // database image has its client), started only by `compose run` before the seed (lifecycle.ts).
   const migrations: PlannedMigration[] = [];
-  for (const config of migrateConfigs(decl, input.projectRoot ?? '/')) {
-    const dep = dependencies.find((d) => d.name === config.dependency);
-    if (!dep) continue;
-    const service = migrateServiceName(config.dependency);
+  for (const unit of input.dependencies) {
+    if (!unit.migrate) continue;
+    const plannedUnit = units.get(unit.composeName);
+    if (!plannedUnit) continue;
+    const service = migrateServiceName(unit.composeName);
     services[service] = {
       ...migrateService(
-        config,
-        decl.dependencies[config.dependency].image ?? dep.kind.defaultImage,
-        dep.kind.exports(dep.ctx.internal, dep.ctx),
+        unit.migrate,
+        unit.decl.image ?? plannedUnit.dep.kind.defaultImage,
+        plannedUnit.dep.kind.exports(plannedUnit.dep.ctx.internal, plannedUnit.dep.ctx),
         dnsIp,
       ),
       ...labelled,
     };
-    migrations.push({ dependency: config.dependency, service, config });
+    migrations.push({ dependency: unit.composeName, service, config: unit.migrate });
   }
 
-  const appInside = decl.app.command === undefined;
-  let appUrl: string;
-  let appPort: string;
-  if (appInside) {
-    const hostPort = publish('app', `app:${decl.app.port}`);
-    appUrl = `http://${LOOPBACK}:${hostPort}`;
-    appPort = String(hostPort);
-  } else {
-    // A host command listens on its own port, outside the environment; it reaches dependencies through the edge.
-    appUrl = `http://${LOOPBACK}:${decl.app.port}`;
-    appPort = String(decl.app.port);
-  }
-  external.app = { url: appUrl, port: appPort };
+  const addWiringProxy = (spec: WiringProxySpec): number => {
+    const edgePort = nextFault++;
+    edgeConfig.push({ name: spec.name, listen: `0.0.0.0:${edgePort}`, upstream: spec.upstream, enabled: true });
+    return edgePort;
+  };
 
-  // Inside, the app sees the dependencies by name; a host app sees them as the tests do.
-  const appValues = appInside ? internal : external;
-  const appEnv = Object.fromEntries(
-    Object.entries(decl.app.env).map(([key, value]) => [
-      key,
-      resolvePlaceholders(value, appValues, `environment.app.env.${key}`),
-    ]),
-  );
+  const appUnits = input.buildApps({ edgeApi, units, addWiringProxy });
+  const apps: PlannedApp[] = [];
 
-  if (appInside) {
-    services.app = {
-      ...(decl.app.build
-        ? {
-            build: {
-              context: decl.app.build.context,
-              ...(decl.app.build.dockerfile ? { dockerfile: decl.app.build.dockerfile } : {}),
-              ...(decl.app.build.target ? { target: decl.app.build.target } : {}),
-              // The built image carries the run's labels too: a sweep finds it after a crash, even untagged.
-              ...labelled,
-            },
-            ...(input.appImage ? { image: input.appImage } : {}),
-          }
-        : { image: decl.app.image }),
-      environment: appEnv,
-      networks: ['sealed'],
-      dns: [dnsIp],
-      dns_search: NO_SEARCH,
-      depends_on: Object.keys(decl.dependencies),
-      ...labelled,
-    };
+  for (const appUnit of appUnits) {
+    const { decl } = appUnit;
+    const appInside = decl.command === undefined;
+    let appUrl: string;
+    let appPort: string;
+    if (appInside) {
+      const hostPort = publish(appUnit.publishKey, `${appUnit.composeName}:${decl.port}`, appUnit.frontProxyName);
+      appUrl = `http://${LOOPBACK}:${hostPort}`;
+      appPort = String(hostPort);
+    } else {
+      // A host command listens on its own port, outside the environment; it reaches dependencies through the edge.
+      appUrl = `http://${LOOPBACK}:${decl.port}`;
+      appPort = String(decl.port);
+    }
+    const external: Values = { ...appUnit.external, app: { url: appUrl, port: appPort } };
+    // Inside, the app sees the dependencies by name; a host app sees them as the tests do.
+    const appValues = appInside ? appUnit.internal : external;
+    const appEnv = Object.fromEntries(
+      Object.entries(decl.env).map(([key, value]) => [
+        key,
+        resolvePlaceholders(value, appValues, `${appUnit.envWhere}.${key}`),
+      ]),
+    );
+
+    if (appInside) {
+      services[appUnit.composeName] = {
+        ...(decl.build
+          ? {
+              build: {
+                context: decl.build.context,
+                ...(decl.build.dockerfile ? { dockerfile: decl.build.dockerfile } : {}),
+                ...(decl.build.target ? { target: decl.build.target } : {}),
+                // The built image carries the run's labels too: a sweep finds it after a crash, even untagged.
+                ...labelled,
+              },
+              ...(appUnit.appImage ? { image: appUnit.appImage } : {}),
+            }
+          : { image: decl.image }),
+        environment: appEnv,
+        networks: ['sealed'],
+        dns: [dnsIp],
+        dns_search: NO_SEARCH,
+        depends_on: appUnit.dependsOn,
+        ...labelled,
+      };
+    }
+
+    apps.push({
+      composeName: appUnit.composeName,
+      external,
+      appEnv,
+      appInside,
+      appHealthUrl: `${appUrl}${decl.health}`,
+      sealed: appUnit.sealed && appInside,
+    });
   }
 
   services.dns = {
@@ -282,7 +396,7 @@ export function plan(input: PlanInput): Plan {
   services.edge = {
     image: EDGE_IMAGE,
     // The API on the edge network's address only: the tests reach it through the published port, the app cannot.
-    command: [`-host=${edgeNet.ip}`, '-config=/config/edge.json'],
+    command: [`-host=${edgeNet.ip}`, '-config=/config/edge.json', ...(input.proxyMetrics ? ['-proxy-metrics'] : [])],
     volumes: [`${input.envDir}/edge.json:/config/edge.json:ro`],
     networks: { sealed: {}, edge: { ipv4_address: edgeNet.ip } },
     ports: published.map((p) => `${LOOPBACK}:${p.hostPort}:${p.edgePort}`),
@@ -305,13 +419,70 @@ export function plan(input: PlanInput): Plan {
     edgeConfig,
     corefile: COREFILE,
     published,
-    external,
-    appEnv,
-    appInside,
-    appHealthUrl: `${appUrl}${decl.app.health}`,
+    edgeApi,
+    apps,
     dependencies,
     dnsIp,
-    sealed: decl.sealed && appInside,
+    sealed: apps.every((a) => a.sealed),
     migrations,
+  };
+}
+
+export function plan(input: PlanInput): Plan {
+  const { decl, service, runId } = input;
+  const project = projectName(service, runId);
+  const migByDep = new Map(migrateConfigs(decl, input.projectRoot ?? '/').map((m) => [m.dependency, m]));
+  const dependencies: DependencyUnit[] = Object.entries(decl.dependencies).map(([name, dep]) => ({
+    composeName: name,
+    decl: dep,
+    faultProxyName: dep.faults ? name : undefined,
+    migrate: migByDep.get(name),
+  }));
+
+  const multi = planEnvironment({
+    project,
+    subnet: input.subnet,
+    envDir: input.envDir,
+    hostPort: input.hostPort,
+    labels: input.labels,
+    dependencies,
+    buildApps: ({ edgeApi, units }) => {
+      const internal: Values = {};
+      const external: Values = { edge: { api: edgeApi } };
+      for (const [name, unit] of units) {
+        internal[name] = unit.internal;
+        external[name] = unit.external;
+      }
+      return [
+        {
+          composeName: 'app',
+          decl: decl.app,
+          sealed: decl.sealed,
+          appImage: input.appImage,
+          publishKey: 'app',
+          dependsOn: Object.keys(decl.dependencies),
+          internal,
+          external,
+          envWhere: 'environment.app.env',
+        },
+      ];
+    },
+  });
+
+  const app = multi.apps[0];
+  return {
+    project: multi.project,
+    compose: multi.compose,
+    edgeConfig: multi.edgeConfig,
+    corefile: multi.corefile,
+    published: multi.published,
+    external: app.external,
+    appEnv: app.appEnv,
+    appInside: app.appInside,
+    appHealthUrl: app.appHealthUrl,
+    dependencies: multi.dependencies,
+    dnsIp: multi.dnsIp,
+    sealed: multi.sealed,
+    migrations: multi.migrations,
   };
 }
