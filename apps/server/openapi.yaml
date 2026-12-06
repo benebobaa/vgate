@@ -54,6 +54,7 @@ tags:
   - name: stages
   - name: releases
   - name: ci
+  - name: criteria
   - name: health
 
 paths:
@@ -1380,6 +1381,50 @@ paths:
             description: not eligible,
             content: { application/json: { schema: { $ref: '#/components/schemas/PromotionRefusal' } } },
           }
+  /projects/{slug}/criteria:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      tags: [criteria]
+      summary: Each service's acceptance criteria (docs/criteria.md) from its newest completed gate run on a branch
+      description: |
+        For every service (or the one named), the `criteria.json` of the newest completed gate run whose commit branch
+        is `branch` (default `main`). A service whose newest gate run carries no criteria is listed with `runId` set
+        and `stories` empty; a service with no gate run on the branch is not listed. States are the CLI's, never
+        recomputed. Members and read tokens.
+      parameters:
+        - { name: branch, in: query, schema: { type: string, minLength: 1, maxLength: 255 } }
+        - { name: service, in: query, schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,62}$' } }
+      responses:
+        '200':
+          {
+            description: the criteria,
+            content: { application/json: { schema: { $ref: '#/components/schemas/ProjectCriteria' } } },
+          }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/releases/{version}/criteria:
+    parameters: [{ $ref: '#/components/parameters/Slug' }, { $ref: '#/components/parameters/ReleaseVersion' }]
+    get:
+      tags: [criteria]
+      summary: A release's acceptance criteria per stage, from the gate runs on its digests and the approved manual evidence
+      description: |
+        For each requested stage (`stage`, or every stage the release has reached) and each service of the release:
+        the newest completed gate run at that stage whose `build.digest` is the release's digest for the service, its
+        criteria, and for every `manual` criterion the completed manual runs at that stage on that digest that name it,
+        with whether one of them is approved (latest approval `approve` by someone other than the uploader, no current
+        rejection). `met` is the `requireCriteria` rule (docs/criteria.md) whether or not the stage requires it.
+        Members and read tokens.
+      parameters:
+        - { name: stage, in: query, schema: { $ref: '#/components/schemas/StageName' } }
+      responses:
+        '200':
+          {
+            description: the release's criteria,
+            content: { application/json: { schema: { $ref: '#/components/schemas/ReleaseCriteria' } } },
+          }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /projects/{slug}/ci-identities:
     parameters: [{ $ref: '#/components/parameters/Slug' }]
     get:
@@ -1766,6 +1811,14 @@ components:
           }
         change: { $ref: '#/components/schemas/ChangeRef' }
         cost: { $ref: '#/components/schemas/Cost' }
+        criteria:
+          {
+            type: array,
+            maxItems: 200,
+            uniqueItems: true,
+            items: { $ref: '#/components/schemas/CriterionId' },
+            description: 'kind manual only (400 otherwise): the manual criteria this run evidences (docs/criteria.md)',
+          }
         startedAt: { type: string, format: date-time }
         finishedAt: { type: string, format: date-time }
         vgateVersion: { type: string }
@@ -2552,6 +2605,105 @@ components:
               neutral: { type: integer }
               manual: { type: integer }
     StageName: { type: string, pattern: '^[a-z0-9][a-z0-9_-]{0,31}$' }
+    CriterionId: { type: string, pattern: '^[A-Z][A-Z0-9]*(-[A-Z0-9]+)*-AC[1-9][0-9]{0,3}$' }
+    StoryId: { type: string, pattern: '^[A-Z][A-Z0-9]*(-[A-Z0-9]+)*$' }
+    CriterionState: { type: string, enum: [passed, failed, untested, manual, draft, retired] }
+    CriteriaSummary:
+      type: object
+      required: [accepted, passed, failed, untested, manual, draft, retired]
+      properties:
+        accepted: { type: integer, minimum: 0 }
+        passed: { type: integer, minimum: 0 }
+        failed: { type: integer, minimum: 0 }
+        untested: { type: integer, minimum: 0 }
+        manual: { type: integer, minimum: 0 }
+        draft: { type: integer, minimum: 0 }
+        retired: { type: integer, minimum: 0 }
+    CriterionTest:
+      type: object
+      required: [title, outcome]
+      properties:
+        title: { type: string }
+        file: { type: [string, 'null'] }
+        outcome: { type: string, enum: [passed, failed, skipped] }
+    ManualEvidence:
+      type: object
+      required: [runId, uploadedBy, approved, at]
+      properties:
+        runId: { type: string, format: uuid }
+        uploadedBy: { type: string, description: the uploader's name }
+        approved: { type: boolean, description: 'latest approval approve, by someone else, no current rejection' }
+        approvedBy: { type: [string, 'null'] }
+        at: { type: string, format: date-time }
+    Criterion:
+      type: object
+      required: [id, status, verifiedBy, given, when, then, state, tests]
+      properties:
+        id: { $ref: '#/components/schemas/CriterionId' }
+        status: { type: string, enum: [draft, accepted, retired] }
+        verifiedBy: { type: string, enum: [auto, manual] }
+        reason: { type: [string, 'null'] }
+        given: { type: string }
+        when: { type: string }
+        then: { type: string }
+        priority: { type: [string, 'null'], enum: [high, medium, low, null] }
+        state: { $ref: '#/components/schemas/CriterionState' }
+        tests: { type: array, items: { $ref: '#/components/schemas/CriterionTest' } }
+        manualEvidence:
+          {
+            type: array,
+            items: { $ref: '#/components/schemas/ManualEvidence' },
+            description: release view only, manual criteria only,
+          }
+    CriteriaStory:
+      type: object
+      required: [story, title, criteria]
+      properties:
+        story: { $ref: '#/components/schemas/StoryId' }
+        title: { type: string }
+        ticket: { type: [string, 'null'] }
+        url: { type: [string, 'null'] }
+        file: { type: [string, 'null'] }
+        criteria: { type: array, items: { $ref: '#/components/schemas/Criterion' } }
+    ServiceCriteria:
+      type: object
+      required: [service, runId, commitSha, at, summary, stories, unknown]
+      properties:
+        service: { type: string }
+        runId: { type: [string, 'null'], format: uuid, description: null when no gate run qualifies (release view) }
+        commitSha: { type: [string, 'null'] }
+        digest: { oneOf: [{ $ref: '#/components/schemas/BuildDigest' }, { type: 'null' }] }
+        at: { type: [string, 'null'], format: date-time }
+        summary: { $ref: '#/components/schemas/CriteriaSummary' }
+        stories: { type: array, items: { $ref: '#/components/schemas/CriteriaStory' } }
+        unknown:
+          {
+            type: array,
+            items: { type: object, required: [id, test], properties: { id: { type: string }, test: { type: string } } },
+            description: ids carried by tests that no criteria file declares,
+          }
+    ProjectCriteria:
+      type: object
+      required: [branch, services, totals]
+      properties:
+        branch: { type: string }
+        services: { type: array, items: { $ref: '#/components/schemas/ServiceCriteria' } }
+        totals: { $ref: '#/components/schemas/CriteriaSummary' }
+    StageCriteria:
+      type: object
+      required: [stage, required, met, services, reasons]
+      properties:
+        stage: { $ref: '#/components/schemas/StageName' }
+        required: { type: boolean, description: the stage's requireCriteria }
+        met: { type: boolean }
+        services: { type: array, items: { $ref: '#/components/schemas/ServiceCriteria' } }
+        reasons: { type: array, items: { type: string }, description: why `met` is false }
+    ReleaseCriteria:
+      type: object
+      required: [version, stages]
+      properties:
+        version: { type: string }
+        stages: { type: array, items: { $ref: '#/components/schemas/StageCriteria' } }
     SignOffRole: { type: string, enum: [stakeholder, qa_lead, admin] }
     SignOffPolicy:
       type: object
@@ -2568,10 +2720,15 @@ components:
           }
     Stage:
       type: object
-      required: [name, signOff]
+      required: [name, signOff, requireCriteria]
       properties:
         name: { $ref: '#/components/schemas/StageName' }
         signOff: { $ref: '#/components/schemas/SignOffPolicy' }
+        requireCriteria:
+          {
+            type: boolean,
+            description: 'leaving this stage needs every accepted criterion proven here (docs/criteria.md)',
+          }
     StageInput:
       type: object
       required: [name]
@@ -2579,6 +2736,7 @@ components:
       properties:
         name: { $ref: '#/components/schemas/StageName' }
         signOff: { $ref: '#/components/schemas/SignOffPolicy' }
+        requireCriteria: { type: boolean, default: false }
     StageLadderInput:
       type: object
       required: [stages]
