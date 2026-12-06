@@ -488,10 +488,7 @@ paths:
           { description: a job, content: { application/json: { schema: { $ref: '#/components/schemas/ClaimedJob' } } } }
         '204':
           {
-            description: nothing to do (or stopped,
-            disabled,
-            over the daily cap with in-flight reservations,
-            or excluded by separation of powers),
+            description: "nothing to do (or stopped, disabled, over the daily cap with in-flight reservations, or excluded by separation of powers)",
           }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
@@ -534,10 +531,7 @@ paths:
                   continue:
                     {
                       type: boolean,
-                      description: false once the job's dollar or time budget or the day's cap is spent,
-                      or the job may not go on (cancelled,
-                      lease expired,
-                      agent work disabled or stopped),
+                      description: "false once the job's dollar or time budget or the day's cap is spent, or the job may not go on (cancelled, lease expired, agent work disabled or stopped)",
                     }
                   reason: { type: string }
                   leaseSeconds: { type: integer }
@@ -1080,8 +1074,7 @@ paths:
                   {
                     type: [string, 'null'],
                     pattern: '^(pr-[1-9][0-9]{0,9}|mr-[1-9][0-9]{0,9}|branch-[a-z0-9][a-z0-9-]{0,80}-[0-9a-f]{8})$',
-                    description: the change that introduced it,
-                    when known,
+                    description: "the change that introduced it, when known",
                   }
       responses:
         '200':
@@ -2198,8 +2191,7 @@ components:
               {
                 type: array,
                 items: { $ref: '#/components/schemas/RunSummary' },
-                description: every run of the change,
-                oldest first,
+                description: "every run of the change, oldest first",
               }
             incidents: { type: array, items: { $ref: '#/components/schemas/Incident' } }
             head:
@@ -2232,11 +2224,10 @@ components:
                         {
                           type: [string, 'null'],
                           format: uuid,
-                          description: the group's latest decision on the head,
-                          when there is one,
+                          description: "the group's latest decision on the head, when there is one",
                         }
                       reason:
-                        { type: string, description: one plain sentence, e.g. "rejected by Rina; sign off the new run" }
+                        { type: string, description: "one plain sentence, e.g. \"rejected by Rina; sign off the new run\"" }
                 acknowledgeable:
                   {
                     type: boolean,
@@ -2279,7 +2270,7 @@ components:
           required: [totalUsd, perAcceptedChangeUsd, measuredChanges]
           description: 'KPI 5: compute and token cost per accepted change'
           properties:
-            totalUsd: { type: number, description: summed costUsd of the window's changes, whatever their state }
+            totalUsd: { type: number, description: "summed costUsd of the window's changes, whatever their state" }
             perAcceptedChangeUsd: { type: [number, 'null'], description: over accepted changes that reported a cost }
             measuredChanges: { type: integer, description: changes with at least one run reporting cost.usd }
         weekly:
@@ -2309,8 +2300,7 @@ components:
           {
             type: string,
             pattern: '^(pr-[1-9][0-9]{0,9}|mr-[1-9][0-9]{0,9}|branch-[a-z0-9][a-z0-9-]{0,80}-[0-9a-f]{8})$',
-            description: the change that introduced it,
-            when known,
+            description: "the change that introduced it, when known",
           }
         service: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,62}$' }
     Incident:
@@ -2403,8 +2393,7 @@ components:
           {
             type: string,
             maxLength: 2000,
-            description: what to look at hardest,
-            written by a person (untrusted data for the agent),
+            description: "what to look at hardest, written by a person (untrusted data for the agent)",
           }
     ReproduceBugInput:
       type: object
@@ -2496,9 +2485,7 @@ components:
         error:
           {
             type: [string, 'null'],
-            description: why it failed or was stopped (a lease expired,
-            the budget ran out,
-            cancelled),
+            description: "why it failed or was stopped (a lease expired, the budget ran out, cancelled)",
           }
     JobPage:
       type: object
@@ -2534,7 +2521,7 @@ components:
           required: [leaseSeconds, repo]
           properties:
             leaseSeconds: { type: integer }
-            repo: { type: [string, 'null'], description: the project's repository URL, for the runner's checkout }
+            repo: { type: [string, 'null'], description: "the project's repository URL, for the runner's checkout" }
     AgentPolicyInput:
       type: object
       required: [enabled, dailyUsdCap, defaults]
@@ -2578,7 +2565,7 @@ components:
                 neutral: { type: integer },
               },
           }
-        manualShare: { type: number, description: share of runs that are manual, 0-1 }
+        manualShare: { type: number, description: "share of runs that are manual, 0-1" }
         passRate: { type: [number, 'null'], description: passed / (passed + failed + attention) }
         signOff:
           {
@@ -2790,8 +2777,7 @@ components:
             minItems: 1,
             maxItems: 100,
             items: { $ref: '#/components/schemas/BuildRef' },
-            description: one per service,
-            services unique,
+            description: "one per service, services unique",
           }
     Actor:
       type: object
@@ -2867,8 +2853,7 @@ components:
           {
             type: array,
             items: { $ref: '#/components/schemas/ReleaseStageStatus' },
-            description: one entry per stage of the ladder as it is now,
-            in order,
+            description: "one entry per stage of the ladder as it is now, in order",
           }
     ReleasePage:
       type: object
@@ -2919,15 +2904,14 @@ components:
       description: matched exactly; an omitted claim is not checked
       properties:
         repository:
-          { type: string, minLength: 1, maxLength: 200, description: GitHub `repository`, GitLab `project_path` }
+          { type: string, minLength: 1, maxLength: 200, description: "GitHub `repository`, GitLab `project_path`" }
         ref: { type: string, minLength: 1, maxLength: 255, description: '`ref`' }
         workflowRef:
           {
             type: string,
             minLength: 1,
             maxLength: 400,
-            description: GitHub `job_workflow_ref`,
-            GitLab `ci_config_ref_uri`,
+            description: "GitHub `job_workflow_ref`, GitLab `ci_config_ref_uri`",
           }
         environment: { type: string, minLength: 1, maxLength: 100, description: '`environment`' }
     CiIdentityInput:
@@ -2980,7 +2964,7 @@ components:
         project: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,62}$' }
         idToken: { type: string, minLength: 1, maxLength: 16384, description: the CI job's OIDC ID token (a JWT) }
         publicKey:
-          { type: string, maxLength: 200, description: base64 DER SPKI of a fresh Ed25519 key, as runner enrolment }
+          { type: string, maxLength: 200, description: "base64 DER SPKI of a fresh Ed25519 key, as runner enrolment" }
     TokenExchangeResult:
       type: object
       required: [runnerId, keyId, expiresAt, identity, pushStages, canCreateReleases, canPromote]
@@ -2990,8 +2974,7 @@ components:
           {
             type: string,
             pattern: '^ed25519:[0-9a-f]{32}$',
-            description: sent as X-Vgate-Runner and as the evidence envelope's keyId on signed requests,
-            as for an enrolled runner,
+            description: "sent as X-Vgate-Runner and as the evidence envelope's keyId on signed requests, as for an enrolled runner",
           }
         expiresAt: { type: string, format: date-time }
         identity:

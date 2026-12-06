@@ -1060,7 +1060,7 @@ export interface paths {
                         "application/json": components["schemas"]["ClaimedJob"];
                     };
                 };
-                /** @description nothing to do (or stopped */
+                /** @description nothing to do (or stopped, disabled, over the daily cap with in-flight reservations, or excluded by separation of powers) */
                 204: {
                     headers: {
                         [name: string]: unknown;
@@ -1123,7 +1123,7 @@ export interface paths {
                     };
                     content: {
                         "application/json": {
-                            /** @description false once the job's dollar or time budget or the day's cap is spent */
+                            /** @description false once the job's dollar or time budget or the day's cap is spent, or the job may not go on (cancelled, lease expired, agent work disabled or stopped) */
                             continue: boolean;
                             reason?: string;
                             leaseSeconds: number;
@@ -2334,7 +2334,7 @@ export interface paths {
                         status?: "open" | "resolved";
                         /** @description the test that guards it now, e.g. [INC-3] ... */
                         regressionTest?: string | null;
-                        /** @description the change that introduced it */
+                        /** @description the change that introduced it, when known */
                         changeId?: string | null;
                     };
                 };
@@ -3990,7 +3990,7 @@ export interface components {
             nextCursor: string | null;
         };
         ChangeDetail: components["schemas"]["ChangeSummary"] & {
-            /** @description every run of the change */
+            /** @description every run of the change, oldest first */
             timeline: components["schemas"]["RunSummary"][];
             incidents?: components["schemas"]["Incident"][];
             /** @description the change's current head and how each expected decision group stands on it (the shared rule of decisions.ts); null when the change has no decision yet */
@@ -4011,10 +4011,10 @@ export interface components {
                     state: "clear" | "waiting" | "blocked" | "missing";
                     /**
                      * Format: uuid
-                     * @description the group's latest decision on the head
+                     * @description the group's latest decision on the head, when there is one
                      */
                     runId?: string | null;
-                    /** @description one plain sentence */
+                    /** @description one plain sentence, e.g. "rejected by Rina; sign off the new run" */
                     reason?: string;
                 }[];
                 /** @description true when only missing groups block and the head's latest decision can take an acknowledgeMissing approval */
@@ -4044,7 +4044,7 @@ export interface components {
             escapedDefects: number;
             /** @description KPI 5: compute and token cost per accepted change */
             cost: {
-                /** @description summed costUsd of the window's changes */
+                /** @description summed costUsd of the window's changes, whatever their state */
                 totalUsd: number;
                 /** @description over accepted changes that reported a cost */
                 perAcceptedChangeUsd: number | null;
@@ -4078,7 +4078,7 @@ export interface components {
              * @description http(s) only: the ticket or postmortem
              */
             link?: string;
-            /** @description the change that introduced it */
+            /** @description the change that introduced it, when known */
             changeId?: string;
             service?: string;
         };
@@ -4152,7 +4152,7 @@ export interface components {
             headSha: string;
             /** @description the merge base to compare against (must differ from headSha, else 400); the runner computes it when absent */
             baseSha?: string;
-            /** @description what to look at hardest */
+            /** @description what to look at hardest, written by a person (untrusted data for the agent) */
             focus?: string;
         };
         ReproduceBugInput: {
@@ -4224,7 +4224,7 @@ export interface components {
             leaseUntil?: string | null;
             spentUsd?: number | null;
             result?: components["schemas"]["JobResult"] | null;
-            /** @description why it failed or was stopped (a lease expired */
+            /** @description why it failed or was stopped (a lease expired, the budget ran out, cancelled) */
             error?: string | null;
         };
         JobPage: {
@@ -4247,7 +4247,7 @@ export interface components {
         };
         ClaimedJob: components["schemas"]["Job"] & {
             leaseSeconds: number;
-            /** @description the project's repository URL */
+            /** @description the project's repository URL, for the runner's checkout */
             repo: string | null;
         };
         AgentPolicyInput: {
@@ -4279,7 +4279,7 @@ export interface components {
                 attention: number;
                 neutral: number;
             };
-            /** @description share of runs that are manual */
+            /** @description share of runs that are manual, 0-1 */
             manualShare: number;
             /** @description passed / (passed + failed + attention) */
             passRate: number | null;
@@ -4434,7 +4434,7 @@ export interface components {
             version: components["schemas"]["ReleaseVersionString"];
             commitSha: string;
             changeId?: string;
-            /** @description one per service */
+            /** @description one per service, services unique */
             builds: components["schemas"]["BuildRef"][];
         };
         Actor: {
@@ -4498,7 +4498,7 @@ export interface components {
             /** Format: date-time */
             createdAt: string;
             createdBy: components["schemas"]["Actor"];
-            /** @description one entry per stage of the ladder as it is now */
+            /** @description one entry per stage of the ladder as it is now, in order */
             ladder: components["schemas"]["ReleaseStageStatus"][];
         };
         ReleasePage: {
@@ -4533,11 +4533,11 @@ export interface components {
         };
         /** @description matched exactly; an omitted claim is not checked */
         CiClaims: {
-            /** @description GitHub `repository` */
+            /** @description GitHub `repository`, GitLab `project_path` */
             repository: string;
             /** @description `ref` */
             ref?: string;
-            /** @description GitHub `job_workflow_ref` */
+            /** @description GitHub `job_workflow_ref`, GitLab `ci_config_ref_uri` */
             workflowRef?: string;
             /** @description `environment` */
             environment?: string;
@@ -4578,7 +4578,7 @@ export interface components {
             project: string;
             /** @description the CI job's OIDC ID token (a JWT) */
             idToken: string;
-            /** @description base64 DER SPKI of a fresh Ed25519 key */
+            /** @description base64 DER SPKI of a fresh Ed25519 key, as runner enrolment */
             publicKey: string;
         };
         TokenExchangeResult: {
@@ -4587,7 +4587,7 @@ export interface components {
              * @description the ephemeral runner's id
              */
             runnerId: string;
-            /** @description sent as X-Vgate-Runner and as the evidence envelope's keyId on signed requests */
+            /** @description sent as X-Vgate-Runner and as the evidence envelope's keyId on signed requests, as for an enrolled runner */
             keyId: string;
             /** Format: date-time */
             expiresAt: string;
