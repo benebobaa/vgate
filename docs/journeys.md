@@ -59,6 +59,7 @@ members:
   ledger: { service: ledger }
   fraud: # a service outside this project: pinned by digest, its environment declared here
     image: registry.example/fraud@sha256:4f0c…
+    spec: contracts/fraud.openapi.yaml # optional: its contract, for the wiring check
     port: 8080
     health: /health
     env: { FRAUD_DB_URL: '{db.url}' }
@@ -134,8 +135,10 @@ Steps:
    member's own `spec` using the guard's contract rules (`cli/guard.ts` `contractRule`), with the consumer's copy as
    the base. An operation, a documented response or a response property the consumer's copy expects but the provider
    no longer serves, or a request field the provider newly requires, fails the step and names the edge. Every
-   shared topic's schema is compared the same way: a field the consumer's schema requires and the producer's schema no
-   longer has fails the step. An external member without a contract makes its edges `unknown`, which fails strict.
+   topic a shared broker carries is compared across all the members that declare a schema for it (their
+   `topics.<topic>.schema` in `service.yaml`): a property that any copy requires must exist, with the same type, in
+   every other copy, or the step fails and names the topic and the members. An external member without a contract
+   (`spec:` on its entry in `journey.yaml`) makes its edges `unknown`, which fails strict.
 3. **test**: the journey's tests (local: every test; a shared environment: every test not tagged `@sealed`).
 4. **coverage**: every wiring edge carried traffic during the run (the edge's per-proxy byte counters; an edge that
    carried nothing is `UNEXERCISED` and fails), every member was called, the journey's criteria are judged like a
