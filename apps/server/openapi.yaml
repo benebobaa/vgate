@@ -2653,7 +2653,7 @@ components:
           {
             type: array,
             items: { $ref: '#/components/schemas/ManualEvidence' },
-            description: release view only, manual criteria only,
+            description: 'release view only, manual criteria only',
           }
     CriteriaStory:
       type: object

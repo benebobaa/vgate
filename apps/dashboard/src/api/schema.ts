@@ -4344,7 +4344,7 @@ export interface components {
             priority?: "high" | "medium" | "low" | null;
             state: components["schemas"]["CriterionState"];
             tests: components["schemas"]["CriterionTest"][];
-            /** @description release view only */
+            /** @description release view only, manual criteria only */
             manualEvidence?: components["schemas"]["ManualEvidence"][];
         };
         CriteriaStory: {
