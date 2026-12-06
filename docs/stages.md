@@ -28,14 +28,23 @@ release v1.4.0 (commit c0ffee…, orders sha256:aa…, payments sha256:bb…)
    - at `S[k-1]`, every service of the release is clear by the shared decision rule (`apps/server/src/decisions.ts`).
      Its decision runs on the release's digests are grouped by service. Any failure blocks, anything pending waits, a
      rejection holds, and an agent's proven regression holds (`docs/agents.md`);
-   - `S[k-1]`'s sign-off policy is met.
+   - `S[k-1]`'s sign-off policy is met;
+   - if `S[k-1]` sets `requireCriteria: true`, every accepted criterion of every service of the release is proven at
+     `S[k-1]` ([criteria.md](criteria.md)).
 
    The first stage needs no promotion: a release is on `S[0]` from the moment it is created. Its evidence there is what
    gets it to `S[1]`.
 
-4. **Sign-off policy per stage.** Each stage sets these fields:
-   - `required` (0 to 5): the number of distinct people who must approve the release at that stage;
-   - `roles`: who may sign off there (`stakeholder`, `qa_lead`, `admin`; at least one role when `required` > 0).
+4. **Stage policy (`signOff` and `requireCriteria`).** Each stage sets:
+   - `signOff.required` (0 to 5): the number of distinct people who must approve the release at that stage;
+   - `signOff.roles`: who may sign off there (`stakeholder`, `qa_lead`, `admin`; at least one role when `required` > 0);
+   - `requireCriteria` (boolean, default `false`): when `true`, leaving this stage also requires, for every service of
+     the release, that the newest completed `gate` run at this stage on the service's release digest carries
+     `criteria.json` with every accepted criterion `passed` or `manual`, and that every `manual` criterion has a
+     completed manual run at this stage on that digest naming it whose latest approval is `approve` by someone other
+     than its uploader with no current rejection (`apps/server/src/criteria.ts`, [criteria.md](criteria.md)). Missing
+     gate runs, missing `criteria.json`, `untested` criteria, or unapproved manual criteria keep the next stage
+     `waiting`; a `failed` criterion makes it `blocked`.
 
    Each person's latest sign-off counts. A current rejection by anyone allowed blocks until that person approves again.
    A person counts once, whatever their role. A sign-off is recorded against the release at a stage, and a rejection
@@ -66,7 +75,7 @@ release v1.4.0 (commit c0ffee…, orders sha256:aa…, payments sha256:bb…)
 PUT /api/v1/projects/{slug}/stages
 { "stages": [
     { "name": "sit",        "signOff": { "required": 1, "roles": ["qa_lead", "admin"] } },
-    { "name": "uat",        "signOff": { "required": 1, "roles": ["stakeholder"] } },
+    { "name": "uat",        "signOff": { "required": 1, "roles": ["stakeholder"] }, "requireCriteria": true },
     { "name": "production", "signOff": { "required": 2, "roles": ["qa_lead", "admin"] } } ] }
 ```
 
@@ -74,7 +83,7 @@ PUT /api/v1/projects/{slug}/stages
   builds, so its runs never carry a release's digest. Put `pr` on a ladder only if the pipeline builds the release
   image before merging.
 - 1 to 10 stages, unique names (the bundle `stage` pattern `^[a-z0-9][a-z0-9_-]{0,31}$`), in ladder order. `signOff`
-  defaults to `{ required: 0, roles: [] }`.
+  defaults to `{ required: 0, roles: [] }` and `requireCriteria` defaults to `false`.
 - A project with no ladder has none: release endpoints answer 409 ("this project has no stage ladder").
 - The ladder can change while releases are on it. Eligibility is always computed against the ladder as it is now, and
   a release is on a stage only when every stage before it was promoted on its own, in order: the first stage from
@@ -115,8 +124,9 @@ The states mean:
 
 - `promoted`: the release is on this stage. `S[0]` is always promoted, at creation.
 - `eligible`: the release may be promoted to this stage now.
-- `blocked`: something failed, or someone rejected it at the previous stage.
-- `waiting`: decisions or sign-offs at the previous stage are still missing.
+- `blocked`: something failed (a decision, a regression, or a failed accepted criterion when `requireCriteria` is on),
+  or someone rejected it at the previous stage.
+- `waiting`: decisions, sign-offs, or required acceptance criteria evidence at the previous stage are still missing.
 - `not-reached`: the stage before this one is not `promoted`.
 
 `services` and `signOffs` always describe _this_ stage's own evidence: what it takes to leave the stage.

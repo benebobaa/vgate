@@ -11,6 +11,7 @@ import { authRoutes } from './routes/auth.ts';
 import { bundleRoutes } from './routes/bundles.ts';
 import { changeRoutes } from './routes/changes.ts';
 import { ciRoutes } from './routes/ci.ts';
+import { criteriaRoutes } from './routes/criteria.ts';
 import { notificationRoutes } from './routes/notifications.ts';
 import { projectRoutes } from './routes/projects.ts';
 import { runRoutes } from './routes/runs.ts';
@@ -114,6 +115,7 @@ export function createApp(deps: Deps): Hono<AppEnv> {
   changeRoutes(api, deps);
   agentRoutes(api, deps);
   stageRoutes(api, deps);
+  criteriaRoutes(api, deps);
   ciRoutes(api, deps);
   api.all('*', (c) => c.json({ error: 'not_found', message: 'No such endpoint.' }, 404));
   app.route('/api/v1', api);
