@@ -214,11 +214,18 @@ export function parseTestcases(xml: string): ParsedTestcase[] {
   return nodes.map((el) => {
     const hasFailure = el.children.some((c) => c.tag === 'failure' || c.tag === 'error');
     const hasSkipped = el.children.some((c) => c.tag === 'skipped');
+    const props = el.children
+      .filter((c) => c.tag === 'properties')
+      .flatMap((p) => p.children.filter((c) => c.tag === 'property'));
+    // Playwright emits no <failure> when a test marked test.fail() or registered in known-failures.yaml fails as
+    // expected; it marks the testcase with a `fail` or `known-failure` property instead. Such a test did not pass.
+    const expectedFail = props.some((p) => p.attrs.name === 'fail' || p.attrs.name === ANNOTATION);
+    const isFixme = props.some((p) => p.attrs.name === 'fixme');
     return {
       file: el.attrs.classname ?? '',
       title: el.attrs.name ?? '',
-      // Pessimistic if both appear: failure/error beats skipped.
-      result: hasFailure ? 'fail' : hasSkipped ? 'skipped' : 'pass',
+      // Pessimistic if both appear: failure/error/expected-fail beats skipped.
+      result: hasFailure || expectedFail ? 'fail' : hasSkipped || isFixme ? 'skipped' : 'pass',
     };
   });
 }

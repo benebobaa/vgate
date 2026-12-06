@@ -47,7 +47,8 @@ skipped, cancelled or never configured is missing evidence, and missing evidence
 Evidence is also bound to what it judged: a verdict or guard report names the commit and the uncommitted state it ran
 on, and one from another commit (an earlier push, another branch) or from a tree edited after it ran counts as
 missing. A verdict from outside git falls back to the hashes of the contract, plan and `service.yaml` it was computed
-against, and the decision says so.
+against, and the decision says so. When a service declares acceptance criteria ([criteria.md](criteria.md)),
+`verdict.json` also binds `reports/coverage/criteria.json` by its SHA-256 and summary (`criteria: { sha256, summary }`).
 
 It writes `reports/decision.json` (for machines and audits) and `reports/decision.md`: the pull request comment, one
 per pull request, updated in place on every push. The comment states the decision, the reasons, each service's gate

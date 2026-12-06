@@ -19,6 +19,7 @@ import { after, before, beforeEach, describe, it } from 'node:test';
 import { readProject } from '../framework/project.ts';
 import { signEvidence } from '../packages/verification/signing.ts';
 import { changeIdOf, type BundleManifest } from '../packages/schema/bundle.ts';
+import { CRITERIA_SCHEMA, type CriteriaDocument } from '../packages/schema/criteria.ts';
 import { startFakeServer, type FakeServer } from './fake-vgate-server.ts';
 import { EXIT, UsageError } from './output.ts';
 import {
@@ -1440,5 +1441,290 @@ describe("push: only this run's screenshots, from JUnit that cannot take the evi
     } finally {
       chmodSync(join(reports, 'junit', 'locked.xml'), 0o644);
     }
+  });
+});
+
+describe('push: acceptance criteria binding (vgate.criteria/1)', () => {
+  function criteriaDoc(overrides: Partial<CriteriaDocument> = {}): CriteriaDocument {
+    return {
+      schema: CRITERIA_SCHEMA,
+      service: 'example-orders',
+      commit: COMMIT,
+      startedAt: '2026-11-29T10:00:00.000Z',
+      summary: { accepted: 1, passed: 1, failed: 0, untested: 0, manual: 0, draft: 0, retired: 0 },
+      stories: [
+        {
+          story: 'ORDERS',
+          title: 'Create orders',
+          ticket: 'ORD-100',
+          url: null,
+          file: 'services/example-orders/criteria/ORDERS.yaml',
+          criteria: [
+            {
+              id: 'ORDERS-AC1',
+              status: 'accepted',
+              verifiedBy: 'auto',
+              reason: null,
+              given: 'a clerk',
+              when: 'submits POST /orders',
+              then: 'order created',
+              priority: 'high',
+              state: 'passed',
+              tests: [{ title: '[ORDERS-AC1] creates order', file: 'orders.spec.ts', outcome: 'passed' }],
+            },
+          ],
+        },
+      ],
+      unknown: [],
+      ...overrides,
+    };
+  }
+
+  function gateOnlyFixture(
+    doc: CriteriaDocument | undefined,
+    binding?: { sha256: string; summary: CriteriaDocument['summary'] } | null,
+  ) {
+    const root = tmp('vgate-push-criteria-');
+    writeFileSync(join(root, 'vgate.yaml'), 'version: 0.3.0\nservicesDir: services\n');
+    const reports = join(root, 'reports');
+    mkdirSync(join(reports, 'coverage'), { recursive: true });
+    let criteriaBytes: Buffer | undefined;
+    if (doc !== undefined) {
+      criteriaBytes = Buffer.from(`${JSON.stringify(doc, null, 2)}\n`, 'utf8');
+      writeFileSync(join(reports, 'coverage', 'criteria.json'), criteriaBytes);
+    }
+    const v: Record<string, unknown> = verdict('pass');
+    if (binding !== undefined) {
+      v.criteria = binding;
+    } else if (criteriaBytes && doc) {
+      v.criteria = { sha256: sha(criteriaBytes), summary: doc.summary };
+    }
+    writeFileSync(join(reports, 'verdict.json'), `${JSON.stringify(v, null, 2)}\n`);
+    writeFileSync(join(reports, 'coverage', 'coverage.md'), '# Coverage\n');
+    return { root, reports, project: readProject(root), criteriaBytes };
+  }
+
+  it('attaches coverage/criteria.json as a second document (vgate.criteria/1) when bound and valid', async () => {
+    const doc = criteriaDoc();
+    const { project, criteriaBytes } = gateOnlyFixture(doc);
+    const configDir = await enrolled();
+    const result = await push(project, { dryRun: false, configDir, env: GITHUB_PR, retry: FAST });
+    assert.equal(result.exitCode, EXIT.ok, `${result.summary}\n${(result.text ?? []).join('\n')}`);
+    const [bundle] = bundlesOf(result.data);
+    const m = manifestOf(bundle.id);
+    assert.equal(server.bundles.get(bundle.id)!.state, 'complete');
+    assert.equal(m.documents.length, 2);
+    assert.deepEqual(m.documents[1], {
+      path: 'coverage/criteria.json',
+      sha256: sha(criteriaBytes!),
+      size: criteriaBytes!.length,
+      mediaType: 'application/json',
+      schema: CRITERIA_SCHEMA,
+    });
+    // Must not also appear in artifacts.
+    assert.equal(
+      m.artifacts.some((a) => a.path === 'coverage/criteria.json'),
+      false,
+    );
+    assert.deepEqual(server.blobs.get(m.documents[1].sha256), criteriaBytes);
+  });
+
+  it('never attaches a criteria.json lying around when verdict.json has no criteria binding', async () => {
+    const doc = criteriaDoc();
+    const { project } = gateOnlyFixture(doc, undefined);
+    // Overwrite verdict.json without criteria binding, leaving coverage/criteria.json on disk.
+    writeFileSync(join(project.reportsDir, 'verdict.json'), `${JSON.stringify(verdict('pass'), null, 2)}\n`);
+    const configDir = await enrolled();
+    const result = await push(project, { dryRun: false, configDir, env: GITHUB_PR, retry: FAST });
+    assert.equal(result.exitCode, EXIT.ok, result.summary);
+    const [bundle] = bundlesOf(result.data);
+    const m = manifestOf(bundle.id);
+    assert.equal(m.documents.length, 1);
+    assert.equal(m.documents[0].path, 'verdict.json');
+    assert.equal(
+      m.artifacts.some((a) => a.path === 'coverage/criteria.json'),
+      false,
+      'stray criteria.json must never be attached as an artifact either',
+    );
+  });
+
+  it('refuses push (exit 1, sends nothing) when criteria.json is missing, stale, forged, or mismatched', async () => {
+    const configDir = await enrolled();
+    const doc = criteriaDoc();
+
+    const forged = structuredClone(doc);
+    forged.stories[0].criteria[0].tests = []; // claims passed with no tests!
+    const forgedBytes = Buffer.from(`${JSON.stringify(forged, null, 2)}\n`, 'utf8');
+
+    const cases: Array<[string, () => ReturnType<typeof gateOnlyFixture>, RegExp]> = [
+      ['missing file', () => gateOnlyFixture(undefined, { sha256: 'a'.repeat(64), summary: doc.summary }), /missing/],
+      [
+        'stale / hash mismatch',
+        () => gateOnlyFixture(doc, { sha256: 'b'.repeat(64), summary: doc.summary }),
+        /does not match verdict\.json/,
+      ],
+      [
+        'forged state (fails validateCriteriaDocument even with matching sha256)',
+        () => gateOnlyFixture(forged, { sha256: sha(forgedBytes), summary: forged.summary }),
+        /not valid.*not what its status and tests imply/,
+      ],
+      [
+        'summary mismatch vs verdict.json',
+        () => {
+          const bytes = Buffer.from(`${JSON.stringify(doc, null, 2)}\n`, 'utf8');
+          return gateOnlyFixture(doc, {
+            sha256: sha(bytes),
+            summary: { ...doc.summary, passed: 0, untested: 1 },
+          });
+        },
+        /summary does not match verdict\.json/,
+      ],
+      [
+        'service mismatch vs manifest',
+        () => gateOnlyFixture(criteriaDoc({ service: 'other-service' })),
+        /for service other-service, not example-orders/,
+      ],
+      ['commit mismatch vs manifest', () => gateOnlyFixture(criteriaDoc({ commit: '0'.repeat(40) })), /for commit 0+/],
+    ];
+
+    for (const [label, make, pattern] of cases) {
+      const beforeCalls = server.log.length;
+      const { project } = make();
+      // Pass --job and --cost-usd too to prove revalidation preserves binding problems.
+      const result = await push(project, {
+        dryRun: false,
+        configDir,
+        env: GITHUB_PR,
+        retry: FAST,
+        job: '11111111-1111-4111-8111-111111111111',
+        cost: { usd: '0.10' },
+      });
+      assert.equal(result.exitCode, EXIT.failed, label);
+      assert.equal(server.log.length, beforeCalls, `${label}: nothing must be sent to the server`);
+      const [bundle] = bundlesOf(result.data);
+      assert.match(bundle.error ?? '', pattern, label);
+    }
+  });
+
+  it('fake server enforces the same 422 criteria rules (non-gate, hash, summary, service, commit, missing doc)', async () => {
+    const configDir = await enrolled();
+    const creds = loadCredentials({ configDir, env: {} })!.credentials;
+
+    const sendRaw = async (
+      kind: BundleManifest['kind'],
+      docs: Array<{ path: string; schema: string; body: Buffer }>,
+      overrides: Partial<BundleManifest> = {},
+    ) => {
+      const manifest: BundleManifest = {
+        schema: 'vgate.bundle/1',
+        id: bundleId('example-shop', 'pr', kind, sha(docs[0].body) + Math.random()),
+        project: 'example-shop',
+        service: 'example-orders',
+        stage: 'pr',
+        kind,
+        title: `${kind} example-orders`,
+        outcome: 'passed',
+        verdict: kind === 'guard' ? 'auto' : 'pass',
+        summary: 'ok',
+        commit: { sha: COMMIT, dirty: false },
+        startedAt: '2026-11-29T10:00:00.000Z',
+        finishedAt: '2026-11-29T10:00:01.000Z',
+        vgateVersion: 'dev',
+        documents: docs.map((d) => ({
+          path: d.path,
+          sha256: sha(d.body),
+          size: d.body.length,
+          mediaType: 'application/json',
+          schema: d.schema,
+        })),
+        artifacts: [],
+        ...overrides,
+      };
+      const env = signEvidence(manifest, { algorithm: 'ed25519', key: creds.privateKeyPem, keyId: creds.keyId });
+      const body = Buffer.from(JSON.stringify(env), 'utf8');
+      const post = await httpRequest(`${server.url}/api/v1/bundles`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...signedRequestHeaders('POST', '/api/v1/bundles', creds, new Date(), sha(body)),
+        },
+        body,
+      });
+      if (post.status !== 200 && post.status !== 201) return post;
+      for (const d of docs) {
+        const put = await httpRequest(`${server.url}/api/v1/bundles/${manifest.id}/blobs/${sha(d.body)}`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/octet-stream', 'content-length': String(d.body.length) },
+          body: d.body,
+        });
+        assert.equal(put.status, 204);
+      }
+      return httpRequest(`${server.url}/api/v1/bundles/${manifest.id}/complete`, { method: 'POST' });
+    };
+
+    const goodCriteria = Buffer.from(JSON.stringify(criteriaDoc()), 'utf8');
+    const goodSummary = criteriaDoc().summary;
+
+    // 1. Non-gate bundle carrying vgate.criteria/1 -> 422
+    const guardDoc = Buffer.from(
+      JSON.stringify({ schema: 'vgate.guard/1', decision: 'auto', service: 'example-orders' }),
+    );
+    const nonGate = await sendRaw('guard', [
+      { path: 'guard.json', schema: 'vgate.guard/1', body: guardDoc },
+      { path: 'coverage/criteria.json', schema: CRITERIA_SCHEMA, body: goodCriteria },
+    ]);
+    assert.equal(nonGate.status, 422);
+
+    // 2. Hash mismatch vs verdict.json -> 422
+    const wrongHashVerdict = Buffer.from(
+      JSON.stringify({ ...verdict('pass'), criteria: { sha256: 'f'.repeat(64), summary: goodSummary } }),
+    );
+    const badHash = await sendRaw('gate', [
+      { path: 'verdict.json', schema: 'vgate.verdict/1', body: wrongHashVerdict },
+      { path: 'coverage/criteria.json', schema: CRITERIA_SCHEMA, body: goodCriteria },
+    ]);
+    assert.equal(badHash.status, 422);
+
+    // 3. Summary mismatch vs verdict.json -> 422
+    const wrongSummaryVerdict = Buffer.from(
+      JSON.stringify({
+        ...verdict('pass'),
+        criteria: { sha256: sha(goodCriteria), summary: { ...goodSummary, passed: 0, untested: 1 } },
+      }),
+    );
+    const badSummary = await sendRaw('gate', [
+      { path: 'verdict.json', schema: 'vgate.verdict/1', body: wrongSummaryVerdict },
+      { path: 'coverage/criteria.json', schema: CRITERIA_SCHEMA, body: goodCriteria },
+    ]);
+    assert.equal(badSummary.status, 422);
+
+    // 4. Service mismatch vs manifest -> 422
+    const otherSvcCriteria = Buffer.from(JSON.stringify(criteriaDoc({ service: 'other' })), 'utf8');
+    const otherSvcVerdict = Buffer.from(
+      JSON.stringify({ ...verdict('pass'), criteria: { sha256: sha(otherSvcCriteria), summary: goodSummary } }),
+    );
+    const badSvc = await sendRaw('gate', [
+      { path: 'verdict.json', schema: 'vgate.verdict/1', body: otherSvcVerdict },
+      { path: 'coverage/criteria.json', schema: CRITERIA_SCHEMA, body: otherSvcCriteria },
+    ]);
+    assert.equal(badSvc.status, 422);
+
+    // 5. Commit mismatch vs manifest -> 422
+    const otherCommitCriteria = Buffer.from(JSON.stringify(criteriaDoc({ commit: '0'.repeat(40) })), 'utf8');
+    const otherCommitVerdict = Buffer.from(
+      JSON.stringify({ ...verdict('pass'), criteria: { sha256: sha(otherCommitCriteria), summary: goodSummary } }),
+    );
+    const badCommit = await sendRaw('gate', [
+      { path: 'verdict.json', schema: 'vgate.verdict/1', body: otherCommitVerdict },
+      { path: 'coverage/criteria.json', schema: CRITERIA_SCHEMA, body: otherCommitCriteria },
+    ]);
+    assert.equal(badCommit.status, 422);
+
+    // 6. Verdict binds criteria.json, but bundle omits it -> 422
+    const boundVerdict = Buffer.from(
+      JSON.stringify({ ...verdict('pass'), criteria: { sha256: sha(goodCriteria), summary: goodSummary } }),
+    );
+    const missingDoc = await sendRaw('gate', [{ path: 'verdict.json', schema: 'vgate.verdict/1', body: boundVerdict }]);
+    assert.equal(missingDoc.status, 422);
   });
 });

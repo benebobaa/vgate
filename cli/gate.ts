@@ -6,14 +6,32 @@
 import { mobileRanEverything } from '../framework/mobile/facts.ts';
 import type { MobileFacts } from '../framework/mobile/types.ts';
 import { createHash } from 'node:crypto';
-import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import {
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { join, relative, sep } from 'node:path';
 import { loadService, type ServiceConfig } from '../framework/config.ts';
+import { CRITERIA_DIR, judgeCriteria, readCriteria, type RunTest } from '../framework/criteria.ts';
 import type { ProjectConfig } from '../framework/project.ts';
 import { checkRegistry, describeEntry, loadRegistry, registryPath, today } from '../framework/known-failures.ts';
+import {
+  CRITERIA_SCHEMA,
+  validateCriteriaDocument,
+  type CriteriaBinding,
+  type CriteriaDocument,
+  type CriteriaSummary,
+  type TestOutcome,
+} from '../packages/schema/criteria.ts';
 import { treeState, type TreeState } from './commit.ts';
 import { stackUp } from './doctor.ts';
-import { mergeSummaries, parseJunit, testcaseNames, type TestSummary } from './junit.ts';
+import { mergeSummaries, parseJunit, parseTestcases, testcaseNames, type TestSummary } from './junit.ts';
 import { CLI, EXIT, UsageError, tail, type Result } from './output.ts';
 import { prepare, stepEnv, withoutJudgeSecrets, type Runtime } from './runtime.ts';
 import { mobileCoverageStep, mobileKit, mobilePreflight, mobileTestStep, type MobileHooks } from './mobile.ts';
@@ -58,6 +76,10 @@ export interface CoverageSummary {
   unguarded?: string[];
   /** A UI service's committed visual baselines no test compares (framework/ui/baselines.ts), relative to the service. */
   uncomparedBaselines?: string[];
+  /** Acceptance criteria judgement failures (untested, failed, unknown ids). */
+  criteriaFailures?: string[];
+  /** Invalid acceptance criteria files (parse/validation problems). */
+  criteriaProblems?: string[];
 }
 
 /** The known-failures registry as this run saw it. Present when the service has one. */
@@ -92,6 +114,8 @@ export interface Verdict {
   tests?: TestSummary;
   registry?: RegistrySummary;
   coverage?: CoverageSummary;
+  /** Acceptance criteria binding (`reports/coverage/criteria.json`), present when criteria.json was written in this run. */
+  criteria?: CriteriaBinding;
   /**
    * Where the service ran (named `sandbox` because `environment` is the service.yaml environment's name): `declared` (a sealed environment of its own, docs/environments.md) or `script` (its
    * stack.sh). `outbound` lists every name a container of the environment tried to reach outside it; in a sealed
@@ -260,6 +284,11 @@ interface CoverageFile {
   untested?: string[];
   incidents?: Array<{ state: string; detail: string }>;
   uncomparedBaselines?: string[];
+  criteria?: {
+    summary?: CriteriaSummary;
+    failures?: string[];
+    problems?: string[];
+  };
 }
 
 function readCoverage(reports: string, service: string, since: number): CoverageSummary | undefined {
@@ -283,7 +312,110 @@ function readCoverage(reports: string, service: string, since: number): Coverage
       .filter((i) => i.state === 'no-scenario' || i.state === 'no-test')
       .map((i) => i.detail),
     uncomparedBaselines: report.uncomparedBaselines ?? [],
+    ...(report.criteria
+      ? {
+          criteriaFailures: report.criteria.failures ?? [],
+          criteriaProblems: report.criteria.problems ?? [],
+        }
+      : {}),
   };
+}
+
+/**
+ * Reads `reports/coverage/criteria.json` written in this run and returns its SHA-256 and summary binding for
+ * `verdict.json`. Returns undefined if missing, older than `since`, for another service, or invalid.
+ */
+export function readCriteriaBinding(reports: string, service: string, since: number): CriteriaBinding | undefined {
+  const file = join(reports, 'coverage', 'criteria.json');
+  if (!fresh(file, since)) return undefined;
+  let bytes: Buffer;
+  let doc: CriteriaDocument;
+  try {
+    bytes = readFileSync(file);
+    doc = JSON.parse(bytes.toString('utf8')) as CriteriaDocument;
+  } catch {
+    return undefined;
+  }
+  if (doc.service !== service) return undefined;
+  if (validateCriteriaDocument(doc).length > 0) return undefined;
+  return {
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    summary: doc.summary,
+  };
+}
+
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const OUTCOME_MAP: Record<'pass' | 'fail' | 'skipped', TestOutcome> = {
+  pass: 'passed',
+  fail: 'failed',
+  skipped: 'skipped',
+};
+
+/** Evaluates acceptance criteria for a mobile service's coverage step using this run's Maestro JUnit reports. */
+function evaluateMobileCriteria(
+  root: string,
+  svc: ServiceConfig,
+  reports: string,
+  commitSha: string | null,
+  startedAt: Date,
+  testsRan: boolean,
+  write: (line: string) => void,
+): { failed: boolean } {
+  const outDir = join(reports, 'coverage');
+  const criteriaFile = join(outDir, 'criteria.json');
+  rmSync(criteriaFile, { force: true });
+  if (!existsSync(join(svc.dir, CRITERIA_DIR))) return { failed: false };
+  const criteriaFiles = readCriteria(svc.dir);
+  const junitDir = join(reports, 'junit');
+  const startedMs = startedAt.getTime();
+  const junitFiles =
+    testsRan && existsSync(junitDir)
+      ? readdirSync(junitDir)
+          .filter((name) => /^maestro-.*\.xml$/.test(name))
+          .sort()
+          .map((name) => join(junitDir, name))
+          .filter((file) => fresh(file, startedMs))
+      : [];
+  const runTests: RunTest[] = junitFiles.flatMap((file) =>
+    parseTestcases(readFileSync(file, 'utf8')).map((tc) => ({
+      title: tc.title.replace(CONTROL_CHARS, ' ').slice(0, 500),
+      file: tc.file ? tc.file.replace(CONTROL_CHARS, ' ').slice(0, 512) : null,
+      outcome: OUTCOME_MAP[tc.result],
+    })),
+  );
+  const fileBase = relative(root, svc.dir).split(sep).join('/');
+  const judgement = judgeCriteria(criteriaFiles.stories, runTests, fileBase);
+  if (criteriaFiles.problems.length === 0) {
+    const doc: CriteriaDocument = {
+      schema: CRITERIA_SCHEMA,
+      service: svc.name,
+      commit: commitSha,
+      startedAt: startedAt.toISOString(),
+      summary: judgement.summary,
+      stories: judgement.stories,
+      unknown: judgement.unknown,
+    };
+    const docProblems = validateCriteriaDocument(doc);
+    if (docProblems.length > 0) {
+      throw new Error(`Invalid vgate.criteria/1 document produced by mobile coverage:\n  ${docProblems.join('\n  ')}`);
+    }
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(criteriaFile, `${JSON.stringify(doc, null, 2)}\n`);
+  }
+  const covFile = join(outDir, 'coverage.json');
+  if (existsSync(covFile)) {
+    const existing = JSON.parse(readFileSync(covFile, 'utf8')) as Record<string, unknown>;
+    existing.criteria = {
+      summary: judgement.summary,
+      failures: judgement.failures,
+      problems: criteriaFiles.problems,
+    };
+    writeFileSync(covFile, JSON.stringify(existing, null, 2));
+  }
+  for (const p of criteriaFiles.problems) write(`  CRITERIA FILE  ${p}`);
+  for (const f of judgement.failures) write(`  CRITERION  ${f}`);
+  return { failed: criteriaFiles.problems.length > 0 || judgement.failures.length > 0 };
 }
 
 function expectations(root: string, svc: ServiceConfig): Record<string, string> {
@@ -327,6 +459,7 @@ export function summarise(verdict: Verdict): string {
   else if (registry && registry.expired.length + registry.stale.length > 0)
     parts.push(`registry: ${registry.expired.length} expired, ${registry.stale.length} stale`);
   if (verdict.coverage) parts.push(`coverage ${verdict.coverage.covered}/${verdict.coverage.demanded}`);
+  if (verdict.criteria) parts.push(`criteria ${verdict.criteria.summary.passed}/${verdict.criteria.summary.accepted}`);
   if (verdict.ui) {
     const ui = verdict.ui;
     const written = ui.baselinesWritten ?? [];
@@ -403,6 +536,14 @@ export function render(verdict: Verdict): string[] {
     lines.push(...coverage.undocumented.slice(0, SHOWN).map((call) => `UNDOCUMENTED  ${call}`));
     lines.push(...coverage.untested.slice(0, SHOWN).map((id) => `UNTESTED  ${id}`));
     lines.push(...(coverage.unguarded ?? []).slice(0, SHOWN).map((detail) => `INCIDENT  ${detail}`));
+    lines.push(
+      ...(coverage.criteriaProblems ?? []).slice(0, SHOWN).map((problem) => `CRITERIA FILE  ${problem}`),
+      ...more((coverage.criteriaProblems ?? []).length - SHOWN),
+    );
+    lines.push(
+      ...(coverage.criteriaFailures ?? []).slice(0, SHOWN).map((failure) => `CRITERION  ${failure}`),
+      ...more((coverage.criteriaFailures ?? []).length - SHOWN),
+    );
     lines.push(
       ...(coverage.uncomparedBaselines ?? [])
         .slice(0, SHOWN)
@@ -507,14 +648,27 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
           ? await mobileTestStep(svc, reports, kit, maestro!, write)
           : mobileCoverageStep(svc, reports, mobileFacts, write, !steps.includes('test'));
       if (name === 'test') mobileFacts = step.facts;
-      run = { code: step.code, output: step.output, durationMs: step.durationMs };
+      let code = step.code;
+      if (name === 'coverage') {
+        const mc = evaluateMobileCriteria(root, svc, reports, commit.sha, startedAt, steps.includes('test'), write);
+        if (mc.failed && code === 0) code = 1;
+      }
+      run = { code, output: step.output, durationMs: step.durationMs };
     } else {
       run = await runStreamed(
         task,
         ['--taskfile', join(runtime.root, 'Taskfile.yml'), name, `SERVICE=${service}`, `TEST_ENV=${env}`],
         {
           cwd: runtime.root,
-          env: { ...childBaseEnv, ...stepEnv(project, runtime), SERVICE: service, TEST_ENV: env, RUN_ID: runId },
+          env: {
+            ...childBaseEnv,
+            ...stepEnv(project, runtime),
+            SERVICE: service,
+            TEST_ENV: env,
+            RUN_ID: runId,
+            VGATE_RUN_STARTED: startedAt.toISOString(),
+            VGATE_TESTS_RAN: steps.includes('test') ? '1' : '0',
+          },
           live: options.live,
           log,
         },
@@ -537,6 +691,7 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
   // A mobile flow is judged by Maestro's own result, not by the registry of tolerated Playwright failures.
   const registry = steps.includes('test') && !svc.mobile ? readRegistry(root, svc, junit) : undefined;
   const coverage = steps.includes('coverage') ? readCoverage(reports, service, started) : undefined;
+  const criteria = steps.includes('coverage') ? readCriteriaBinding(reports, service, started) : undefined;
   // Failed tests are itemised from JUnit, and coverage problems from its report: the log's end adds nothing then.
   for (const result of results) {
     if (result.name === 'test' && tests && tests.failed > 0) delete result.tail;
@@ -579,6 +734,7 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
     tests,
     registry,
     coverage,
+    ...(criteria ? { criteria } : {}),
     sandbox,
     ui,
     mobile: mobileFacts,
@@ -587,6 +743,7 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
       traces: shown(join(reports, 'test-results')),
       ...(svc.mobile ? { mobile: shown(join(reports, 'mobile', 'findings.jsonl')) } : {}),
       coverage: shown(join(reports, 'coverage', 'coverage.md')),
+      ...(criteria ? { criteria: shown(join(reports, 'coverage', 'criteria.json')) } : {}),
       logs: shown(logDir),
       verdict: shown(join(reports, 'verdict.json')),
     },

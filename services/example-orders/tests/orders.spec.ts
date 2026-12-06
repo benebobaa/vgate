@@ -30,7 +30,7 @@ test.describe('GET /health', () => {
 });
 
 test.describe('POST /orders', () => {
-  test('[ORD-201] pays, then stores, publishes once and remembers the order (rules 3, 4, 6)', async ({
+  test('[ORD-201] pays, then stores, publishes once and remembers the order (rules 3, 4, 6) [ORDERS-AC1]', async ({
     api,
     stubs,
     events,
@@ -86,7 +86,7 @@ test.describe('POST /orders', () => {
     expect(remembered?.ttlSeconds).toBeLessThanOrEqual(86_400);
   });
 
-  test('[ORD-201-REPEAT] a repeat with the same key and body answers the first order and charges once (rule 3)', async ({
+  test('[ORD-201-REPEAT] a repeat with the same key and body answers the first order and charges once (rule 3) [ORDERS-AC2]', async ({
     api,
     stubs,
     events,
@@ -105,7 +105,7 @@ test.describe('POST /orders', () => {
     expect(await events.published(TOPIC, (e: OrderCreated) => e.customerId === input.customerId)).toHaveLength(1);
   });
 
-  test('[ORD-409] the same key with a different body is a conflict and charges nothing more (rule 3)', async ({
+  test('[ORD-409] the same key with a different body is a conflict and charges nothing more (rule 3) [ORDERS-AC2]', async ({
     api,
     stubs,
     db,
@@ -123,7 +123,7 @@ test.describe('POST /orders', () => {
     expect(await storedOrders(db, input.customerId)).toBe(1);
   });
 
-  test('[ORD-402] a declined charge answers 402 with the reason, and nothing is kept (rules 4, 5)', async ({
+  test('[ORD-402] a declined charge answers 402 with the reason, and nothing is kept (rules 4, 5) [ORDERS-AC3]', async ({
     api,
     stubs,
     events,
