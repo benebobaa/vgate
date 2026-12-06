@@ -878,6 +878,7 @@ describe('release criteria, manual approvals, requireCriteria eligibility and re
       kind: 'gate',
       service: 'payments',
       stage: 'sit',
+      commit: { sha: COMMIT, branch: 'main', dirty: false },
       build: { digest: paymentsDigest },
     });
     rel = await getRelease(w.admin, '1.0.0');

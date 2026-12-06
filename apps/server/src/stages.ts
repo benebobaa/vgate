@@ -323,7 +323,15 @@ export async function evaluateReleases(
       const counting = all.filter((s) => stage.signOff.roles.includes(s.role));
       const approvals = counting.filter((s) => s.decision === 'approve');
       const rejections = counting.filter((s) => s.decision === 'reject');
-      const criteria = stage.requireCriteria ? (criteriaEval.get(`${release.id}|${stage.name}`) ?? null) : null;
+      // A required stage whose evaluation is missing is waiting, never "no requirement" (missing evidence never passes).
+      const criteria = stage.requireCriteria
+        ? (criteriaEval.get(`${release.id}|${stage.name}`) ?? {
+            met: false,
+            blocked: false,
+            reasons: [`acceptance criteria at ${stage.name} were not evaluated`],
+            runIds: [],
+          })
+        : null;
       return {
         services: services.map((s) => s.json),
         signOffs: all.map((s): SignOffJson => ({

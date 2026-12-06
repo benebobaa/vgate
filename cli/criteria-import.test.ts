@@ -233,6 +233,31 @@ describe('vgate criteria import (CSV, idempotency, dry-run, retired ids)', () =>
     assert.match(d4.skipped[0].reason, /retired and cannot be edited/);
   });
 
+  it('updates a story kept in a .yml file in place instead of writing a second .yaml copy', async () => {
+    const root = makeProject();
+    const dir = join(root, 'regression/orders/criteria');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, 'CHECKOUT.yml'),
+      'story: CHECKOUT\ntitle: Checkout\ncriteria:\n' +
+        '  - id: CHECKOUT-AC1\n    status: accepted\n    given: a cart\n    when: the customer pays\n    then: paid\n',
+    );
+    const csvPath = join(root, 'cases.csv');
+    writeFileSync(csvPath, 'ID,Story,Given,When,Then\nTC-9,Checkout,expired card,customer pays,declined\n');
+    const res = await criteriaImport(readProject(root), { service: 'orders', from: csvPath, dryRun: false });
+    assert.equal(res.exitCode, EXIT.ok);
+    assert.equal(existsSync(join(dir, 'CHECKOUT.yaml')), false);
+    const files = readCriteria(join(root, 'regression/orders'));
+    assert.deepEqual(files.problems, []);
+    assert.deepEqual(
+      files.stories[0].criteria.map((c) => [c.id, c.status]),
+      [
+        ['CHECKOUT-AC1', 'accepted'],
+        ['CHECKOUT-AC2', 'draft'],
+      ],
+    );
+  });
+
   it('refuses to import when existing criteria files have validation errors', async () => {
     const root = makeProject();
     mkdirSync(join(root, 'regression/orders/criteria'), { recursive: true });

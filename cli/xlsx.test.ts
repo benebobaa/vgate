@@ -256,4 +256,20 @@ describe('XLSX reader (dependency-free)', () => {
     ]);
     assert.throws(() => readXlsx(xxe), /DOCTYPE or ENTITY/);
   });
+
+  it('refuses a cell beyond the last spreadsheet column instead of allocating a huge row', () => {
+    const workbook = '<workbook xmlns:r="r"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>';
+    const rels = '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>';
+    const sheet =
+      '<worksheet><sheetData><row r="1"><c r="ZZZZZZ1" t="inlineStr"><is><t>x</t></is></c></row></sheetData></worksheet>';
+    const xlsx = buildZip([
+      { name: 'xl/workbook.xml', data: Buffer.from(workbook) },
+      { name: 'xl/_rels/workbook.xml.rels', data: Buffer.from(rels) },
+      { name: 'xl/worksheets/sheet1.xml', data: Buffer.from(sheet) },
+    ]);
+    assert.throws(
+      () => readXlsx(xlsx),
+      (err: unknown) => err instanceof XlsxError && /beyond the last spreadsheet column/.test(err.message),
+    );
+  });
 });

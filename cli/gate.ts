@@ -370,10 +370,15 @@ function evaluateMobileCriteria(
   });
   if (!evidence) return { failed: false };
   const covFile = join(reports, 'coverage', 'coverage.json');
-  if (existsSync(covFile)) {
-    const existing = JSON.parse(readFileSync(covFile, 'utf8')) as Record<string, unknown>;
-    existing.criteria = evidence.report;
-    writeFileSync(covFile, JSON.stringify(existing, null, 2));
+  // Only this run's coverage.json gets the criteria; an earlier run's file is never refreshed into looking current.
+  if (fresh(covFile, startedAt.getTime())) {
+    try {
+      const existing = JSON.parse(readFileSync(covFile, 'utf8')) as Record<string, unknown>;
+      existing.criteria = evidence.report;
+      writeFileSync(covFile, JSON.stringify(existing, null, 2));
+    } catch {
+      write('  CRITERIA  coverage.json of this run could not be read; the criteria failures above still fail the step');
+    }
   }
   for (const line of criteriaLines(evidence)) write(line);
   return { failed: evidence.failed };

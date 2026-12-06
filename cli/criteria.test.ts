@@ -76,6 +76,16 @@ function writeReport(root: string, content: string): string {
   return file;
 }
 
+/** Writes criteria.json and the verdict.json that binds it, as a gate run of `service` does. */
+function writeBoundReport(root: string, content: string, service = 'orders'): void {
+  writeReport(root, content);
+  const sha256 = createHash('sha256').update(content).digest('hex');
+  writeFileSync(
+    join(root, 'reports/verdict.json'),
+    JSON.stringify({ schema: 'vgate.verdict/1', service, criteria: { sha256 } }),
+  );
+}
+
 describe('vgate criteria check', () => {
   it('exits 0 on valid criteria files and 1 on invalid files or stray files', () => {
     const root = makeProject();
@@ -104,6 +114,10 @@ describe('vgate criteria list', () => {
     const root = makeProject();
     const doc = buildValidReport('orders');
     writeReport(root, JSON.stringify(doc, null, 2));
+    // Unbound (no verdict.json): never shows a state.
+    const unbound = criteriaList(readProject(root), { service: 'orders' }).data as { report: { status: string } };
+    assert.equal(unbound.report.status, 'stale');
+    writeBoundReport(root, JSON.stringify(doc, null, 2));
 
     const all = criteriaList(readProject(root), { service: 'orders' });
     assert.equal(all.exitCode, EXIT.ok);
@@ -218,6 +232,8 @@ describe('vgate criteria report', () => {
 
     const goodBytes = JSON.stringify(buildValidReport('orders'));
     writeReport(root, goodBytes);
+    // A valid criteria.json no verdict.json binds is not reported.
+    assert.equal(criteriaReport(readProject(root), { service: 'orders' }).exitCode, EXIT.notReady);
     writeFileSync(
       join(root, 'reports/verdict.json'),
       JSON.stringify({ schema: 'vgate.verdict/1', service: 'orders', criteria: { sha256: 'f'.repeat(64) } }),
@@ -258,7 +274,7 @@ criteria:
     ]);
     // parseStory trims YAML values; set a leading tab directly on the validated document to exercise tab neutralisation.
     doc.stories[0].criteria[1].reason = '\t=cmd';
-    writeReport(root, JSON.stringify(doc, null, 2));
+    writeBoundReport(root, JSON.stringify(doc, null, 2));
 
     const md = criteriaReport(readProject(root), { service: 'orders', format: 'md' });
     assert.equal(md.exitCode, EXIT.ok);

@@ -278,7 +278,7 @@ grammar.
   ticket. Filters cover state, status, story and a text search. Headline numbers: accepted criteria, proven
   automatically, manual share, untested.
 - **Release › Acceptance criteria**, per stage: for each service of the release, the criteria from the newest
-  completed gate run on that service's release digest at that stage, plus the approved manual runs that evidence
+  completed gate run of the release commit on that service's release digest at that stage, plus the approved manual runs that evidence
   each manual criterion. It has a print view in Bahasa Indonesia or English, for the stakeholder who wants "the UAT
   report", with links to the evidence, and a CSV export. This is the document nobody has to assemble by hand.
 - **Manual upload**: the uploader can tick the manual criteria the run evidences.
@@ -288,15 +288,18 @@ grammar.
 A stage may set `requireCriteria: true` (default `false`). Then a release may leave that stage (enter the next) only
 when, for every service of the release:
 
-- the newest completed gate run at that stage on the service's release digest carries `criteria.json`, and every
-  accepted criterion in it is `passed` or `manual`;
+- the newest completed gate run of the release commit at that stage on the service's release digest carries
+  `criteria.json`, and every accepted criterion in it is `passed` or `manual`. A gate run of another commit (a branch
+  built to the same image) never counts, even on the same digest;
 - every `manual` criterion is evidenced by a completed manual run with outcome `passed` at that stage, on that
   digest, for that service, naming it. Its latest approval must be `approve`, by someone other than its uploader, with no current rejection.
 
 The promotion refusal names each missing criterion: `orders CHECKOUT-AC2 (manual) has no approved manual evidence at
 uat`. The rule is pure aggregation of signed CLI evidence and human approvals. It lives next to the shared decision
-rule (`apps/server/src/decisions.ts`) and has the same "missing evidence never passes" stance: no gate run, no
-`criteria.json`, or a gate run without a digest means "waiting", never "eligible".
+rule (`apps/server/src/decisions.ts`) and has the same "missing evidence never passes" stance: no gate run of the
+release commit, no `criteria.json`, or a gate run without a digest means "waiting", never "eligible"
+(`orders has no gate run of the release commit on sha256:… at uat`). A stage that requires criteria and could not be
+evaluated is never met (`acceptance criteria at uat were not evaluated`).
 
 ### API
 

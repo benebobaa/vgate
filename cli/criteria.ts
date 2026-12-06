@@ -52,25 +52,30 @@ function sha256Hex(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+/** Why criteria.json is not the one this service's last gate run bound in verdict.json; null when it is. */
 function verdictMismatchReason(project: ProjectConfig, service: string, rawBytes: Buffer): string | null {
   const verdictPath = join(project.reportsDir, 'verdict.json');
-  if (!existsSync(verdictPath)) return null;
+  const unbound = 'reports/coverage/criteria.json is not bound by a gate run of this service (reports/verdict.json)';
+  if (!existsSync(verdictPath)) return unbound;
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(verdictPath, 'utf8')) as unknown;
   } catch {
-    return null;
+    return unbound;
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-  const v = parsed as { service?: unknown; criteria?: unknown };
-  if (v.service !== service) return null;
-  if (!v.criteria || typeof v.criteria !== 'object' || Array.isArray(v.criteria)) return null;
-  const expectedSha = (v.criteria as { sha256?: unknown }).sha256;
-  if (typeof expectedSha !== 'string') return null;
-  const actualSha = sha256Hex(rawBytes);
-  if (actualSha !== expectedSha) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return unbound;
+  // verdict.json may be a signed envelope: the verdict itself is its payload.
+  const outer = parsed as { payload?: unknown };
+  const body = (outer.payload && typeof outer.payload === 'object' ? outer.payload : parsed) as {
+    service?: unknown;
+    criteria?: unknown;
+  };
+  if (body.service !== service) return unbound;
+  if (!body.criteria || typeof body.criteria !== 'object' || Array.isArray(body.criteria)) return unbound;
+  const expectedSha = (body.criteria as { sha256?: unknown }).sha256;
+  if (typeof expectedSha !== 'string') return unbound;
+  if (sha256Hex(rawBytes) !== expectedSha)
     return 'reports/coverage/criteria.json SHA-256 does not match reports/verdict.json';
-  }
   return null;
 }
 

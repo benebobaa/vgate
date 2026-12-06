@@ -39,7 +39,8 @@ release v1.4.0 (commit c0ffee…, orders sha256:aa…, payments sha256:bb…)
    - `signOff.required` (0 to 5): the number of distinct people who must approve the release at that stage;
    - `signOff.roles`: who may sign off there (`stakeholder`, `qa_lead`, `admin`; at least one role when `required` > 0);
    - `requireCriteria` (boolean, default `false`): when `true`, leaving this stage also requires, for every service of
-     the release, that the newest completed `gate` run at this stage on the service's release digest carries
+     the release, that the newest completed `gate` run of the release commit at this stage on the service's release
+     digest carries
      `criteria.json` with every accepted criterion `passed` or `manual`, and that every `manual` criterion has a
      completed manual run at this stage on that digest naming it whose latest approval is `approve` by someone other
      than its uploader with no current rejection (`apps/server/src/criteria.ts`, [criteria.md](criteria.md)). Missing

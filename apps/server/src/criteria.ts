@@ -120,7 +120,7 @@ export function evaluateStageCriteria(
 
   for (const svc of services) {
     if (svc.gateRunId === null) {
-      waitingReasons.push(`${svc.service} has no gate run on ${svc.digest} at ${stageName}`);
+      waitingReasons.push(`${svc.service} has no gate run of the release commit on ${svc.digest} at ${stageName}`);
       continue;
     }
     runIds.add(svc.gateRunId);
@@ -285,7 +285,7 @@ export async function evaluateReleasesCriteria(
       has_criteria_doc: boolean;
     }>(
       `WITH rel AS (
-         SELECT r.id AS release_id, b.service, b.digest
+         SELECT r.id AS release_id, r.commit_sha, b.service, b.digest
            FROM releases r, jsonb_to_recordset(r.builds) AS b(service text, digest text)
           WHERE r.project_id = $1 AND r.id = ANY($2::uuid[])
        )
@@ -299,6 +299,7 @@ export async function evaluateReleasesCriteria(
          JOIN runs x ON x.project_id = $1
                     AND x.service = rel.service
                     AND x.build_digest = rel.digest
+                    AND x.commit_sha = rel.commit_sha
                     AND x.stage = ANY($3::text[])
                     AND x.kind = 'gate'
         ORDER BY rel.release_id, rel.service, x.stage, x.seq DESC`,
@@ -501,11 +502,12 @@ export async function loadReleaseCriteria(
          JOIN runs x ON x.project_id = $1
                     AND x.service = rel.service
                     AND x.build_digest = rel.digest
+                    AND x.commit_sha = $5
                     AND x.stage = ANY($3::text[])
                     AND x.kind = 'gate'
          LEFT JOIN run_files f ON f.run_id = x.id AND f.role = 'document' AND f.schema = $4
         ORDER BY rel.service, x.stage, x.seq DESC`,
-      [projectId, JSON.stringify(builds), stageNames, CRITERIA_SCHEMA],
+      [projectId, JSON.stringify(builds), stageNames, CRITERIA_SCHEMA, release.commit_sha],
     ),
     loadManualEvidenceMap(db, projectId, [release.id as string], stageNames),
   ]);

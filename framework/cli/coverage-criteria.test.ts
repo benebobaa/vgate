@@ -262,6 +262,22 @@ describe('coverage step: acceptance criteria', () => {
     );
   });
 
+  it('never counts a playwright-ui.xml the contract coverage step does not own', () => {
+    const started = new Date(Date.now() - 2000).toISOString();
+    const root = makeProject({
+      'services/orders/criteria/CHECKOUT.yaml': STORY,
+      'reports/junit/playwright-api.xml': `<testsuites><testsuite><testcase name="ok" classname="a.spec.ts"/></testsuite></testsuites>`,
+      'reports/junit/playwright-ui.xml': `<testsuites><testsuite>
+        <testcase name="[CHECKOUT-AC1] planted" classname="planted.spec.ts"/>
+      </testsuite></testsuites>`,
+    });
+    const run = runCoverage(root, { VGATE_RUN_STARTED: started });
+    assert.notEqual(run.code, 0, run.out);
+    const doc = readJson<CriteriaDocument>(join(root, 'reports', 'coverage', 'criteria.json'));
+    assert.equal(doc.stories[0].criteria[0].state, 'untested');
+    assert.deepEqual(doc.stories[0].criteria[0].tests, []);
+  });
+
   it('writes nothing and deletes a stale criteria.json when the service has no criteria/ directory', () => {
     const root = makeProject({
       'reports/junit/playwright-api.xml': `<testsuites><testsuite><testcase name="ok" classname="a.spec.ts"/></testsuite></testsuites>`,

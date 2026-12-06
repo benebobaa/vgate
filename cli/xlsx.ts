@@ -398,6 +398,8 @@ function parseWorksheet(xml: string, part: string, sharedStrings: readonly strin
         const letters = /^([A-Za-z]+)/.exec(attrs.r)?.[1];
         if (letters) colIndex = colToIndex(letters);
       }
+      // Excel's last column is XFD (index 16383): a larger reference is a hostile file, not a sheet.
+      if (colIndex > 16383) throw new XlsxError(`cell ${attrs.r ?? ''} is beyond the last spreadsheet column (XFD)`);
       nextCol = colIndex + 1;
 
       while (values.length < colIndex) values.push('');

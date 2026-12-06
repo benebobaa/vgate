@@ -38,8 +38,8 @@ interface Observed {
 
 type State = 'covered' | 'excluded' | 'gap';
 
-/** What `task test` writes, one report per suite (Taskfile.yml, plus a UI suite report when present). */
-const JUNIT_FILES = ['playwright-api.xml', 'playwright-faults.xml', 'playwright-ui.xml'];
+/** What `task test` writes, one report per suite (Taskfile.yml): the same two files the gate summarises and clears. */
+const JUNIT_FILES = ['playwright-api.xml', 'playwright-faults.xml'];
 
 function listJunitFiles(reports: string, isMobile: boolean): string[] {
   const dir = resolve(reports, 'junit');

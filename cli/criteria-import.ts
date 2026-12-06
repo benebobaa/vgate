@@ -178,6 +178,8 @@ interface MutableCriterion extends Omit<Criterion, 'source'> {
 }
 
 interface MutableStory {
+  /** The story's file relative to the service (`criteria/X.yml` stays .yml); new stories get `<STORY>.yaml`. */
+  file?: string;
   story: string;
   title: string;
   ticket: string | null;
@@ -428,6 +430,7 @@ export async function criteriaImport(project: ProjectConfig, options: CriteriaIm
       criteria,
       dirty: false,
       existed: true,
+      file: s.file,
     });
   }
 
@@ -624,13 +627,13 @@ export async function criteriaImport(project: ProjectConfig, options: CriteriaIm
   }> = [];
   for (const story of [...stories.values()].sort((a, b) => a.story.localeCompare(b.story))) {
     if (!story.dirty || story.criteria.length === 0) continue;
-    const relFromService = `${CRITERIA_DIR}/${story.story}.yaml`;
+    const relFromService = story.file ?? `${CRITERIA_DIR}/${story.story}.yaml`;
     const content = serializeStoryYaml(story);
     const verified = parseStory(content, relFromService);
     if (verified.problems.length > 0) {
       throw new Error(`Refusing to write invalid criteria file ${relFromService}: ${verified.problems.join('; ')}`);
     }
-    const absPath = join(serviceDir, CRITERIA_DIR, `${story.story}.yaml`);
+    const absPath = join(serviceDir, relFromService);
     toWrite.push({
       story: story.story,
       absPath,

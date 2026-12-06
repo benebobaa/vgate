@@ -1409,8 +1409,8 @@ paths:
       summary: A release's acceptance criteria per stage, from the gate runs on its digests and the approved manual evidence
       description: |
         For each requested stage (`stage`, or every stage the release has reached) and each service of the release:
-        the newest completed gate run at that stage whose `build.digest` is the release's digest for the service, its
-        criteria, and for every `manual` criterion the completed manual runs at that stage on that digest that name it,
+        the newest completed gate run of the release commit at that stage whose `build.digest` is the release's digest
+        for the service (a gate run of another commit on the same digest never counts), its criteria, and for every `manual` criterion the completed manual runs at that stage on that digest that name it,
         with whether one of them is approved (latest approval `approve` by someone other than the uploader, no current
         rejection). `met` is the `requireCriteria` rule (docs/criteria.md) whether or not the stage requires it.
         Members and read tokens.
