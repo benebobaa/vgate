@@ -17,6 +17,12 @@ import {
   type CriteriaDocument,
   type CriteriaSummary,
 } from '../../../packages/schema/criteria.ts';
+import {
+  isPartial,
+  journeyMismatch,
+  validateJourneyBlock,
+  type JourneyVerdictBlock,
+} from '../../../packages/schema/journey.ts';
 import { canonicalJson } from '../../../packages/verification/signing.ts';
 import { appendAudit, type Actor } from './audit.ts';
 import { createPool, LOCKS, transaction, type Db, type Queryable, type Tx } from './db.ts';
@@ -305,12 +311,22 @@ export function documentProblems(m: BundleManifest): string[] {
     else seen.set(d.sha256, d.path);
   }
   const criteriaDocs = m.documents.filter((d) => d.schema === CRITERIA_SCHEMA);
-  if (criteriaDocs.length > 0 && m.kind !== 'gate')
-    problems.push(`a ${CRITERIA_SCHEMA} document is only allowed in a gate bundle`);
-  if (criteriaDocs.length > 1) problems.push(`a gate bundle may carry at most one ${CRITERIA_SCHEMA} document`);
+  if (criteriaDocs.length > 0 && !CRITERIA_KINDS.includes(m.kind))
+    problems.push(`a ${CRITERIA_SCHEMA} document is only allowed in a gate or journey bundle`);
+  if (criteriaDocs.length > 1) problems.push(`a ${m.kind} bundle may carry at most one ${CRITERIA_SCHEMA} document`);
+  if (m.kind === 'journey') {
+    const verdicts = m.documents.filter((d) => d.schema === VERDICT_SCHEMA).length;
+    if (verdicts !== 1)
+      problems.push(
+        `a journey bundle must carry the signed ${VERDICT_SCHEMA} document (verdict.json) exactly once (found ${verdicts})`,
+      );
+  }
   return problems;
 }
 
+/** The bundle kinds that may carry a vgate.criteria/1 document: a service's gate, and a journey's (docs/journeys.md). */
+const CRITERIA_KINDS: readonly string[] = ['gate', 'journey'];
+const VERDICT_SCHEMA = 'vgate.verdict/1';
 const FULL_COMMIT_RE = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
 const CRITERIA_SHA_RE = /^[0-9a-f]{64}$/;
 
@@ -340,11 +356,13 @@ export function validateCriteriaBinding(
       (d.payload as Record<string, unknown>).schema === target);
 
   const criteriaDocs = documents.filter((d) => isSchema(d, CRITERIA_SCHEMA));
-  if (manifest.kind !== 'gate') {
-    if (criteriaDocs.length > 0) throw unprocessable(`A ${CRITERIA_SCHEMA} document is only allowed in a gate bundle.`);
+  if (!CRITERIA_KINDS.includes(manifest.kind)) {
+    if (criteriaDocs.length > 0)
+      throw unprocessable(`A ${CRITERIA_SCHEMA} document is only allowed in a gate or journey bundle.`);
     return null;
   }
-  if (criteriaDocs.length > 1) throw unprocessable(`A gate bundle may carry at most one ${CRITERIA_SCHEMA} document.`);
+  const what = `A ${manifest.kind} bundle`;
+  if (criteriaDocs.length > 1) throw unprocessable(`${what} may carry at most one ${CRITERIA_SCHEMA} document.`);
 
   const verdictDocs = documents.filter((d) => isSchema(d, 'vgate.verdict/1'));
   const verdictsWithCriteria = verdictDocs.filter((d) => {
@@ -380,11 +398,9 @@ export function validateCriteriaBinding(
     throw unprocessable('criteria.json commit must be a full commit SHA matching manifest.commit.sha.');
 
   if (verdictDocs.length === 0)
-    throw unprocessable(
-      `A gate bundle carrying ${CRITERIA_SCHEMA} must also carry a vgate.verdict/1 document binding it.`,
-    );
+    throw unprocessable(`${what} carrying ${CRITERIA_SCHEMA} must also carry a vgate.verdict/1 document binding it.`);
   if (verdictDocs.length > 1)
-    throw unprocessable(`A gate bundle carrying ${CRITERIA_SCHEMA} must carry a single vgate.verdict/1 document.`);
+    throw unprocessable(`${what} carrying ${CRITERIA_SCHEMA} must carry a single vgate.verdict/1 document.`);
   if (verdictsWithCriteria.length === 0) throw unprocessable('verdict.json does not bind criteria.json.');
   const vDoc = verdictDocs[0];
   if (vDoc.schema !== 'vgate.verdict/1')
@@ -404,6 +420,68 @@ export function validateCriteriaBinding(
     throw unprocessable('criteria.json summary does not match verdict.json.');
 
   return criteria;
+}
+
+/** A journey run as stored: the verified block of its signed verdict, and whether it is partial (never counts). */
+export interface JourneyRunBlock {
+  block: JourneyVerdictBlock;
+  partial: boolean;
+}
+
+/**
+ * Validates a journey bundle against its signed `vgate.verdict/1` document (docs/journeys.md, "Evidence"). A journey
+ * bundle must carry exactly one verdict document, whose `journey` block is valid, agrees with the manifest's block
+ * (name, env, every member's name, service and digest) and names the manifest's service; anything else is 422, so a
+ * bundle can never become a journey run on a block the signed verdict does not state. Any other kind carrying a
+ * journey block in its verdict is refused as well. Returns null for a bundle that is not a journey bundle.
+ */
+export function validateJourneyBinding(
+  manifest: Pick<BundleManifest, 'kind' | 'service' | 'journey'>,
+  documents: readonly LoadedDocument[],
+): JourneyRunBlock | null {
+  const isVerdict = (d: LoadedDocument) =>
+    d.schema === VERDICT_SCHEMA ||
+    (typeof d.payload === 'object' &&
+      d.payload !== null &&
+      !Array.isArray(d.payload) &&
+      (d.payload as Record<string, unknown>).schema === VERDICT_SCHEMA);
+  const verdictDocs = documents.filter(isVerdict);
+
+  if (manifest.kind !== 'journey') {
+    const claims = verdictDocs.some((d) => {
+      const p = d.payload as Record<string, unknown> | undefined;
+      return typeof p === 'object' && p !== null && !Array.isArray(p) && p.journey !== undefined && p.journey !== null;
+    });
+    if (claims) throw unprocessable('A journey block in verdict.json is only allowed in a journey bundle.');
+    return null;
+  }
+
+  if (manifest.journey === undefined) throw unprocessable('A journey bundle must name its journey (journey).');
+  if (verdictDocs.length === 0)
+    throw unprocessable(`A journey bundle must carry the signed ${VERDICT_SCHEMA} document (verdict.json).`);
+  if (verdictDocs.length > 1)
+    throw unprocessable(`A journey bundle must carry a single ${VERDICT_SCHEMA} document, not ${verdictDocs.length}.`);
+  const vDoc = verdictDocs[0];
+  if (vDoc.schema !== VERDICT_SCHEMA)
+    throw unprocessable(`${vDoc.path} carries ${VERDICT_SCHEMA} but is declared as ${vDoc.schema}.`);
+  if (typeof vDoc.payload !== 'object' || vDoc.payload === null || Array.isArray(vDoc.payload))
+    throw unprocessable(`${vDoc.path} is not a JSON object.`);
+  const verdict = vDoc.payload as Record<string, unknown>;
+  if (verdict.journey === undefined || verdict.journey === null)
+    throw unprocessable('verdict.json carries no journey block; a journey bundle needs one.');
+  const problems = validateJourneyBlock(verdict.journey);
+  if (problems.length > 0) throw unprocessable("The verdict's journey block is not valid.", problems);
+  const block = verdict.journey as JourneyVerdictBlock;
+  const mismatch = journeyMismatch(manifest.journey, block);
+  if (mismatch !== null)
+    throw unprocessable(`The manifest's journey block does not match the signed verdict: ${mismatch}.`);
+  if (manifest.service !== block.name)
+    throw unprocessable(`manifest.service (${manifest.service ?? 'none'}) must be the journey's name (${block.name}).`);
+  if (verdict.service !== undefined && verdict.service !== block.name)
+    throw unprocessable(`verdict.json is for ${JSON.stringify(verdict.service)}, not the journey ${block.name}.`);
+  // Partial (never counts for a release): a member without a digest, or a run that left steps out (`--steps`), whatever
+  // the manifest claims. Only a verdict that says `complete: true` ran every step.
+  return { block, partial: isPartial(block) || verdict.complete !== true };
 }
 
 /** Stored bytes a project's bundles and runs reference (each blob once). */
@@ -698,6 +776,7 @@ export async function completeBundle(
     release();
   }
   const criteriaDoc = validateCriteriaBinding(manifest, documents);
+  const journeyRun = validateJourneyBinding(manifest, documents);
   const { outcome, problems } = crossCheck(manifest, documents);
 
   return transaction(db, async (tx) => {
@@ -735,7 +814,7 @@ export async function completeBundle(
       if (policy.stopped)
         throw conflict(`Agent work in this project is stopped: ${policy.stoppedReason ?? 'no reason given'}`);
     }
-    const runId = await insertRun(tx, bundle, outcome, problems, documents, criteriaDoc);
+    const runId = await insertRun(tx, bundle, outcome, problems, documents, criteriaDoc, journeyRun);
     await tx.query(`UPDATE bundles SET state = 'complete', completed_at = now() WHERE id = $1`, [bundle.id]);
     await appendAudit(tx, {
       projectId: bundle.project_id,
@@ -846,6 +925,9 @@ async function readDocument(
   }
   // Preserve verdict.json's criteria binding even for large verdict documents.
   if (p.criteria !== undefined) summary.criteria = p.criteria;
+  // And a journey run's block (checked against the manifest at completion), with the service the verdict is for.
+  if (p.journey !== undefined) summary.journey = p.journey;
+  if (typeof p.service === 'string') summary.service = p.service;
   // What documentOutcome reads of the agent documents: whether a FAIL is backed (one regression is enough), the job.
   if (typeof p.evidenceBacked === 'boolean') summary.evidenceBacked = p.evidenceBacked;
   if (typeof p.reproduced === 'boolean') summary.reproduced = p.reproduced;
@@ -886,6 +968,7 @@ async function insertRun(
   problems: string[],
   documents: { path: string; parsed: unknown; truncated: boolean; authorFamily: string | null }[],
   criteriaDoc: CriteriaDocument | null,
+  journeyRun: JourneyRunBlock | null,
 ): Promise<string> {
   const m = bundle.manifest;
   const manual = bundle.uploader_id !== null;
@@ -1004,6 +1087,48 @@ async function insertRun(
         [runId, bundle.project_id, JSON.stringify(criteriaRows)],
       );
     }
+  }
+  if (journeyRun) {
+    const { block, partial } = journeyRun;
+    await tx.query(
+      `INSERT INTO run_journeys (run_id, project_id, journey, env, sealed, partial, edges, not_run)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::text::jsonb, $8::text::jsonb)`,
+      [
+        runId,
+        bundle.project_id,
+        block.name,
+        block.env,
+        block.sealed,
+        partial,
+        JSON.stringify(
+          block.edges.map((e) => ({
+            from: e.from,
+            dependency: e.dependency,
+            to: e.to,
+            contract: e.contract,
+            bytes: e.bytes,
+          })),
+        ),
+        JSON.stringify(block.notRun),
+      ],
+    );
+    await tx.query(
+      `INSERT INTO run_journey_members (run_id, ord, name, service, image, digest)
+       SELECT $1, m.ord, m.name, m.service, m.image, m.digest
+         FROM jsonb_to_recordset($2::text::jsonb) AS m(ord int, name text, service text, image text, digest text)`,
+      [
+        runId,
+        JSON.stringify(
+          block.members.map((mem, ord) => ({
+            ord,
+            name: mem.name,
+            service: mem.service,
+            image: mem.image,
+            digest: mem.digest,
+          })),
+        ),
+      ],
+    );
   }
   if (m.kind === 'manual' && m.criteria && m.criteria.length > 0) {
     await tx.query(
