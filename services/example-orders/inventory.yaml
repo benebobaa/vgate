@@ -99,10 +99,10 @@ operations:
         expect: { status: 201 }
         sources: [README.md rule 3]
       - id: ORD-503
-        title: the provider's 500, 503 and 400 answer 503, and nothing is kept
+        title: the provider's 500, 503, 400 and 401 answer 503, and nothing is kept
         as: clerk
         expect: { status: 503, state: [no row, no event, no idempotency entry] }
-        sources: [README.md rules 4, 5, deps/payments.openapi.yaml 400, 500, 503]
+        sources: [README.md rules 4, 5, deps/payments.openapi.yaml 400, 401, 500, 503]
       - id: ORD-503-DOWN
         title: an unreachable provider answers 503, and nothing is kept
         as: clerk

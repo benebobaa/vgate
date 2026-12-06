@@ -23,3 +23,9 @@ pnpm vgate down --service example-ledger
    not a UUID.
 5. Every response carries a UUID `X-Request-Id`, `Content-Type: application/json` when it has a body, and UTC (`Z`)
    datetimes.
+
+## Known limits (an example, not a ledger reference)
+
+- The Kafka consumer commits automatically and only logs a failed message, so a database error drops that booking. A
+  real service would commit after a successful booking, or retry first.
+- A captured payment is checked against its order's currency, not its amount.

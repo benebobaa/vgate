@@ -18,20 +18,19 @@ shared:
 
 environments:
   local: {}
+  # The example services serve no /version, so a sit run names each member's digest with --member-digest.
+  # Tokens have no default: a shared environment fails loudly when one is not set.
   sit:
     members:
       orders:
         baseUrl: https://orders.sit.example.test
         users:
-          clerk: { token: '${SIT_ORDERS_CLERK_KEY:-sit-orders-key}', role: clerk }
-        versionPath: /version
+          clerk: { token: '${SIT_ORDERS_CLERK_KEY}', role: clerk }
       payments:
         baseUrl: https://payments.sit.example.test
         users:
-          orders: { token: '${SIT_PAYMENTS_API_KEY:-sit-payments-key}', role: service }
-        versionPath: /version
+          orders: { token: '${SIT_PAYMENTS_API_KEY}', role: service }
       ledger:
         baseUrl: https://ledger.sit.example.test
         users:
-          auditor: { token: '${SIT_LEDGER_API_KEY:-sit-ledger-key}', role: auditor }
-        versionPath: /version
+          auditor: { token: '${SIT_LEDGER_API_KEY}', role: auditor }

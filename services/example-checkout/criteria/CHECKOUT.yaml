@@ -26,4 +26,4 @@ criteria:
     priority: high
     given: a slow card acquirer during checkout
     when: POST /orders is submitted to orders
-    then: the checkout ends in a consistent state with no orphan payment — never a captured payment without an order
+    then: the checkout ends in a consistent state — payments never records a captured payment without an order (voiding a charge the acquirer already made after payments gave up is out of scope for this example)

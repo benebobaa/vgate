@@ -114,6 +114,10 @@ test.describe('example-checkout cross-service journey', () => {
       currency: input.currency,
       acquirerRef,
     });
+    // Exactly once: a duplicate payments.captured would book the order twice downstream.
+    expect(
+      await events.published<PaymentCapturedEvent>('payments.captured', (e) => e.chargeId === order.chargeId),
+    ).toHaveLength(1);
 
     // Ledger books exactly one balanced double-entry pair triggered by payments.captured (carrying acquirerRef + capturedAt).
     const booked = await eventually(async () => {
@@ -154,6 +158,10 @@ test.describe('example-checkout cross-service journey', () => {
     });
     expect(confirmation.from).toBe('orders@shop.example');
     expect(confirmation.text).toContain(order.chargeId);
+    const toCustomer = (await mail.messages()).filter((m) =>
+      m.to.some((address) => address.toLowerCase() === `${customerId}@customers.example`),
+    );
+    expect(toCustomer).toHaveLength(1);
   });
 
   test('[CHK-DECLINED] declined card creates no order, captures no payment, books no ledger entry and sends no mail @sealed [CHECKOUT-AC2]', async ({
@@ -189,6 +197,17 @@ test.describe('example-checkout cross-service journey', () => {
     await events.expectNone<PaymentCapturedEvent>('payments.captured', (e) => e.customerId === customerId);
     expect(
       await rowCount(members.ledger.db, 'SELECT count(*) FROM known_orders WHERE customer_id = $1', [customerId]),
+    ).toBe(0);
+    // Ledger books nothing: no capture reached it, and no entry carries a charge of this customer.
+    expect(
+      await rowCount(members.ledger.db, 'SELECT count(*) FROM captured_payments WHERE customer_id = $1', [customerId]),
+    ).toBe(0);
+    expect(
+      await rowCount(
+        members.ledger.db,
+        'SELECT count(*) FROM ledger_entries e JOIN known_orders o ON o.order_id = e.order_id WHERE o.customer_id = $1',
+        [customerId],
+      ),
     ).toBe(0);
     await mail.expectNone({ to: `${customerId}@customers.example` });
   });

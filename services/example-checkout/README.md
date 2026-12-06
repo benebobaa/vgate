@@ -22,7 +22,11 @@ external card acquirer (`payments.acquirer`) remains a contract-checked WireMock
 | `[CHK-PAID]`     | `CHECKOUT-AC1` | Paid checkout end to end: order -> acquirer capture -> `payments.captured` -> ledger pair -> mail (`@sealed`) |
 | `[CHK-DECLINED]` | `CHECKOUT-AC2` | Declined card: 402 from `orders`, no captured payment, no events, no ledger entries, no mail (`@sealed`)      |
 | `[CHK-RETRY]`    | `CHECKOUT-AC3` | Retry after a slow `orders-payments` edge returns the original charge and never double-charges (`@sealed`)    |
-| `[CHK-TIMEOUT]`  | `CHECKOUT-AC4` | Slow card acquirer ends in a consistent state with no orphan payment (`@sealed`)                              |
+| `[CHK-TIMEOUT]`  | `CHECKOUT-AC4` | Slow card acquirer: `payments` records no captured payment that has no order (`@sealed`)                      |
+
+What `[CHK-TIMEOUT]` does not prove: when `payments` gives up on a slow acquirer, the acquirer may still capture the
+charge. Neither service then has a record of that money; voiding it would need a cancel operation the stubbed acquirer's
+contract does not document. The example stops at "`payments` never records an orphan".
 
 ## Running the journey
 
@@ -34,8 +38,13 @@ pnpm vgate down --journey example-checkout
 
 ## Five seeded cross-service bugs
 
-Each patch under `bugs/` changes **one** member (and its own vendored files/tests where needed) so that **every
-member's own service gate stays green**, while `vgate gate --journey example-checkout` turns **red**:
+Each patch under `bugs/` changes **one** member so that **every member's own service gate stays green**, while
+`vgate gate --journey example-checkout` turns **red**. Bugs 1 to 3 change only the member's code and vendored contracts:
+its own tests never exercise the broken interaction. Bugs 4 and 5 sit inside one service, so their patches also edit that
+service's own test to match the bug, the way a developer "fixes" a test that went red along with the code (bug 4 makes
+`[LED-200-NO-CAPTURE]` expect two entries; bug 5 raises `[CHG-503-TIMEOUT]`'s latency and bound to 4.5 s). The service
+gate is green only because its test was changed; `vgate guard` is what reviews such a test change, and the journey still
+catches the behaviour:
 
 1. `bugs/1-contract-drift-amount-units.patch` (`example-payments`): changes `POST /charges` from `amount` (rupiah) to
    `amountCents` (cents). Caught by the journey's `wiring` contract check (and runtime `400 -> 503`).
