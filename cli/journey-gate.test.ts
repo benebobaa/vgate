@@ -564,10 +564,9 @@ describe('journey gate: wiring, coverage failures, signing, and CLI main.ts wiri
     assert.equal(badDigestFlag.status, EXIT.usage);
     assert.match(badDigestFlag.stdout, /--member-digest belongs to --journey/);
 
-    for (const cmd of ['up', 'down', 'status']) {
-      const r = runCli(cmd, '--journey', 'checkout');
-      assert.equal(r.status, EXIT.usage, `${cmd} --journey placeholder returns usage`);
-      assert.match(r.stdout, /placeholder/);
-    }
+    // status --journey reaches cli/journey-env.ts (nothing is running here, so it reads DOWN without Docker work).
+    const status = runCli('status', '--journey', 'checkout');
+    assert.equal(status.status, EXIT.ok, status.stdout);
+    assert.match(status.stdout, /checkout: DOWN/);
   });
 });

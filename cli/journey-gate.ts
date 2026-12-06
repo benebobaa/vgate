@@ -422,7 +422,7 @@ export async function journeyGate(
       }
       if (fromFlag !== undefined && fromVersion !== undefined && fromFlag !== fromVersion) {
         return notReady(
-          `Digest mismatch for member ${m.name}: --member-digest says ${fromFlag}, but ${memberEnv.baseUrl.replace(/\/$/, '')}${memberEnv.versionPath} says ${fromVersion}`,
+          `Digest mismatch for member ${m.name}: --member-digest says ${fromFlag}, but its ${memberEnv.versionPath} says ${fromVersion}`,
           { journey: journey.name, environment: env, member: m.name, flagDigest: fromFlag, serviceDigest: fromVersion },
         );
       }

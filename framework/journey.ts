@@ -17,7 +17,7 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { test as base, expect, type APIRequestContext } from '@playwright/test';
-import { JUDGE_SECRET, withoutJudgeSecrets } from '../packages/verification/secrets.ts';
+import { withoutJudgeSecrets } from '../packages/verification/secrets.ts';
 import { Auth } from './auth/auth.ts';
 import type { EnvironmentConfig, SeededUser, ServiceConfig } from './config.ts';
 import { newRunId, uniqueFactory } from './data/unique.ts';
@@ -36,6 +36,7 @@ import {
   type JourneyEnvironment,
   type JourneyMember,
 } from './journey/config.ts';
+import { interpolateShared } from './journey/config.ts';
 import { readJourneyState, type JourneyEnvState } from './journey/env.ts';
 import { readProject, runtimeRoot, type ProjectConfig } from './project.ts';
 
@@ -156,25 +157,6 @@ export interface JourneyRuntimeContext {
   env: JourneyEnvironment;
   sealed: boolean;
   state: JourneyEnvState | undefined;
-}
-
-const VAR = /\$\{([A-Z0-9_]+)(?::-([^}]*))?\}/g;
-
-function interpolateShared<T>(value: T, where: string, env: NodeJS.ProcessEnv = withoutJudgeSecrets(process.env)): T {
-  if (typeof value === 'string') {
-    return value.replace(VAR, (_m, name: string, fallback: string | undefined) => {
-      if (JUDGE_SECRET.test(name))
-        throw new Error(`${where}: environment variable ${name} is a judge secret and cannot be used in journey.yaml`);
-      const found = env[name] ?? fallback;
-      if (found === undefined) throw new Error(`${where}: environment variable ${name} is required`);
-      return found;
-    }) as T;
-  }
-  if (Array.isArray(value)) return value.map((item: unknown) => interpolateShared(item, where, env)) as T;
-  if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, interpolateShared(v, where, env)])) as T;
-  }
-  return value;
 }
 
 /** Permissive contract used only for an external member that declared no `spec:` in journey.yaml. */

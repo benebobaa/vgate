@@ -12,6 +12,7 @@ import { loadService, type SeededUser, type ServiceConfig } from '../config.ts';
 import { parseEnvironment, type EnvironmentDecl } from '../env/declare.ts';
 import { readProject } from '../project.ts';
 import { JOURNEY_NAME, RELEASE_DIGEST } from '../../packages/schema/journey.ts';
+import { JUDGE_SECRET, withoutJudgeSecrets } from '../../packages/verification/secrets.ts';
 
 export const JOURNEY_FILE = 'journey.yaml';
 /** The environment name of the sealed run. */
@@ -357,4 +358,31 @@ export function readJourney(root: string, name: string): JourneyConfig {
 
   if (problems.length > 0) throw new JourneyConfigError(name, problems);
   return { name, title, dir, members, wiring, shared, environments };
+}
+
+const VAR = /\$\{([A-Z0-9_]+)(?::-([^}]*))?\}/g;
+
+/**
+ * Resolves `${VAR}` and `${VAR:-fallback}` in a shared environment's member settings (journey.yaml) from the process
+ * environment without the judge's secrets; a judge secret or a missing variable is an error naming where it was used.
+ */
+export function interpolateShared<T>(
+  value: T,
+  where: string,
+  env: NodeJS.ProcessEnv = withoutJudgeSecrets(process.env),
+): T {
+  if (typeof value === 'string') {
+    return value.replace(VAR, (_m, name: string, fallback: string | undefined) => {
+      if (JUDGE_SECRET.test(name))
+        throw new Error(`${where}: environment variable ${name} is a judge secret and cannot be used in journey.yaml`);
+      const found = env[name] ?? fallback;
+      if (found === undefined) throw new Error(`${where}: environment variable ${name} is required`);
+      return found;
+    }) as T;
+  }
+  if (Array.isArray(value)) return value.map((item: unknown) => interpolateShared(item, where, env)) as T;
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, interpolateShared(v, where, env)])) as T;
+  }
+  return value;
 }
