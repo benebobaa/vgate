@@ -4,6 +4,7 @@ import { defineConfig } from 'vitest/config';
 
 const schema = fileURLToPath(new URL('../../packages/schema/bundle.ts', import.meta.url));
 const criteria = fileURLToPath(new URL('../../packages/schema/criteria.ts', import.meta.url));
+const journey = fileURLToPath(new URL('../../packages/schema/journey.ts', import.meta.url));
 
 // The server serves dist/ from VGATE_DASHBOARD_DIR with an SPA fallback; the API is same-origin under /api/v1.
 // In development the API is proxied to a running server (VGATE_API, default http://localhost:8080).
@@ -13,6 +14,7 @@ export default defineConfig({
   resolve: {
     alias: [
       { find: '@vgate/schema/criteria', replacement: criteria },
+      { find: '@vgate/schema/journey', replacement: journey },
       { find: '@vgate/schema', replacement: schema },
     ],
   },

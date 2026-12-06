@@ -1403,6 +1403,9 @@ fieldset {
 .table-wrap {
   overflow-x: auto;
   scrollbar-width: thin;
+  /* The containing block of the visually hidden notes inside a cell (a link's "- orders, sit", a "Copied"): without it a
+     hidden note in a far column is not clipped with the table and widens the whole page on a phone. */
+  position: relative;
 }
 
 .table {

@@ -7,12 +7,14 @@ import type {
   CiIdentity,
   CiIdentityInput,
   ProjectCriteria,
+  ProjectJourneys,
   Promotion,
   ReadToken,
   ReadTokenCreated,
   ReadTokenInput,
   Release,
   ReleaseCriteria,
+  ReleaseJourneys,
   ReleasePage,
   ReleaseSignOff,
   ReleaseSignOffInput,
@@ -186,6 +188,11 @@ export const api = {
     request<ProjectCriteria>(`/projects/${seg(slug)}/criteria`, { query }),
   releaseCriteria: (slug: string, version: string, query: { stage?: string } = {}) =>
     request<ReleaseCriteria>(`/projects/${seg(slug)}/releases/${seg(version)}/criteria`, { query }),
+  // cross-service journeys (docs/journeys.md)
+  journeys: (slug: string, query: { branch?: string } = {}) =>
+    request<ProjectJourneys>(`/projects/${seg(slug)}/journeys`, { query }),
+  releaseJourneys: (slug: string, version: string, query: { stage?: string } = {}) =>
+    request<ReleaseJourneys>(`/projects/${seg(slug)}/releases/${seg(version)}/journeys`, { query }),
   ciIdentities: (slug: string) => request<CiIdentity[]>(`/projects/${seg(slug)}/ci-identities`),
   createCiIdentity: (slug: string, body: CiIdentityInput) =>
     request<CiIdentity>(`/projects/${seg(slug)}/ci-identities`, { method: 'POST', json: body }),
@@ -232,6 +239,9 @@ export const keys = {
   criteria: (slug: string, branch: string, service: string) => ['project', slug, 'criteria', branch, service] as const,
   releaseCriteria: (slug: string, version: string, stage: string) =>
     ['project', slug, 'release', version, 'criteria', stage] as const,
+  journeys: (slug: string, branch: string) => ['project', slug, 'journeys', branch] as const,
+  releaseJourneys: (slug: string, version: string, stage: string) =>
+    ['project', slug, 'release', version, 'journeys', stage] as const,
   ciIdentities: (slug: string) => ['project', slug, 'ci-identities'] as const,
   readTokens: (slug: string) => ['project', slug, 'read-tokens'] as const,
 };

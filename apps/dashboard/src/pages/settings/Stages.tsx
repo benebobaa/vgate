@@ -23,6 +23,7 @@ import {
   errorMessage,
 } from '../../components/ui.tsx';
 import { useI18n } from '../../i18n/index.tsx';
+import { DEFAULT_BRANCH } from '../../lib/journeys.ts';
 import {
   LADDER_LIMITS,
   SIGN_OFF_ROLES,
@@ -32,6 +33,7 @@ import {
   moveStage,
   type StageDraft,
 } from '../../lib/stages.ts';
+import { RequiredJourneys } from './RequiredJourneys.tsx';
 
 let rowKey = 0;
 const newKey = () => `stage-${++rowKey}`;
@@ -51,6 +53,14 @@ function LadderForm({ ladder, slug, editable }: { ladder: StageLadder; slug: str
     if (!touched) setRows(draftsOf(ladder.stages, newKey));
   }
   const checks = ladderProblems(rows);
+  // The project's own journeys are offered as suggestions; a journey that has not run yet can still be typed.
+  const journeys = useQuery({
+    queryKey: keys.journeys(slug, DEFAULT_BRANCH),
+    queryFn: () => api.journeys(slug, { branch: DEFAULT_BRANCH }),
+    enabled: editable,
+    retry: false,
+  });
+  const known = [...(journeys.data?.journeys.map((j) => j.journey) ?? []), ...rows.flatMap((r) => r.requireJourneys)];
   const save = useMutation({
     mutationFn: () => api.setStages(slug, ladderInput(rows)),
     onSuccess: (next) => {
@@ -191,6 +201,14 @@ function LadderForm({ ladder, slug, editable }: { ladder: StageLadder; slug: str
                     )}
                     <p className="field__hint">{t.stages.requireCriteriaHint}</p>
                   </div>
+                  <RequiredJourneys
+                    stage={row.name.trim()}
+                    names={row.requireJourneys}
+                    known={known}
+                    editable={editable}
+                    problems={touched ? (problems?.journeys ?? null) : null}
+                    onChange={(next) => change(i, { requireJourneys: next })}
+                  />
                   {editable && (
                     <div className="stage-row__actions">
                       <Button
@@ -240,7 +258,14 @@ function LadderForm({ ladder, slug, editable }: { ladder: StageLadder; slug: str
             onClick={() =>
               edit([
                 ...rows,
-                { key: newKey(), name: '', required: 0, roles: [] as SignOffRole[], requireCriteria: false },
+                {
+                  key: newKey(),
+                  name: '',
+                  required: 0,
+                  roles: [] as SignOffRole[],
+                  requireCriteria: false,
+                  requireJourneys: [],
+                },
               ])
             }
           >

@@ -19,6 +19,7 @@
     "types": ["vite/client", "node"],
     "paths": {
       "@vgate/schema/criteria": ["../../packages/schema/criteria.ts"],
+      "@vgate/schema/journey": ["../../packages/schema/journey.ts"],
       "@vgate/schema": ["../../packages/schema/bundle.ts"]
     }
   },

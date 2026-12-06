@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useI18n } from '../i18n/index.tsx';
 import { Icon } from './Icon.tsx';
 
-async function copyText(text: string): Promise<boolean> {
+export async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
     return true;
