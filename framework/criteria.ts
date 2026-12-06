@@ -39,6 +39,8 @@ export interface Criterion {
   when: string;
   then: string;
   priority: Priority | null;
+  /** Where an importer took it from (a TestRail case id, a spreadsheet row key): matches re-imports to it. */
+  source: string | null;
 }
 
 export interface Story {
@@ -59,7 +61,7 @@ export interface CriteriaFiles {
 }
 
 const STORY_KEYS = new Set(['story', 'title', 'ticket', 'url', 'source', 'criteria']);
-const CRITERION_KEYS = new Set(['id', 'status', 'verifiedBy', 'reason', 'given', 'when', 'then', 'priority']);
+const CRITERION_KEYS = new Set(['id', 'status', 'verifiedBy', 'reason', 'given', 'when', 'then', 'priority', 'source']);
 const SOURCE_KINDS = ['csv', 'xlsx', 'testrail'] as const;
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f؜‎‏‪-‮⁦-⁩]/;
@@ -146,6 +148,9 @@ export function parseStory(text: string, file: string): { story: Story | null; p
       const priority = str(c.priority) ?? null;
       if (priority !== null && !(PRIORITIES as readonly string[]).includes(priority))
         add(`${where}: priority must be one of ${PRIORITIES.join(', ')}`);
+      const ref = str(c.source) ?? null;
+      if (ref !== null && (ref.length > 200 || CONTROL.test(ref) || /[\r\n]/.test(ref)))
+        add(`${where}: source must be a short single-line reference`);
       criteria.push({
         id,
         status: status as CriterionStatus,
@@ -153,6 +158,7 @@ export function parseStory(text: string, file: string): { story: Story | null; p
         reason,
         ...texts,
         priority: priority as Priority | null,
+        source: ref,
       });
     });
 
@@ -258,7 +264,8 @@ export function judgeCriteria(
     file: fileBase ? `${fileBase.replace(/\/$/, '')}/${s.file}` : s.file,
     criteria: s.criteria.map((c): CriterionResult => {
       const ctests = byId.get(c.id) ?? [];
-      return { ...c, state: expectedState(c.status, c.verifiedBy, ctests), tests: ctests };
+      const { source: _source, ...rest } = c;
+      return { ...rest, state: expectedState(c.status, c.verifiedBy, ctests), tests: ctests };
     }),
   }));
   const failures: string[] = [];

@@ -53,7 +53,7 @@ ticket: SHOP-412 # optional: the tracker key
 url: https://tracker.example/browse/SHOP-412 # optional: http(s) only
 source: # optional; written by the importer, never needed by hand
   kind: testrail # csv | xlsx | testrail
-  ref: C1042 # the case id or row key in the source
+  ref: C1041..C1042 (2) # where the story came from, for people
 criteria:
   - id: CHECKOUT-AC1 # <story>-AC<n>, n ≥ 1, unique in the service, never reused
     status: accepted # draft | accepted | retired
@@ -61,6 +61,7 @@ criteria:
     when: the customer pays with a valid card
     then: an order is created with status paid and the cart is empty
     priority: high # optional: high | medium | low
+    source: C1041 # optional, written by the importer: the case id or row key a re-import matches
   - id: CHECKOUT-AC2
     status: accepted
     verifiedBy: manual # optional: auto (default) | manual
@@ -250,7 +251,8 @@ in capitals). It is normalised to the story id grammar.
 The import is idempotent and never weakens anything:
 
 - it writes drafts only;
-- a row whose `source.ref` matches an existing criterion updates that criterion only while it is still a draft;
+- a row whose case id or row key matches an existing criterion's `source` updates that criterion only while it is
+  still a draft;
 - it never edits an accepted or retired criterion, and lists the differences instead;
 - new criteria get the next free `AC<n>` of their story;
 - `--dry-run` writes nothing and prints what would change.

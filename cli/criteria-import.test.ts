@@ -97,7 +97,7 @@ describe('vgate criteria import (CSV, idempotency, dry-run, retired ids)', () =>
     const raw = parse(yamlText) as Record<string, unknown>;
     assert.deepEqual(Object.keys(raw), ['story', 'title', 'ticket', 'source', 'criteria']);
     const firstCriterion = (raw.criteria as Array<Record<string, unknown>>)[0];
-    assert.deepEqual(Object.keys(firstCriterion), ['id', 'status', 'given', 'when', 'then', 'priority']);
+    assert.deepEqual(Object.keys(firstCriterion), ['id', 'status', 'given', 'when', 'then', 'priority', 'source']);
     assert.equal(firstCriterion.status, 'draft');
   });
 
@@ -163,10 +163,7 @@ describe('vgate criteria import (CSV, idempotency, dry-run, retired ids)', () =>
     // 3. Human accepts CHECKOUT-AC1 and retires CHECKOUT-AC2 (and adds a new draft CHECKOUT-AC3 via import later).
     const file = join(root, 'regression/orders/criteria/CHECKOUT.yaml');
     let content = readFileSync(file, 'utf8');
-    content = content.replace(
-      'id: CHECKOUT-AC1 # source.ref: TC-1\n    status: draft',
-      'id: CHECKOUT-AC1 # source.ref: TC-1\n    status: accepted',
-    );
+    content = content.replace('id: CHECKOUT-AC1\n    status: draft', 'id: CHECKOUT-AC1\n    status: accepted');
     writeFileSync(file, content);
 
     // 4. Modify both rows in CSV + add TC-3:
@@ -215,8 +212,8 @@ describe('vgate criteria import (CSV, idempotency, dry-run, retired ids)', () =>
     writeFileSync(
       file,
       readFileSync(file, 'utf8').replace(
-        'id: CHECKOUT-AC3 # source.ref: TC-3\n    status: draft',
-        'id: CHECKOUT-AC3 # source.ref: TC-3\n    status: retired',
+        'id: CHECKOUT-AC3\n    status: draft',
+        'id: CHECKOUT-AC3\n    status: retired',
       ),
     );
     writeFileSync(

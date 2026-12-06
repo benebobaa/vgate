@@ -13,7 +13,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join, relative } from 'node:path';
-import { Document, isMap, isScalar, isSeq, Pair, parseDocument, YAMLMap, YAMLSeq } from 'yaml';
+import { Document, Pair, YAMLMap, YAMLSeq } from 'yaml';
 import { CRITERIA_DIR, parseStory, readCriteria, type Criterion, type Story } from '../framework/criteria.ts';
 import type { ProjectConfig } from '../framework/project.ts';
 import { CRITERIA_LIMITS, STORY_ID, type Priority } from '../packages/schema/criteria.ts';
@@ -39,7 +39,6 @@ const HEADER_ALIASES: Record<ImportField, readonly string[]> = {
 
 // eslint-disable-next-line no-control-regex
 const CONTROL_STRIP = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
-const REF_COMMENT = /source\.ref:\s*([^\r\n]+)/;
 
 /** Case- and accent-insensitive header key (NFD decomposition + strip combining diacritics). */
 export function normalizeHeader(raw: string): string {
@@ -174,7 +173,7 @@ function rowsFromTable(
   });
 }
 
-interface MutableCriterion extends Criterion {
+interface MutableCriterion extends Omit<Criterion, 'source'> {
   sourceRef: string | null;
 }
 
@@ -187,25 +186,6 @@ interface MutableStory {
   criteria: MutableCriterion[];
   dirty: boolean;
   existed: boolean;
-}
-
-function readCriterionRefs(yamlText: string): Map<string, string> {
-  const refs = new Map<string, string>();
-  const doc = parseDocument(yamlText);
-  const list = doc.get('criteria');
-  if (!isSeq(list)) return refs;
-  for (const item of list.items) {
-    if (!isMap(item)) continue;
-    const idPair = item.items.find((p) => isScalar(p.key) && p.key.value === 'id');
-    if (!idPair || !isScalar(idPair.value) || typeof idPair.value.value !== 'string') continue;
-    const id = idPair.value.value.trim();
-    const commentText = [idPair.value.comment, item.commentBefore].filter(Boolean).join('\n');
-    const match = REF_COMMENT.exec(commentText);
-    if (match && match[1].trim() !== '') {
-      refs.set(id, match[1].trim());
-    }
-  }
-  return refs;
 }
 
 function nextCriterionNumber(story: MutableStory): number {
@@ -241,11 +221,7 @@ export function serializeStoryYaml(story: MutableStory): string {
   const seq = new YAMLSeq();
   for (const c of story.criteria) {
     const item = new YAMLMap();
-    const idNode = doc.createNode(c.id);
-    if (c.sourceRef !== null) {
-      idNode.comment = ` source.ref: ${c.sourceRef}`;
-    }
-    item.add(new Pair('id', idNode));
+    item.add(new Pair('id', c.id));
     item.add(new Pair('status', c.status));
     if (c.verifiedBy === 'manual') item.add(new Pair('verifiedBy', c.verifiedBy));
     if (c.reason !== null) item.add(new Pair('reason', c.reason));
@@ -253,6 +229,7 @@ export function serializeStoryYaml(story: MutableStory): string {
     item.add(new Pair('when', c.when));
     item.add(new Pair('then', c.then));
     if (c.priority !== null) item.add(new Pair('priority', c.priority));
+    if (c.sourceRef !== null) item.add(new Pair('source', c.sourceRef));
     seq.add(item);
   }
   root.add(new Pair('criteria', seq));
@@ -436,17 +413,11 @@ export async function criteriaImport(project: ProjectConfig, options: CriteriaIm
     };
   }
 
-  // Load existing stories into mutable structures, preserving per-criterion source.ref comments.
+  // Load existing stories into mutable structures; each criterion's `source` matches a re-imported row.
   const stories = new Map<string, MutableStory>();
   let totalCriteria = 0;
   for (const s of existingRead.stories) {
-    const rawText = readFileSync(join(serviceDir, s.file), 'utf8');
-    const refMap = readCriterionRefs(rawText);
-    const criteria: MutableCriterion[] = s.criteria.map((c) => {
-      const commentRef = refMap.get(c.id) ?? null;
-      const fallbackStoryRef = commentRef === null && s.criteria.length === 1 && s.source?.ref ? s.source.ref : null;
-      return { ...c, sourceRef: commentRef ?? fallbackStoryRef };
-    });
+    const criteria: MutableCriterion[] = s.criteria.map(({ source, ...c }) => ({ ...c, sourceRef: source }));
     totalCriteria += criteria.length;
     stories.set(s.story, {
       story: s.story,

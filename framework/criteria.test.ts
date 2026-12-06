@@ -188,3 +188,14 @@ describe('manifest criteria', () => {
     assert.match(validateManifest({ ...base, kind: 'manual', criteria: [] }).join(), /1 to 200/);
   });
 });
+
+describe('criterion source', () => {
+  it('accepts a single-line source and keeps it out of the evidence', () => {
+    const text = CHECKOUT.replace('    then: an order is created\n', '    then: an order is created\n    source: C1041\n');
+    const { story: s, problems } = parseStory(text, 'criteria/CHECKOUT.yaml');
+    assert.deepEqual(problems, []);
+    assert.equal(s!.criteria[0].source, 'C1041');
+    const j = judgeCriteria([s!], [run('[CHECKOUT-AC1] pays')], '');
+    assert.equal('source' in j.stories[0].criteria[0], false);
+  });
+});
