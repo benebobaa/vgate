@@ -49,7 +49,10 @@ member's own service gate stays green**, while `vgate gate --journey example-che
    while `orders` still gives up at 2 s. Caught by `[CHK-TIMEOUT]` (`orders` returns 504 with no order while `payments`
    still captures an orphan payment).
 
-Run all five proofs in sequence:
+Run all five proofs in sequence. The script first requires the clean journey to exit 0; for each patch it requires exit
+code 1 (never 3 "not ready"), a `fail` verdict in `reports/verdict.json`, and that patch's expected signal in it (a
+breaking wiring edge or topic, or the named journey test failing). Any other failure reason is reported as
+`NOT PROVEN`. Each patch is reverted and the environment removed on every path.
 
 ```bash
 ./services/example-checkout/prove-bugs.sh
