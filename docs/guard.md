@@ -85,7 +85,9 @@ The guard compares text and structure, not meaning.
   rename.
 - **Contract coverage:** request-side changes are checked only for newly required properties, bodies and parameters,
   not for removed request properties. Changes to enums, formats inside `oneOf` branches, and constraints such as
-  `maxLength` or `minimum` are not compared.
+  `maxLength` or `minimum` are not compared. Security requirements (`security`, `securitySchemes`) are not compared
+  either, by this rule or by the journey's `wiring` step that reuses it: a provider that newly requires an API key
+  still reads as compatible, and only the journey's tests (a 401 at run time) catch it.
 - **Code:** it never looks at application code. That is the gate's job, and a green gate is still required.
 
 The code review of the tests remains the place to judge assertion strength. The guard makes sure that review happens

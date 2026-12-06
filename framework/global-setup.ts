@@ -42,8 +42,10 @@ export default async function globalSetup(): Promise<void> {
   for (const feed of ['observed', 'ui']) {
     const dir = resolve(reportsDir, feed);
     if (!existsSync(dir)) continue;
-    for (const file of readdirSync(dir).filter((name) => !name.startsWith(`${runId}-`))) {
-      rmSync(resolve(dir, file), { force: true });
+    // Only this feed's own files: a subfolder (observed/journey, a journey run's feed) is not the service's, and the
+    // coverage readers never look inside one.
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isFile() && !entry.name.startsWith(`${runId}-`)) rmSync(resolve(dir, entry.name), { force: true });
     }
   }
 

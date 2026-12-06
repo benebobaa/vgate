@@ -165,10 +165,12 @@ test.describe('POST /orders', () => {
     expect((await call()).expectSuccess(201)).toMatchObject({ customerId: input.customerId, status: 'paid' });
   });
 
-  const failures: Array<[number, 'invalid_request' | 'internal_error' | 'unavailable']> = [
+  const failures: Array<[number, 'invalid_request' | 'internal_error' | 'unavailable' | 'unauthorized']> = [
     [500, 'internal_error'],
     [503, 'unavailable'],
     [400, 'invalid_request'],
+    // A wrong or missing API key on orders' side is the provider refusing it, not the customer's fault.
+    [401, 'unauthorized'],
   ];
   for (const [status, code] of failures) {
     test(`[ORD-503] the provider's ${status} answers 503, and nothing is kept (rules 4, 5)`, async ({

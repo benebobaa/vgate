@@ -26,3 +26,11 @@ pnpm vgate down --service example-payments
 5. `GET /charges/{chargeId}` and `GET /charges` return stored payment details including `acquirerRef` and `capturedAt`.
 6. Every response carries a UUID `X-Request-Id`, `Content-Type: application/json` when it has a body, and UTC (`Z`)
    datetimes.
+
+## Known limits (an example, not a payments reference)
+
+- `payments.captured` is sent after the row is stored, outside a transaction: if the send fails, a retry with the same
+  `reference` returns the stored charge and the event is never published. A real service would use an outbox.
+- Two concurrent requests with the same `reference` both reach the acquirer before one wins the insert. A real service
+  would reserve the reference first (a pending row or an advisory lock).
+- After a capture times out, nothing voids the charge at the acquirer (see `example-checkout`'s README).
