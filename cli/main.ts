@@ -24,6 +24,8 @@ import { enroll, runnerStatus } from './runner.ts';
 import { parseKinds, serve } from './runner-serve.ts';
 import { runnerCheck } from './runner-checks.ts';
 import { incidentAdd, incidentReport } from './incident.ts';
+import { criteriaCheck, criteriaList, criteriaReport } from './criteria.ts';
+import { criteriaImport } from './criteria-import.ts';
 import { canary, parseDuration } from './canary.ts';
 import { smoke } from './smoke.ts';
 import { decide, DECISION_FILE } from './decide.ts';
@@ -208,6 +210,12 @@ const CATALOGUE = {
       usage: `${CLI} incident add --service <name> --title "<what escaped>" [--ticket <id>] [--evidence <request id, curl or http-calls.json>] [--missed-by spec-gap|missing-scenario|stub-drift|environment|not-testable] [--reason <why not testable>] | ${CLI} incident report [--service <name>]`,
       about:
         'The learning loop. add records a bug that escaped to production as <service dir>/incidents/INC-<n>.yaml and its scenario in the plan; from then on the coverage step fails until a test titled [INC-<n>] guards it (not-testable needs a reason). report: why escapes got through, and the share of testable ones the gate would catch today.',
+    },
+    {
+      name: 'criteria',
+      usage: `${CLI} criteria list --service <name> [--status draft|accepted|retired] | ${CLI} criteria check --service <name> | ${CLI} criteria report --service <name> [--format md|json|csv] | ${CLI} criteria import --service <name> (--from <file.csv|file.xlsx> [--sheet <name>] [--map <field>=<column>]... [--story-column <column>] [--prefix <STORY>] | --testrail <https://...> --project <id> [--suite <id>] [--section <id>] [--prefix <STORY>]) [--dry-run]`,
+      about:
+        'Acceptance criteria (docs/criteria.md): list criteria with their status and last validated gate state, check files under <service dir>/criteria/<STORY>.yaml without running tests, report the last gate run as Markdown, JSON or formula-safe CSV (exit 3 when missing or invalid), or import existing cases from CSV, XLSX or TestRail API v2 as drafts (idempotent; never edits accepted or retired criteria).',
     },
     {
       name: 'drift',
@@ -686,6 +694,54 @@ async function run(argv: string[]): Promise<Result> {
     if (action === 'report')
       return incidentReport(project, serviceFlag === undefined ? undefined : resolveService(root, serviceFlag));
     throw new UsageError(`Usage: ${CLI} incident add|report (see ${CLI} help)`);
+  }
+  if (command === 'criteria') {
+    if (args.service === true) throw new UsageError('--service needs a value');
+    const action = rest[0];
+    if (action === 'list') {
+      if (args.status === true) throw new UsageError('--status needs a value: draft, accepted or retired');
+      return criteriaList(project, {
+        service: resolveService(root, serviceFlag),
+        status: str(args.status),
+      });
+    }
+    if (action === 'check') {
+      return criteriaCheck(project, resolveService(root, serviceFlag));
+    }
+    if (action === 'report') {
+      if (args.format === true) throw new UsageError('--format needs a value: md, json or csv');
+      return criteriaReport(project, {
+        service: resolveService(root, serviceFlag),
+        format: str(args.format),
+      });
+    }
+    if (action === 'import') {
+      for (const flag of [
+        'from',
+        'sheet',
+        'story-column',
+        'prefix',
+        'testrail',
+        'project',
+        'suite',
+        'section',
+      ] as const)
+        if (args[flag] === true) throw new UsageError(`--${flag} needs a value`);
+      return criteriaImport(project, {
+        service: resolveService(root, serviceFlag),
+        from: str(args.from),
+        sheet: str(args.sheet),
+        maps: repeatedFlag(argv, 'map'),
+        storyColumn: str(args['story-column']),
+        prefix: str(args.prefix),
+        testrail: str(args.testrail),
+        project: str(args.project),
+        suite: str(args.suite),
+        section: str(args.section),
+        dryRun: args['dry-run'] === true,
+      });
+    }
+    throw new UsageError(`Usage: ${CLI} criteria list|check|report|import (see ${CLI} help)`);
   }
   if (command === 'drift') {
     if (args.dependency === true) throw new UsageError("--dependency needs a name from the environment's dependencies");
