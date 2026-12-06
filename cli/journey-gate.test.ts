@@ -10,6 +10,7 @@ import { after, describe, it } from 'node:test';
 import { stringify } from 'yaml';
 import { JOURNEY_JUNIT_REL } from '../framework/journey/coverage.ts';
 import type { JourneyEnvState } from '../framework/journey/env.ts';
+import type { ProjectConfig } from '../framework/project.ts';
 import { readProject } from '../framework/project.ts';
 import { isPartial, validateJourneyBlock } from '../packages/schema/journey.ts';
 import { journeyGate, NOT_RUN_REL, readNotRun, type JourneyGateHooks, type JourneyVerdict } from './journey-gate.ts';
@@ -568,5 +569,115 @@ describe('journey gate: wiring, coverage failures, signing, and CLI main.ts wiri
     const status = runCli('status', '--journey', 'checkout');
     assert.equal(status.status, EXIT.ok, status.stdout);
     assert.match(status.stdout, /checkout: DOWN/);
+  });
+});
+
+describe('journey gate: evidence that proves nothing never passes', () => {
+  const sealedHooks = (
+    project: ProjectConfig,
+    testcases: string[] | null,
+    outbound: JourneyGateHooks['journeyOutbound'] = () => Promise.resolve([]),
+  ): JourneyGateHooks => ({
+    prepare: PASSING_PREPARE,
+    journeyUp: (opts) => Promise.resolve(fakeState(opts.reportsDir)),
+    journeyDown: () => Promise.resolve(true),
+    journeyEdgeBytes: () => Promise.resolve({ 'orders-payments': 100, 'orders-app': 100, 'payments-app': 100 }),
+    journeyOutbound: outbound,
+    runTask: (taskName) => {
+      if (taskName === 'journey:test' && testcases !== null) writeJunit(project.reportsDir, testcases);
+      return Promise.resolve({ code: 0, output: '', durationMs: 1 });
+    },
+  });
+  const sealedProject = () =>
+    makeProject({
+      orders: { baseUrl: 'https://orders.sit.example.test' },
+      payments: { baseUrl: 'https://payments.sit.example.test' },
+    }).project;
+
+  it('fails a run whose every test was skipped, or whose test step left no JUnit report', async () => {
+    const skippedProject = sealedProject();
+    const skipped = await journeyGate(skippedProject, currentRuntime(), {
+      journey: 'checkout',
+      env: 'local',
+      live: false,
+      hooks: sealedHooks(skippedProject, [
+        '<testcase classname="checkout.spec.ts" name="pays"><skipped/></testcase>',
+        '<testcase classname="checkout.spec.ts" name="declines"><skipped/></testcase>',
+      ]),
+    });
+    assert.equal(skipped.ok, false);
+    assert.equal((skipped.data as JourneyVerdict).verdict, 'fail');
+    assert.match(skipped.summary, /no tests ran/);
+    assert.ok(skipped.text?.includes('NO TESTS  every test was skipped'));
+
+    const silentProject = sealedProject();
+    const silent = await journeyGate(silentProject, currentRuntime(), {
+      journey: 'checkout',
+      env: 'local',
+      live: false,
+      hooks: sealedHooks(silentProject, null),
+    });
+    assert.equal(silent.ok, false);
+    assert.match(silent.summary, /the test step left no JUnit report/);
+  });
+
+  it('fails a sealed run when the outbound watch could not be read', async () => {
+    const project = sealedProject();
+    const result = await journeyGate(project, currentRuntime(), {
+      journey: 'checkout',
+      env: 'local',
+      live: false,
+      hooks: sealedHooks(project, ['<testcase classname="checkout.spec.ts" name="pays"/>'], () =>
+        Promise.reject(new Error('docker compose logs failed')),
+      ),
+    });
+    assert.equal(result.ok, false);
+    assert.deepEqual((result.data as JourneyVerdict).problems, ['the outbound watch failed']);
+    assert.ok(result.text?.includes('OUTBOUND WATCH FAILED  docker compose logs failed'));
+  });
+
+  it('marks a shared run with a skipped test partial, and resolves ${VAR} in a member baseUrl before reading its digest', async () => {
+    const host = (await startVersionServer({ '/version': { body: JSON.stringify({ digest: DIGEST_A }) } })).slice(
+      'http://'.length,
+    );
+    const { project } = makeProject({
+      orders: { baseUrl: 'http://${CHECKOUT_TEST_HOST}', versionPath: '/version' },
+      payments: { baseUrl: `http://${host}` },
+    });
+    const run = () =>
+      journeyGate(project, currentRuntime(), {
+        journey: 'checkout',
+        env: 'sit',
+        memberDigests: [`payments=${DIGEST_B}`],
+        live: false,
+        hooks: {
+          prepare: PASSING_PREPARE,
+          runTask: (taskName) => {
+            if (taskName === 'journey:test')
+              writeJunit(project.reportsDir, [
+                '<testcase classname="checkout.spec.ts" name="pays"/>',
+                '<testcase classname="checkout.spec.ts" name="refunds"><skipped/></testcase>',
+              ]);
+            return Promise.resolve({ code: 0, output: '', durationMs: 1 });
+          },
+        },
+      });
+
+    delete process.env.CHECKOUT_TEST_HOST;
+    const missing = await run();
+    assert.equal(missing.exitCode, EXIT.notReady);
+    assert.match(missing.summary, /CHECKOUT_TEST_HOST is required/);
+
+    process.env.CHECKOUT_TEST_HOST = host;
+    try {
+      const result = await run();
+      const verdict = result.data as JourneyVerdict;
+      assert.equal(verdict.journey.members.find((m) => m.name === 'orders')?.digest, DIGEST_A);
+      assert.equal(verdict.complete, false);
+      assert.deepEqual(verdict.problems, ['1 skipped on a shared environment']);
+      assert.ok(result.text?.some((line) => line.startsWith('SKIPPED  1 test(s) skipped on sit')));
+    } finally {
+      delete process.env.CHECKOUT_TEST_HOST;
+    }
   });
 });

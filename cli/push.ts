@@ -401,8 +401,27 @@ function artifactsOf(
   const since = Date.parse(String(payload.startedAt)) - 1000;
   const fresh = (f: FileEntry) => Number.isNaN(since) || f.mtimeMs >= since;
   switch (kind) {
+    case 'journey': {
+      // Only what this journey run wrote: the JUnit its verdict names, its logs and Playwright output. A service
+      // gate's JUnit, coverage reports or screenshots left in the same reports directory are not its evidence.
+      const listed = new Set(
+        Array.isArray((payload.evidence as Record<string, unknown> | undefined)?.junit)
+          ? ((payload.evidence as Record<string, unknown>).junit as unknown[]).filter(
+              (j): j is string => typeof j === 'string',
+            )
+          : [],
+      );
+      add(
+        directly('junit', /\.xml$/i).filter(
+          (f) => fresh(f) && [...listed].some((n) => n === f.rel || n.endsWith(`/${f.rel}`)),
+        ),
+        'junit',
+      );
+      add(under('test-results').filter(fresh), (f) => testResultKind(f.rel));
+      add(directly('gate', /\.log$/i).filter(fresh), 'log');
+      break;
+    }
     case 'gate':
-    case 'journey':
       add(directly('junit', /\.xml$/i), 'junit');
       add(under('test-results').filter(fresh), (f) => testResultKind(f.rel));
       add(directly('gate', /\.log$/i), 'log');

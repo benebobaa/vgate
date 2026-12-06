@@ -766,6 +766,8 @@ export async function startFakeServer(): Promise<FakeServer> {
           return refuse(422, 'unprocessable', 'verdict.json has an invalid journey block', jProblems);
         const mismatch = journeyMismatch(bundle.manifest.journey, verdictPayload.journey as JourneyVerdictBlock);
         if (mismatch) return refuse(422, 'unprocessable', mismatch);
+      } else if (verdictPayload?.journey !== undefined && verdictPayload.journey !== null) {
+        return refuse(422, 'unprocessable', 'A journey block in verdict.json is only allowed in a journey bundle.');
       }
       if (bundle.manifest.kind === 'gate' || bundle.manifest.kind === 'journey') {
         const binding = verdictPayload?.criteria as { sha256?: unknown; summary?: unknown } | undefined;

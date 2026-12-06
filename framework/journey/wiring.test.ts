@@ -312,3 +312,34 @@ describe('journey wiring check', () => {
     assert.ok(wiringLines(res).some((l) => l.startsWith('WIRING  topic payments.captured breaking:')));
   });
 });
+
+describe('journey wiring check: copies that hide a break', () => {
+  it("marks an edge unknown when the consumer's copy does not load, instead of missing a removed response", () => {
+    const root = makeProject({
+      'services/orders/deps/payments.openapi.yaml': paymentsContract((spec) => {
+        const post = (spec.paths as Record<string, Record<string, { responses: Record<string, unknown> }>>)['/charges']
+          .post;
+        post.responses['409'] = { description: 'duplicate' };
+        // An unresolvable $ref elsewhere: the copy parses, but does not load.
+        post.responses['422'] = { $ref: '#/components/responses/Missing' };
+      }),
+    });
+    const res = checkWiring(readJourney(root, 'checkout'));
+    assert.equal(res.edges[0].contract, 'unknown');
+    assert.equal(wiringFailed(res), true);
+    assert.ok(res.edges[0].findings.some((f) => f.startsWith("consumer orders's copy: it did not load")));
+  });
+
+  it('flags a required event field that another copy makes optional', () => {
+    const root = makeProject({
+      'services/payments/deps/events/payments.captured.schema.json': JSON.stringify({
+        type: 'object',
+        required: ['chargeId'],
+        properties: { chargeId: { type: 'string' }, amount: { type: 'integer' } },
+      }),
+    });
+    const captured = checkWiring(readJourney(root, 'checkout')).topics.find((t) => t.topic === 'payments.captured');
+    assert.equal(captured?.state, 'breaking');
+    assert.match(captured?.findings.join('\n') ?? '', /property amount required by orders is optional in payments/);
+  });
+});

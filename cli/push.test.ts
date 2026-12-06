@@ -1831,8 +1831,15 @@ describe('push: cross-service journey bundles', () => {
     const critJson = `${JSON.stringify(crit, null, 2)}\n`;
     put('coverage/criteria.json', critJson);
     const block = journeyBlock();
+    // A service gate's JUnit and coverage report from an earlier run in the same reports directory.
+    put('junit/playwright-api.xml', '<testsuites tests="9"/>');
+    put('coverage/summary.json', '{}');
+    const earlier = new Date(Date.now() - 3_600_000);
+    utimesSync(join(reports, 'junit/playwright-api.xml'), earlier, earlier);
     const doc = journeyVerdictDoc(block, {
       criteria: { sha256: sha(critJson), summary: crit.summary },
+      startedAt: new Date(Date.now() - 60_000).toISOString(),
+      evidence: { junit: ['reports/junit/playwright-journey.xml'] },
     });
     put('verdict.json', `${JSON.stringify(doc, null, 2)}\n`);
     put('junit/playwright-journey.xml', '<testsuites tests="4"/>');
@@ -1877,6 +1884,11 @@ describe('push: cross-service journey bundles', () => {
       stored.manifest.documents.map((d) => d.schema),
       ['vgate.verdict/1', CRITERIA_SCHEMA],
     );
+    // Only this run's evidence: the journey's JUnit and log, never the service gate's leftovers.
+    assert.deepEqual(stored.manifest.artifacts.map((a) => [a.path, a.kind]).sort(), [
+      ['gate/test.log', 'log'],
+      ['junit/playwright-journey.xml', 'junit'],
+    ]);
   });
 
   it('pushes a partial shared-env journey with outcome attention', async () => {

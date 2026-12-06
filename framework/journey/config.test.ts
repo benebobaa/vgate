@@ -141,6 +141,20 @@ describe('journey.yaml', () => {
     assert.match(p, /at least 2/);
   });
 
+  it("keeps an external member's spec inside the journey directory, where the guard reads every edit to it", () => {
+    const withSpec = (spec: string) => ({
+      ...GOOD,
+      members: { ...GOOD.members, fraud: { ...GOOD.members.fraud, spec } },
+    });
+    const contract = 'openapi: 3.1.0\ninfo: { title: fraud, version: "1" }\npaths: {}\n';
+    assert.equal(problems(withSpec('specs/fraud.yaml'), { 'services/checkout/specs/fraud.yaml': contract }), '');
+    assert.match(
+      problems(withSpec('../contracts/fraud.yaml'), { 'services/contracts/fraud.yaml': contract }),
+      /spec must be a file inside the journey directory, not \.\.\/contracts\/fraud\.yaml/,
+    );
+    assert.match(problems(withSpec('/etc/fraud.yaml')), /spec must be a file inside the journey directory/);
+  });
+
   it('refuses a member without a sealed environment, a lone member, and a shared env that misses a member', () => {
     assert.match(
       problems(GOOD, {

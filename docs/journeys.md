@@ -97,8 +97,9 @@ Rules:
 - An HTTP stub that is not wired stays a stub: a real third party (the card acquirer) is still simulated, and still
   held to its contract.
 - The guard treats `journey.yaml` like `service.yaml`. Any change to `members`, `wiring` or `shared` changes what
-  the journey proves, so it needs a human (`journey-changed`). The journey's tests fall under the existing
-  test-weakening rules.
+  the journey proves, so it needs a human (`journey-changed`); so does an edit to an external member's `spec:` file,
+  a shared environment added, or a member's `baseUrl` or `versionPath` changed in one (where the tests run and where
+  the release digest is read). The journey's tests fall under the existing test-weakening rules.
 
 ## Tests
 
@@ -136,17 +137,21 @@ Steps:
    the base. An operation, a documented response or a response property the consumer's copy expects but the provider
    no longer serves, or a request field the provider newly requires, fails the step and names the edge. Every
    topic a shared broker carries is compared across all the members that declare a schema for it (their
-   `topics.<topic>.schema` in `service.yaml`): a property that any copy requires must exist, with the same type, in
-   every other copy, or the step fails and names the topic and the members. An external member without a contract
-   (`spec:` on its entry in `journey.yaml`) makes its edges `unknown`, which fails strict.
-3. **test**: the journey's tests (local: every test; a shared environment: every test not tagged `@sealed`).
+   `topics.<topic>.schema` in `service.yaml`): a property that any copy requires must be required, with the same
+   type, in every other copy (a copy that lets it go missing lets its producer drop it), or the step fails and names
+   the topic and the members. An external member without a contract (`spec:` on its entry in `journey.yaml`, a file
+   inside the journey directory) makes its edges `unknown`, which fails strict, and so does a consumer copy that does
+   not load.
+3. **test**: the journey's tests (local: every test; a shared environment: every test not tagged `@sealed`). A test
+   step that leaves no JUnit report of this run, or skips every test, fails. On a shared environment a skipped test
+   (other than the `@sealed` ones, listed as not run) makes the verdict partial: it is evidence not gathered.
 4. **coverage**: every wiring edge carried traffic during the run (the edge's per-proxy byte counters; an edge that
    carried nothing is `UNEXERCISED` and fails), every member was called (its front proxy `<member>-app` or a wiring
    edge into it carried traffic; else `UNCALLED`), the journey's criteria are judged like a
    service's (`criteria.json`), and a test that carries an unknown criterion id fails.
 
 The outbound watch applies to every member: an attempt by any member's app to reach outside the environment fails the
-verdict.
+verdict, and so does a watch that could not be read (never "no attempt").
 
 ### Evidence
 

@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, type WriteStream } from 'node:fs';
 import { join, relative } from 'node:path';
 import type { Outbound } from '../framework/env/lifecycle.ts';
-import { JourneyConfigError, readJourney, type JourneyConfig } from '../framework/journey/config.ts';
+import { interpolateShared, JourneyConfigError, readJourney, type JourneyConfig } from '../framework/journey/config.ts';
 import { checkJourneyCoverage, JOURNEY_JUNIT_REL, type JourneyCoverageResult } from '../framework/journey/coverage.ts';
 import {
   journeyDown,
@@ -96,6 +96,8 @@ export interface JourneyVerdict {
   coverage?: JourneyCoverageSummary;
   criteria?: CriteriaBinding;
   journey: JourneyVerdictBlock;
+  /** Why the run cannot pass beyond its steps: no tests ran, the outbound watch or the teardown failed. */
+  problems?: string[];
   sandbox: EnvironmentFacts;
   evidence: Record<string, string | string[]>;
 }
@@ -289,9 +291,10 @@ export function summariseJourney(verdict: JourneyVerdict): string {
   const failed = verdict.steps.filter((s) => s.status === 'fail').map((s) => s.name);
   const parts: string[] = [];
   if (failed.length > 0) parts.push(`${failed.join(', ')} failed`);
+  for (const problem of verdict.problems ?? []) parts.push(problem);
   if (verdict.tests) {
     const { total, failed: failedTests } = verdict.tests;
-    if (total === 0) parts.push('no tests ran');
+    if (total - verdict.tests.skipped <= 0) parts.push('no tests ran');
     else if (failedTests > 0) parts.push(`${failedTests} of ${total} tests failed`);
     else parts.push(`${total} test${total === 1 ? '' : 's'}`);
   }
@@ -414,7 +417,16 @@ export async function journeyGate(
       const memberEnv = envConfig.members[m.name];
       let fromVersion: string | undefined;
       if (memberEnv?.versionPath && (steps.includes('test') || fromFlag !== undefined)) {
-        const fetched = await fetchMemberDigest(m.name, memberEnv.baseUrl, memberEnv.versionPath, fetchFn);
+        // The same ${VAR} resolution the journey's tests use for this member (framework/journey.ts).
+        let baseUrl: string;
+        let versionPath: string;
+        try {
+          baseUrl = interpolateShared(memberEnv.baseUrl, `environments.${env}.members.${m.name}.baseUrl`);
+          versionPath = interpolateShared(memberEnv.versionPath, `environments.${env}.members.${m.name}.versionPath`);
+        } catch (error) {
+          return notReady((error as Error).message, { journey: journey.name, environment: env, member: m.name });
+        }
+        const fetched = await fetchMemberDigest(m.name, baseUrl, versionPath, fetchFn);
         if (!fetched.ok) {
           return notReady(fetched.reason, { journey: journey.name, environment: env, member: m.name });
         }
@@ -473,6 +485,7 @@ export async function journeyGate(
   let edgeBytes: Record<string, number> | undefined;
   let outbound: JourneyOutbound[] = [];
   let downError: string | undefined;
+  let outboundError: string | undefined;
 
   for (const name of steps) {
     const logFile = join(logDir, `${name}.log`);
@@ -546,7 +559,9 @@ export async function journeyGate(
           try {
             outbound = await outboundFn(envState);
           } catch (error) {
-            write(`journeyOutbound failed: ${(error as Error).message}`);
+            // The outbound watch did not run: that is never "no outbound attempt".
+            outboundError = (error as Error).message;
+            write(`journeyOutbound failed: ${outboundError}`);
             outbound = [];
           }
         } catch (error) {
@@ -688,14 +703,27 @@ export async function journeyGate(
   const escaped = sealed ? outbound.filter((attempt) => isMemberAppOutbound(attempt, memberNames)) : [];
   const failedSteps = results.filter((r) => r.status === 'fail').map((r) => r.name);
   const testFailed = tests !== undefined && tests.failed > 0;
+  // A test step that left no JUnit of this run, or ran no test at all (all skipped), proved nothing.
+  const noTestsRan = steps.includes('test') && (tests === undefined || tests.total - tests.skipped <= 0);
+  // On a shared environment a skipped test is evidence not gathered (sealed-only tests are tagged @sealed and listed
+  // as not run): the run is partial.
+  const sharedSkips = !sealed && tests !== undefined ? tests.skipped : 0;
   const pass =
     failedSteps.length === 0 &&
     !testFailed &&
+    !noTestsRan &&
     escaped.length === 0 &&
     notRunRead.error === undefined &&
-    downError === undefined;
+    downError === undefined &&
+    outboundError === undefined;
 
-  const complete = steps.length === JOURNEY_STEPS.length && !isPartial(journeyBlock);
+  const complete = steps.length === JOURNEY_STEPS.length && !isPartial(journeyBlock) && sharedSkips === 0;
+  const problems = [
+    ...(noTestsRan && tests === undefined ? ['the test step left no JUnit report'] : []),
+    ...(sharedSkips > 0 ? [`${sharedSkips} skipped on a shared environment`] : []),
+    ...(outboundError !== undefined ? ['the outbound watch failed'] : []),
+    ...(downError !== undefined ? ['the teardown failed'] : []),
+  ];
 
   const coverageSummary: JourneyCoverageSummary | undefined = coverageResult
     ? {
@@ -726,6 +754,7 @@ export async function journeyGate(
     ...(coverageSummary ? { coverage: coverageSummary } : {}),
     ...(criteria ? { criteria } : {}),
     journey: journeyBlock,
+    ...(problems.length > 0 ? { problems } : {}),
     sandbox,
     evidence: {
       junit: junitFiles,
@@ -747,7 +776,16 @@ export async function journeyGate(
         : [];
 
   const text = renderJourney(verdict);
+  if (noTestsRan)
+    text.push(
+      tests === undefined
+        ? 'NO TESTS  the test step left no JUnit report of this run'
+        : 'NO TESTS  every test was skipped',
+    );
+  if (sharedSkips > 0)
+    text.push(`SKIPPED  ${sharedSkips} test(s) skipped on ${env}: the run is partial (tag sealed-only tests @sealed)`);
   if (notRunRead.error) text.push(`NOT RUN FILE  ${notRunRead.error}`);
+  if (outboundError) text.push(`OUTBOUND WATCH FAILED  ${outboundError}`);
   if (downError) text.push(`DOWN FAILED  ${downError}`);
 
   return {

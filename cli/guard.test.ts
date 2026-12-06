@@ -779,8 +779,27 @@ describe('journeyRule and journey tests guard', () => {
         },
       }),
     );
-    assert.deepEqual(envOnly.findings, []);
+    assert.deepEqual(details(envOnly), [
+      'environment uat added: where its members are reached and their digests read needs a human',
+    ]);
     assert.deepEqual(infos(envOnly), ['environments changed']);
+
+    // A shared environment's users are info; where a member is reached or its digest read is a finding.
+    const sit = baseJourney.environments.sit.members;
+    const withSit = (members: Record<string, unknown>) =>
+      rule(stringify({ ...baseJourney, environments: { ...baseJourney.environments, sit: { members } } }));
+    const usersOnly = withSit({ ...sit, orders: { ...sit.orders, users: { clerk: { token: '${SIT_KEY}' } } } });
+    assert.deepEqual(usersOnly.findings, []);
+    assert.deepEqual(infos(usersOnly), ['environments changed']);
+    assert.deepEqual(details(withSit({ ...sit, orders: { baseUrl: 'https://orders.elsewhere.example.test' } })), [
+      "environment sit: a member's baseUrl or versionPath changed",
+    ]);
+    assert.deepEqual(details(withSit({ ...sit, payments: { ...sit.payments, versionPath: '/static' } })), [
+      "environment sit: a member's baseUrl or versionPath changed",
+    ]);
+    // Dropping a shared environment is info: nothing can count on it any more.
+    const dropped = rule(stringify({ ...baseJourney, environments: { local: {} } }));
+    assert.deepEqual(dropped.findings, []);
 
     // Reordered keys / YAML comment only (same parsed values) -> no findings
     const reformatted = `# comment\nname: checkout\ntitle: Customer pays for cart\nmembers:\n  payments:\n    service: payments\n  orders:\n    service: orders\nwiring:\n  orders.payments: payments\nshared:\n  - [orders.events, payments.events]\nenvironments:\n  sit:\n    members:\n      payments: { baseUrl: https://payments.sit.example.test }\n      orders: { baseUrl: https://orders.sit.example.test }\n  local: {}\n`;

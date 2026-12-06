@@ -8,7 +8,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, posix, relative } from 'node:path';
 import { parse } from 'yaml';
 import { OpenApiContract, type DocumentedPair } from '../framework/http/openapi.ts';
 import { readProject } from '../framework/project.ts';
@@ -621,6 +621,32 @@ export function journeyRule(file: string, base: string | undefined, head: string
   if (stable(before.shared ?? []) !== stable(after.shared ?? [])) find('shared changed');
 
   if (stable(before.title) !== stable(after.title)) note('title changed');
+  // Where a shared environment's members are reached, and where their release digest is read, decides what a stage
+  // gate counts: pointing either somewhere else needs a human. Other environment settings (users) are info.
+  const sharedEnvs = (doc: Json) =>
+    Object.fromEntries(
+      Object.entries(isObject(doc.environments) ? doc.environments : {})
+        .filter(([name]) => name !== 'local')
+        .map(([name, env]) => [
+          name,
+          Object.fromEntries(
+            Object.entries(isObject(env) && isObject(env.members) ? env.members : {}).map(([member, m]) => [
+              member,
+              isObject(m) ? { baseUrl: m.baseUrl, versionPath: m.versionPath } : m,
+            ]),
+          ),
+        ]),
+    );
+  const [beforeShared, afterShared] = [sharedEnvs(before), sharedEnvs(after)];
+  for (const name of [...new Set([...Object.keys(beforeShared), ...Object.keys(afterShared)])].sort()) {
+    if (afterShared[name] === undefined) continue;
+    if (beforeShared[name] === undefined) {
+      find(`environment ${name} added: where its members are reached and their digests read needs a human`);
+      continue;
+    }
+    if (stable(beforeShared[name]) !== stable(afterShared[name]))
+      find(`environment ${name}: a member's baseUrl or versionPath changed`);
+  }
   if (stable(before.environments ?? {}) !== stable(after.environments ?? {})) note('environments changed');
   return result;
 }
@@ -1354,7 +1380,7 @@ export function guard(root: string, options: { service?: string; base: string | 
         }
         const members = isObject(parsed) && isObject(parsed.members) ? Object.values(parsed.members) : [];
         return members.flatMap((m) =>
-          isObject(m) && typeof m.spec === 'string' ? [`${dir}/${m.spec.replace(/^\.\//, '')}`] : [],
+          isObject(m) && typeof m.spec === 'string' ? [posix.normalize(`${dir}/${m.spec}`)] : [],
         );
       }),
     );

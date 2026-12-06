@@ -6,7 +6,7 @@
  * Every problem is collected and reported at once, in plain words; a journey with any problem is refused whole.
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { parse } from 'yaml';
 import { loadService, type SeededUser, type ServiceConfig } from '../config.ts';
 import { parseEnvironment, type EnvironmentDecl } from '../env/declare.ts';
@@ -214,7 +214,10 @@ export function readJourney(root: string, name: string): JourneyConfig {
           if (typeof spec !== 'string' || spec === '') add(`${at}.spec must be a path to its contract`);
           else {
             specPath = resolve(dir, spec);
-            if (!existsSync(specPath)) add(`${at}.spec: no file at ${specPath}`);
+            // Kept inside the journey directory, where the guard reads every edit to it as a contract change.
+            if (relative(dir, specPath).startsWith('..') || isAbsolute(spec))
+              add(`${at}.spec must be a file inside the journey directory, not ${spec}`);
+            else if (!existsSync(specPath)) add(`${at}.spec: no file at ${specPath}`);
           }
         }
         if (!environment) continue;

@@ -66,8 +66,8 @@ function flattenTopicSchema(schema: Json): Map<string, { type: string; required:
  *   `contractRule`. Missing consumer copy or missing provider spec yields `unknown`; any breaking finding yields
  *   `breaking`; otherwise `compatible`.
  * - Topic: every member's `environments.local.dependencies.<dep>.topics.<topic>.schema` in a shared group is compared.
- *   A property required by any copy must exist with the same type in every other copy, else `breaking` naming topic,
- *   property and members. A topic only one member declares a valid schema for is `compatible`.
+ *   A property required by any copy must be required, with the same type, in every other copy, else `breaking` naming
+ *   topic, property and members. A topic only one member declares a valid schema for is `compatible`.
  */
 export function checkWiring(journey: JourneyConfig): WiringResult {
   const byName = new Map(journey.members.map((m) => [m.name, m]));
@@ -122,7 +122,19 @@ export function checkWiring(journey: JourneyConfig): WiringResult {
         providerServiceYaml,
         providerServiceYaml,
       );
-      if (outcome.findings.length > 0) {
+      // A consumer copy that does not load hides removed responses (contractRule only notes it): not compatible.
+      const unloaded = outcome.info.filter((i) => i.detail.startsWith('the base contract did not load'));
+      if (outcome.findings.length === 0 && unloaded.length > 0) {
+        edges.push({
+          from: edge.from,
+          dependency: edge.dependency,
+          to: edge.to,
+          contract: 'unknown',
+          findings: unloaded.map(
+            (i) => `consumer ${edge.from}'s copy: ${i.detail.replace(/^the base contract/, 'it')}`,
+          ),
+        });
+      } else if (outcome.findings.length > 0) {
         edges.push({
           from: edge.from,
           dependency: edge.dependency,
@@ -201,6 +213,11 @@ export function checkWiring(journey: JourneyConfig): WiringResult {
             if (!copy.fields.has(prop)) {
               findings.push(
                 `topic ${topic}: property ${prop} required by ${requirers.join(', ')} is missing in ${copy.member}`,
+              );
+            } else if (copy.fields.get(prop)?.required !== true) {
+              // A copy that lets the field go missing lets its producer drop it: the copies must agree.
+              findings.push(
+                `topic ${topic}: property ${prop} required by ${requirers.join(', ')} is optional in ${copy.member}`,
               );
             }
           }
