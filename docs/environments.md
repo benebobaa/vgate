@@ -110,6 +110,16 @@ third party, a telemetry endpoint, a shared database). Attempts by dependencies 
 do not fail it. Limits: DNS shows names, not ports; a connection to a literal IP address is blocked by the network but
 not listed.
 
+## Journeys
+
+A cross-service journey (`journey.yaml`, docs/journeys.md) runs every member in one Compose project (`vgate-j-<journey>-<runId>`), on one `sealed` network with one `dns` and one `edge` (Toxiproxy, started with `-proxy-metrics`), labelled `dev.vgate.reports` and `dev.vgate.journey`:
+
+- **Apps and dependencies.** Each member's app gets the compose name `<member>-app`, and each of its private dependencies gets `<member>-<dependency>`. In-project members reuse the same context-hashed image name as `vgate up --service`; external members run their pinned digest image.
+- **Wiring edges.** A dependency listed in `journey.yaml`'s `wiring` (`<consumer>.<dependency>: <target>`) has no stub container at all: its placeholders in the consumer's `app.env` resolve to `<target>-app` through an edge proxy named `<consumer>-<dependency>`, whether or not the stub had `faults: true`. Unwired HTTP stubs stay WireMock containers held to their contracts.
+- **Shared dependencies.** Each group in `shared` starts one container named after its first entry (`<member>-<dependency>`), merging `topics` across the group (same topic with conflicting settings, or conflicting options/images, is refused) and resolving every member's placeholders for that entry to the shared container.
+- **Front proxies and traffic counters.** Every member's app is published to the host through a front proxy named `<member>-app` on the edge. Toxiproxy's `/metrics` counters measure bytes carried on every wiring edge and every front proxy since startup (after `journeyUp`'s own health probes), so the gate can catch unexercised edges or uncalled members.
+- **Outbound watch and lifecycle.** `dns` watches every container in the journey and attributes each outbound lookup to its member (`null` for `dns`, `edge`, and shared containers). State is written to `<reports>/env/journey-<name>.json` (`vgate.journey-env/1`). `vgate up --journey <name>` removes any prior run by label first, waits for every dependency healthy and set up, then starts member apps (providers before consumers) and waits for each healthy; `vgate down --journey <name>` destroys containers, networks and volumes even if the state file is gone.
+
 ## The catalog
 
 `kind:` names an entry of the catalog (`framework/env/catalog/`): `postgres`, `redis`, `kafka`, `wiremock`,
