@@ -1,0 +1,173 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { after, describe, it } from 'node:test';
+import { stringify } from 'yaml';
+import { JourneyConfigError, listJourneys, readJourney } from './config.ts';
+
+const temps: string[] = [];
+after(() => temps.forEach((d) => rmSync(d, { recursive: true, force: true })));
+const DIGEST = `sha256:${'f'.repeat(64)}`;
+
+function service(name: string, deps: Record<string, unknown>, stubs: Record<string, unknown> = {}) {
+  return stringify({
+    name,
+    spec: 'openapi.yaml',
+    environment: {
+      app: { image: `shop/${name}:dev`, port: 8080, health: '/health', env: {} },
+      dependencies: deps,
+    },
+    environments: {
+      local: { disposable: true, baseUrl: '{app.url}', users: {}, dependencies: stubs },
+    },
+  });
+}
+
+function project(files: Record<string, string>): string {
+  const root = mkdtempSync(join(tmpdir(), 'vgate-journey-'));
+  temps.push(root);
+  const all: Record<string, string> = {
+    'vgate.yaml': 'servicesDir: services\n',
+    'services/orders/service.yaml': service(
+      'orders',
+      { payments: { kind: 'wiremock', faults: true }, events: { kind: 'kafka' }, db: { kind: 'postgres' } },
+      { payments: { kind: 'http-stub', adminUrl: '{payments.adminUrl}', contract: 'deps/payments.openapi.yaml' } },
+    ),
+    'services/orders/openapi.yaml': 'openapi: 3.1.0\n',
+    'services/orders/deps/payments.openapi.yaml': 'openapi: 3.1.0\n',
+    'services/payments/service.yaml': service('payments', {
+      events: { kind: 'kafka' },
+      acquirer: { kind: 'wiremock' },
+    }),
+    'services/payments/openapi.yaml': 'openapi: 3.1.0\n',
+    ...files,
+  };
+  for (const [path, text] of Object.entries(all)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  }
+  return root;
+}
+
+const GOOD = {
+  name: 'checkout',
+  title: 'A customer pays; the payment service charges the card',
+  members: {
+    orders: { service: 'orders' },
+    payments: { service: 'payments' },
+    fraud: {
+      image: `registry.example/fraud@${DIGEST}`,
+      port: 8080,
+      health: '/health',
+      dependencies: { db: { kind: 'postgres' } },
+    },
+  },
+  wiring: { 'orders.payments': 'payments' },
+  shared: [['orders.events', 'payments.events']],
+  environments: {
+    local: {},
+    sit: {
+      members: {
+        orders: { baseUrl: 'https://orders.sit.example.test', users: { clerk: { token: 't' } } },
+        payments: { baseUrl: 'https://payments.sit.example.test', versionPath: '/version' },
+        fraud: { baseUrl: 'https://fraud.sit.example.test' },
+      },
+    },
+  },
+};
+
+function problems(journey: unknown, extra: Record<string, string> = {}): string {
+  const root = project({ 'services/checkout/journey.yaml': stringify(journey), ...extra });
+  try {
+    readJourney(root, 'checkout');
+    return '';
+  } catch (error) {
+    assert.ok(error instanceof JourneyConfigError, String(error));
+    return error.problems.join('\n');
+  }
+}
+
+describe('journey.yaml', () => {
+  it('reads members, wiring, shared groups and environments', () => {
+    const root = project({ 'services/checkout/journey.yaml': stringify(GOOD) });
+    assert.deepEqual(listJourneys(root), ['checkout']);
+    const j = readJourney(root, 'checkout');
+    assert.deepEqual(
+      j.members.map((m) => [m.name, m.service, m.digest]),
+      [
+        ['orders', 'orders', null],
+        ['payments', 'payments', null],
+        ['fraud', null, DIGEST],
+      ],
+    );
+    assert.equal(j.members[0].specPath, join(root, 'services/orders/openapi.yaml'));
+    assert.deepEqual(j.wiring, [
+      {
+        from: 'orders',
+        dependency: 'payments',
+        to: 'payments',
+        consumerContract: join(root, 'services/orders/deps/payments.openapi.yaml'),
+      },
+    ]);
+    assert.deepEqual(j.shared, [
+      {
+        entries: [
+          { member: 'orders', dependency: 'events' },
+          { member: 'payments', dependency: 'events' },
+        ],
+        kind: 'kafka',
+      },
+    ]);
+    assert.equal(j.environments.local.sealed, true);
+    assert.equal(j.environments.sit.sealed, false);
+    assert.equal(j.environments.sit.members.payments.versionPath, '/version');
+  });
+
+  it('refuses what a journey cannot run or prove, listing every problem', () => {
+    const p = problems({
+      ...GOOD,
+      title: '',
+      members: { ...GOOD.members, fraud: { image: 'registry.example/fraud:latest', port: 8080 } },
+      wiring: { 'orders.events': 'payments', 'orders.payments': 'orders', 'ghost.x': 'payments' },
+      shared: [['orders.events', 'payments.acquirer'], ['orders.db']],
+    });
+    assert.match(p, /title is required/);
+    assert.match(p, /must be pinned by digest/);
+    assert.match(p, /only an HTTP stub \(wiremock\) can be wired, events is kafka/);
+    assert.match(p, /cannot be wired to itself/);
+    assert.match(p, /no member ghost/);
+    assert.match(p, /must be one kind/);
+    assert.match(p, /at least 2/);
+  });
+
+  it('refuses a member without a sealed environment, a lone member, and a shared env that misses a member', () => {
+    assert.match(
+      problems(GOOD, {
+        'services/payments/service.yaml': stringify({
+          name: 'payments',
+          spec: 'openapi.yaml',
+          environments: { local: { baseUrl: 'http://127.0.0.1:1', users: {} } },
+        }),
+      }),
+      /declares no environment, so it cannot join a sealed journey/,
+    );
+    assert.match(
+      problems({ ...GOOD, members: { orders: { service: 'orders' } }, wiring: {}, shared: [] }),
+      /at least 2 members/,
+    );
+    const env = structuredClone(GOOD.environments);
+    delete (env.sit.members as Record<string, unknown>).fraud;
+    assert.match(problems({ ...GOOD, environments: env }), /sit\.members\.fraud is missing/);
+    assert.match(problems({ ...GOOD, name: 'other' }), /name must be checkout/);
+    assert.match(problems(GOOD, { 'services/checkout/service.yaml': 'name: checkout\n' }), /never both/);
+    assert.match(
+      problems({
+        ...GOOD,
+        wiring: { 'orders.payments': 'payments' },
+        shared: [['orders.payments', 'payments.acquirer']],
+      }),
+      /cannot also be shared/,
+    );
+  });
+});
