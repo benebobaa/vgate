@@ -6,18 +6,27 @@
  *
  *   tsx framework/ui/coverage.ts [--strict]
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import { parse } from 'yaml';
 import { testcaseNames } from '../../cli/junit.ts';
 import { fail, parseArgs } from '../cli/args.ts';
-import { loadService, reportsDir } from '../config.ts';
+import { loadService, projectRoot, reportsDir } from '../config.ts';
+import {
+  criteriaLines,
+  criteriaMarkdown,
+  headCommit,
+  runFromEnv,
+  writeCriteriaEvidence,
+} from '../criteria-evidence.ts';
 import { readIncidents } from '../incidents.ts';
 import { committedBaselines, comparedBaselines, uncomparedBaselines } from './baselines.ts';
 import { scenarioIds, uiCoverage } from './plan.ts';
 
 const args = parseArgs(process.argv.slice(2), ['strict']);
 const svc = loadService();
+// An earlier run's criteria.json must never survive a run that stops early.
+rmSync(resolve(reportsDir, 'coverage', 'criteria.json'), { force: true });
 const planFile = resolve(svc.dir, 'inventory.yaml');
 if (!existsSync(planFile))
   fail(`${svc.name}: no inventory.yaml; a UI service's plan is its coverage (docs/frontend.md)`);
@@ -35,6 +44,15 @@ const { untested, incidents, unguarded } = uiCoverage(ids, titles, readIncidents
 const uncompared = uncomparedBaselines(committedBaselines(svc.dir), comparedBaselines(reportsDir)).map((path) =>
   relative(svc.dir, path),
 );
+// Acceptance criteria (docs/criteria.md): proven only by tests in reports written since THIS gate run started.
+const criteria = writeCriteriaEvidence({
+  service: svc,
+  projectRoot,
+  reportsDir,
+  junitFiles: junit,
+  ...runFromEnv(),
+  commit: headCommit(projectRoot),
+});
 const covered = ids.length - untested.length;
 const percent = Math.round((covered / ids.length) * 1000) / 10;
 
@@ -54,6 +72,7 @@ writeFileSync(
       untested,
       incidents,
       uncomparedBaselines: uncompared,
+      ...(criteria ? { criteria: criteria.report } : {}),
     },
     null,
     2,
@@ -82,6 +101,7 @@ writeFileSync(
           '',
         ]
       : []),
+    ...criteriaMarkdown(criteria),
   ].join('\n'),
 );
 process.stdout.write(
@@ -91,6 +111,13 @@ process.stdout.write(
     untested.map((id) => `  UNTESTED   ${id}\n`).join('') +
     unguarded.map((i) => `  INCIDENT   ${i.detail}\n`).join('') +
     uncompared.map((path) => `  UNCOMPARED ${path} (a committed baseline no test compares)\n`).join('') +
+    criteriaLines(criteria)
+      .map((line) => `${line}\n`)
+      .join('') +
     `Report: ${relative(process.cwd(), resolve(outDir, 'coverage.md'))}\n`,
 );
-if (args.strict === true && (untested.length > 0 || unguarded.length > 0 || uncompared.length > 0)) process.exit(1);
+if (
+  args.strict === true &&
+  (untested.length > 0 || unguarded.length > 0 || uncompared.length > 0 || criteria?.failed === true)
+)
+  process.exit(1);

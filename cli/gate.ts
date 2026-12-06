@@ -16,22 +16,20 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { join, relative, sep } from 'node:path';
+import { join, relative } from 'node:path';
 import { loadService, type ServiceConfig } from '../framework/config.ts';
-import { CRITERIA_DIR, judgeCriteria, readCriteria, type RunTest } from '../framework/criteria.ts';
+import { criteriaLines, writeCriteriaEvidence } from '../framework/criteria-evidence.ts';
 import type { ProjectConfig } from '../framework/project.ts';
 import { checkRegistry, describeEntry, loadRegistry, registryPath, today } from '../framework/known-failures.ts';
 import {
-  CRITERIA_SCHEMA,
   validateCriteriaDocument,
   type CriteriaBinding,
   type CriteriaDocument,
   type CriteriaSummary,
-  type TestOutcome,
 } from '../packages/schema/criteria.ts';
 import { treeState, type TreeState } from './commit.ts';
 import { stackUp } from './doctor.ts';
-import { mergeSummaries, parseJunit, parseTestcases, testcaseNames, type TestSummary } from './junit.ts';
+import { mergeSummaries, parseJunit, testcaseNames, type TestSummary } from './junit.ts';
 import { CLI, EXIT, UsageError, tail, type Result } from './output.ts';
 import { prepare, stepEnv, withoutJudgeSecrets, type Runtime } from './runtime.ts';
 import { mobileCoverageStep, mobileKit, mobilePreflight, mobileTestStep, type MobileHooks } from './mobile.ts';
@@ -344,15 +342,7 @@ export function readCriteriaBinding(reports: string, service: string, since: num
   };
 }
 
-// eslint-disable-next-line no-control-regex
-const CONTROL_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
-const OUTCOME_MAP: Record<'pass' | 'fail' | 'skipped', TestOutcome> = {
-  pass: 'passed',
-  fail: 'failed',
-  skipped: 'skipped',
-};
-
-/** Evaluates acceptance criteria for a mobile service's coverage step using this run's Maestro JUnit reports. */
+/** A mobile service's coverage step judges its criteria from this run's Maestro reports (framework/criteria-evidence.ts). */
 function evaluateMobileCriteria(
   root: string,
   svc: ServiceConfig,
@@ -362,60 +352,31 @@ function evaluateMobileCriteria(
   testsRan: boolean,
   write: (line: string) => void,
 ): { failed: boolean } {
-  const outDir = join(reports, 'coverage');
-  const criteriaFile = join(outDir, 'criteria.json');
-  rmSync(criteriaFile, { force: true });
-  if (!existsSync(join(svc.dir, CRITERIA_DIR))) return { failed: false };
-  const criteriaFiles = readCriteria(svc.dir);
   const junitDir = join(reports, 'junit');
-  const startedMs = startedAt.getTime();
-  const junitFiles =
-    testsRan && existsSync(junitDir)
-      ? readdirSync(junitDir)
-          .filter((name) => /^maestro-.*\.xml$/.test(name))
-          .sort()
-          .map((name) => join(junitDir, name))
-          .filter((file) => fresh(file, startedMs))
-      : [];
-  const runTests: RunTest[] = junitFiles.flatMap((file) =>
-    parseTestcases(readFileSync(file, 'utf8')).map((tc) => ({
-      title: tc.title.replace(CONTROL_CHARS, ' ').slice(0, 500),
-      file: tc.file ? tc.file.replace(CONTROL_CHARS, ' ').slice(0, 512) : null,
-      outcome: OUTCOME_MAP[tc.result],
-    })),
-  );
-  const fileBase = relative(root, svc.dir).split(sep).join('/');
-  const judgement = judgeCriteria(criteriaFiles.stories, runTests, fileBase);
-  if (criteriaFiles.problems.length === 0) {
-    const doc: CriteriaDocument = {
-      schema: CRITERIA_SCHEMA,
-      service: svc.name,
-      commit: commitSha,
-      startedAt: startedAt.toISOString(),
-      summary: judgement.summary,
-      stories: judgement.stories,
-      unknown: judgement.unknown,
-    };
-    const docProblems = validateCriteriaDocument(doc);
-    if (docProblems.length > 0) {
-      throw new Error(`Invalid vgate.criteria/1 document produced by mobile coverage:\n  ${docProblems.join('\n  ')}`);
-    }
-    mkdirSync(outDir, { recursive: true });
-    writeFileSync(criteriaFile, `${JSON.stringify(doc, null, 2)}\n`);
-  }
-  const covFile = join(outDir, 'coverage.json');
+  const junitFiles = existsSync(junitDir)
+    ? readdirSync(junitDir)
+        .filter((name) => /^maestro-.*\.xml$/.test(name))
+        .sort()
+        .map((name) => join(junitDir, name))
+    : [];
+  const evidence = writeCriteriaEvidence({
+    service: svc,
+    projectRoot: root,
+    reportsDir: reports,
+    junitFiles,
+    runStarted: startedAt.toISOString(),
+    testsRan,
+    commit: commitSha,
+  });
+  if (!evidence) return { failed: false };
+  const covFile = join(reports, 'coverage', 'coverage.json');
   if (existsSync(covFile)) {
     const existing = JSON.parse(readFileSync(covFile, 'utf8')) as Record<string, unknown>;
-    existing.criteria = {
-      summary: judgement.summary,
-      failures: judgement.failures,
-      problems: criteriaFiles.problems,
-    };
+    existing.criteria = evidence.report;
     writeFileSync(covFile, JSON.stringify(existing, null, 2));
   }
-  for (const p of criteriaFiles.problems) write(`  CRITERIA FILE  ${p}`);
-  for (const f of judgement.failures) write(`  CRITERION  ${f}`);
-  return { failed: criteriaFiles.problems.length > 0 || judgement.failures.length > 0 };
+  for (const line of criteriaLines(evidence)) write(line);
+  return { failed: evidence.failed };
 }
 
 function expectations(root: string, svc: ServiceConfig): Record<string, string> {
