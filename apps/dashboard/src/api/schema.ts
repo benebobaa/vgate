@@ -3685,7 +3685,7 @@ export interface components {
             };
             change?: components["schemas"]["ChangeRef"];
             cost?: components["schemas"]["Cost"];
-            /** @description kind manual only (400 otherwise): the manual criteria this run evidences (docs/criteria.md) */
+            /** @description kind manual only (422 otherwise): the manual criteria this run evidences (docs/criteria.md) */
             criteria?: components["schemas"]["CriterionId"][];
             /** Format: date-time */
             startedAt: string;
