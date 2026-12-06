@@ -304,28 +304,33 @@ describe('coverage step: acceptance criteria', () => {
     assert.ok(cov.criteria.problems.length >= 2);
   });
 
-  it('reads reference criteria in services/example-orders/criteria/ORDERS.yaml with zero problems and matching test tags', () => {
-    const exampleDir = join(repo, 'services', 'example-orders');
-    const files = readCriteria(exampleDir);
-    assert.deepEqual(files.problems, []);
-    assert.equal(files.stories.length, 1);
-    const [orders] = files.stories;
-    assert.equal(orders.story, 'ORDERS');
-    const acceptedAuto = orders.criteria.filter((c) => c.status === 'accepted' && c.verifiedBy === 'auto');
-    const acceptedManual = orders.criteria.filter((c) => c.status === 'accepted' && c.verifiedBy === 'manual');
-    const drafts = orders.criteria.filter((c) => c.status === 'draft');
-    assert.equal(acceptedAuto.length, 3);
-    assert.equal(acceptedManual.length, 1);
-    assert.ok(acceptedManual[0].reason);
-    assert.equal(drafts.length, 1);
+  // The reference service lives in this repository only: the released runtime's selftest (a user's project) skips it.
+  const exampleDir = join(repo, 'services', 'example-orders');
+  it(
+    'reads reference criteria in services/example-orders/criteria/ORDERS.yaml with zero problems and matching test tags',
+    { skip: existsSync(exampleDir) ? false : 'services/example-orders is not in this checkout' },
+    () => {
+      const files = readCriteria(exampleDir);
+      assert.deepEqual(files.problems, []);
+      assert.equal(files.stories.length, 1);
+      const [orders] = files.stories;
+      assert.equal(orders.story, 'ORDERS');
+      const acceptedAuto = orders.criteria.filter((c) => c.status === 'accepted' && c.verifiedBy === 'auto');
+      const acceptedManual = orders.criteria.filter((c) => c.status === 'accepted' && c.verifiedBy === 'manual');
+      const drafts = orders.criteria.filter((c) => c.status === 'draft');
+      assert.equal(acceptedAuto.length, 3);
+      assert.equal(acceptedManual.length, 1);
+      assert.ok(acceptedManual[0].reason);
+      assert.equal(drafts.length, 1);
 
-    const specSources = [
-      readFileSync(join(exampleDir, 'tests', 'orders.spec.ts'), 'utf8'),
-      readFileSync(join(exampleDir, 'tests', 'mail.spec.ts'), 'utf8'),
-    ].join('\n');
-    const tagged = new Set(criterionTags(specSources));
-    for (const c of acceptedAuto) {
-      assert.ok(tagged.has(c.id), `expected example-orders tests to tag [${c.id}]`);
-    }
-  });
+      const specSources = [
+        readFileSync(join(exampleDir, 'tests', 'orders.spec.ts'), 'utf8'),
+        readFileSync(join(exampleDir, 'tests', 'mail.spec.ts'), 'utf8'),
+      ].join('\n');
+      const tagged = new Set(criterionTags(specSources));
+      for (const c of acceptedAuto) {
+        assert.ok(tagged.has(c.id), `expected example-orders tests to tag [${c.id}]`);
+      }
+    },
+  );
 });
