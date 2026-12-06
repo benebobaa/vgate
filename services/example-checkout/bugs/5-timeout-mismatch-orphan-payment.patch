@@ -1,0 +1,42 @@
+diff --git a/services/example-payments/service.yaml b/services/example-payments/service.yaml
+--- a/services/example-payments/service.yaml
++++ b/services/example-payments/service.yaml
+@@ -32,7 +32,7 @@
+       PAYMENTS_DB_URL: '{postgres.url}'
+       PAYMENTS_KAFKA_BROKERS: '{events.brokers}'
+       PAYMENTS_ACQUIRER_URL: '{acquirer.url}'
+-      PAYMENTS_ACQUIRER_TIMEOUT_MS: '1200'
++      PAYMENTS_ACQUIRER_TIMEOUT_MS: '3500'
+   dependencies:
+     postgres: { kind: postgres, options: { database: payments, user: payments, password: payments } }
+     events: { kind: kafka, topics: { payments.captured: { partitions: 3 } } }
+diff --git a/services/example-payments/app/server.ts b/services/example-payments/app/server.ts
+--- a/services/example-payments/app/server.ts
++++ b/services/example-payments/app/server.ts
+@@ -13,7 +13,7 @@
+ const port = Number(env('PAYMENTS_PORT', '8092'));
+ const apiKey = env('PAYMENTS_API_KEY', 'payments-key');
+ const acquirerUrl = env('PAYMENTS_ACQUIRER_URL', 'http://localhost:58082');
+-const acquirerTimeoutMs = Number(env('PAYMENTS_ACQUIRER_TIMEOUT_MS', '1200'));
++const acquirerTimeoutMs = Number(env('PAYMENTS_ACQUIRER_TIMEOUT_MS', '3500'));
+ const TOPIC = 'payments.captured';
+ 
+ const db = new pg.Pool({
+diff --git a/services/example-payments/tests/faults/acquirer.spec.ts b/services/example-payments/tests/faults/acquirer.spec.ts
+--- a/services/example-payments/tests/faults/acquirer.spec.ts
++++ b/services/example-payments/tests/faults/acquirer.spec.ts
+@@ -21,12 +21,12 @@
+   }) => {
+     const input = newCharge(unique);
+     await acquirerCaptures(stubs.acquirer, input, `acq_${unique('a')}`);
+-    await faults.latency('acquirer', 2_000);
++    await faults.latency('acquirer', 4_500);
+ 
+     const started = Date.now();
+     const res = await api.as('orders').post('/charges', { body: input });
+     expect(res.expectError(503)).toMatchObject({ code: 'unavailable' });
+-    expect(Date.now() - started).toBeLessThan(2_000);
++    expect(Date.now() - started).toBeLessThan(4_500);
+     expect(await storedPayments(db, input.customer)).toBe(0);
+     await events.expectNone(TOPIC, (e: PaymentCaptured) => e.customerId === input.customer);
+   });

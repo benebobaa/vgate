@@ -1,0 +1,57 @@
+# example-ledger: the fictional shop's double-entry ledger service. Consumes orders.created and payments.captured from
+# Kafka, books double-entry rows into its own Postgres, and serves GET /entries?order=<id>.
+name: example-ledger
+
+spec: openapi.yaml
+
+rules:
+  datetimeOffset: Z
+  strictResponseProperties: true
+  headers:
+    always:
+      X-Request-Id: '/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/'
+    withBody:
+      Content-Type: application/json
+    onStatus:
+      '401':
+        WWW-Authenticate: ApiKey
+
+schemathesis:
+  readOnlyMethods: [GET]
+  users: [auditor]
+  maxExamples: 25
+
+environment:
+  app:
+    build: { context: services/example-ledger/app }
+    port: 8093
+    health: /health
+    env:
+      LEDGER_PORT: '8093'
+      LEDGER_API_KEY: '${EXAMPLE_LEDGER_API_KEY:-ledger-key}'
+      LEDGER_DB_URL: '{postgres.url}'
+      LEDGER_KAFKA_BROKERS: '{events.brokers}'
+  dependencies:
+    postgres: { kind: postgres, options: { database: ledger, user: ledger, password: ledger } }
+    events:
+      kind: kafka
+      topics:
+        orders.created: { partitions: 3 }
+        payments.captured: { partitions: 3 }
+
+environments:
+  local:
+    disposable: true
+    baseUrl: '{app.url}'
+    healthPath: /health
+    auth: { header: X-Api-Key, scheme: '' }
+    db: { url: '{postgres.url}' }
+    users:
+      auditor: { token: '${EXAMPLE_LEDGER_API_KEY:-ledger-key}', role: auditor }
+    dependencies:
+      events:
+        kind: kafka
+        brokers: ['{events.brokers}']
+        topics:
+          orders.created: { schema: deps/events/orders.created.schema.json }
+          payments.captured: { schema: deps/events/payments.captured.schema.json }

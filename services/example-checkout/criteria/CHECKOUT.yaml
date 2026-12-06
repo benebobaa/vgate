@@ -1,0 +1,29 @@
+story: CHECKOUT
+title: Cross-service checkout from order creation through payment capture and ledger booking
+ticket: CHK-100
+url: https://tracker.example/browse/CHK-100
+criteria:
+  - id: CHECKOUT-AC1
+    status: accepted
+    priority: high
+    given: a customer checks out and the card acquirer captures the charge
+    when: POST /orders is submitted to orders with a fresh Idempotency-Key
+    then: orders returns 201 paid, payments records the captured charge and publishes payments.captured, ledger books exactly one balanced double-entry pair matching the order and capture reference, and orders sends one confirmation mail
+  - id: CHECKOUT-AC2
+    status: accepted
+    priority: high
+    given: a customer checks out and the card acquirer declines the charge
+    when: POST /orders is submitted to orders
+    then: orders returns 402 payment_declined, payments records no captured charge and publishes no payments.captured event, ledger books no entries, and orders sends no confirmation mail
+  - id: CHECKOUT-AC3
+    status: accepted
+    priority: high
+    given: a slow orders-payments edge causes the first POST /orders call to time out after payments has already captured the charge
+    when: the caller retries POST /orders with the same Idempotency-Key and body after the edge recovers
+    then: orders returns 201 with the same charge id, the acquirer is charged only once, payments stores one captured charge, and ledger books exactly one double-entry pair
+  - id: CHECKOUT-AC4
+    status: accepted
+    priority: high
+    given: a slow card acquirer during checkout
+    when: POST /orders is submitted to orders
+    then: the checkout ends in a consistent state with no orphan payment — never a captured payment without an order

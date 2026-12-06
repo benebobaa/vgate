@@ -34,6 +34,7 @@ environment:
       ORDERS_REDIS_URL: '{cache.url}'
       ORDERS_KAFKA_BROKERS: '{events.brokers}'
       ORDERS_PAYMENTS_URL: '{payments.url}' # through the edge (faults: true), so the tests can slow or cut it
+      ORDERS_PAYMENTS_KEY: '${EXAMPLE_PAYMENTS_API_KEY:-payments-key}'
       ORDERS_SMTP_HOST: '{mail.smtpHost}' # README rule 9
       ORDERS_SMTP_PORT: '{mail.smtpPort}'
       ORDERS_CALL_HOME: '${EXAMPLE_ORDERS_CALL_HOME:-}' # empty; the outbound self-check sets it (docs/environments.md)

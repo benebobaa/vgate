@@ -1,0 +1,94 @@
+# example-ledger (services/example-ledger/app/server.ts): the fictional shop's double-entry ledger service.
+# Consumes orders.created and payments.captured from Kafka, books balanced debit/credit entries when a payment is
+# captured for a known order, and exposes GET /entries?order=<id>.
+openapi: 3.1.0
+info:
+  title: Ledger API (framework cross-service journey reference)
+  version: 1.0.0
+security:
+  - apiKey: []
+paths:
+  /health:
+    get:
+      operationId: health
+      security: []
+      responses:
+        '200':
+          description: The service is up and reaches its database and Kafka consumer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+  /entries:
+    get:
+      operationId: listEntries
+      description: Returns the double-entry ledger rows booked for an order.
+      parameters:
+        - name: order
+          in: query
+          required: true
+          description: The order UUID
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The ledger entries booked for the order (empty if none have been booked)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntriesResponse'
+        '400':
+          description: Missing or invalid order query parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: No API key, or an unknown one
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+components:
+  securitySchemes:
+    apiKey:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+  schemas:
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [UP] }
+    Currency:
+      type: string
+      enum: [IDR, USD]
+    LedgerEntry:
+      type: object
+      required: [id, orderId, chargeId, acquirerRef, account, side, amount, currency, capturedAt, bookedAt]
+      properties:
+        id: { type: string, format: uuid }
+        orderId: { type: string, format: uuid }
+        chargeId: { type: string, minLength: 1 }
+        acquirerRef: { type: string, minLength: 1 }
+        account: { type: string, enum: [customer_receivable, revenue] }
+        side: { type: string, enum: [debit, credit] }
+        amount: { type: integer, minimum: 1, description: In the currency's minor unit }
+        currency: { $ref: '#/components/schemas/Currency' }
+        capturedAt: { type: string, format: date-time }
+        bookedAt: { type: string, format: date-time }
+    EntriesResponse:
+      type: object
+      required: [orderId, entries]
+      properties:
+        orderId: { type: string, format: uuid }
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/LedgerEntry'
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error: { type: string, enum: [bad_request, unauthorized, not_found] }
+        message: { type: string }

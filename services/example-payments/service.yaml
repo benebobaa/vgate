@@ -1,0 +1,63 @@
+# example-payments: the fictional shop's payment service. Runs in its own sealed environment (`environment:`),
+# talking to its own Postgres, Kafka (`payments.captured`) and a stubbed third-party card acquirer (`acquirer`).
+name: example-payments
+
+spec: openapi.yaml
+
+rules:
+  datetimeOffset: Z
+  strictResponseProperties: true
+  headers:
+    always:
+      X-Request-Id: '/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/'
+    withBody:
+      Content-Type: application/json
+    onStatus:
+      '401':
+        WWW-Authenticate: ApiKey
+
+schemathesis:
+  readOnlyMethods: [GET]
+  users: [orders]
+  maxExamples: 25
+
+environment:
+  app:
+    build: { context: services/example-payments/app }
+    port: 8092
+    health: /health
+    env:
+      PAYMENTS_PORT: '8092'
+      PAYMENTS_API_KEY: '${EXAMPLE_PAYMENTS_API_KEY:-payments-key}'
+      PAYMENTS_DB_URL: '{postgres.url}'
+      PAYMENTS_KAFKA_BROKERS: '{events.brokers}'
+      PAYMENTS_ACQUIRER_URL: '{acquirer.url}'
+      PAYMENTS_ACQUIRER_TIMEOUT_MS: '1200'
+  dependencies:
+    postgres: { kind: postgres, options: { database: payments, user: payments, password: payments } }
+    events: { kind: kafka, topics: { payments.captured: { partitions: 3 } } }
+    acquirer: { kind: wiremock, faults: true }
+
+environments:
+  local:
+    disposable: true
+    baseUrl: '{app.url}'
+    healthPath: /health
+    auth: { header: X-Api-Key, scheme: '' }
+    db: { url: '{postgres.url}' }
+    users:
+      orders: { token: '${EXAMPLE_PAYMENTS_API_KEY:-payments-key}', role: service }
+    dependencies:
+      acquirer:
+        kind: http-stub
+        adminUrl: '{acquirer.adminUrl}'
+        contract: deps/acquirer.openapi.yaml
+        proxy: '{acquirer.proxy}'
+      events:
+        kind: kafka
+        brokers: ['{events.brokers}']
+        topics:
+          payments.captured: { schema: deps/events/payments.captured.schema.json }
+      proxies:
+        kind: toxiproxy
+        url: '{edge.api}'
