@@ -53,6 +53,13 @@ import { VERSION } from './version.ts';
 import { exchangeOidc, OidcError, parseOidcProvider, type OidcProvider } from './ci-oidc.ts';
 import { ciOidcClaims, signEvidence } from '../packages/verification/signing.ts';
 import {
+  CRITERIA_SCHEMA,
+  sameSummary,
+  validateCriteriaDocument,
+  type CriteriaDocument,
+  type CriteriaSummary,
+} from '../packages/schema/criteria.ts';
+import {
   BUNDLE_SCHEMA,
   CHANGE_ID,
   changeIdOf,
@@ -238,6 +245,8 @@ export interface Candidate {
   signed: boolean;
   /** When the envelope was signed, for a signed document. */
   signedAt?: string;
+  /** Gate bundles only: `coverage/criteria.json` when present on disk (untracked, regular file) and bound by verdict.json. */
+  criteriaFile?: FileEntry;
   artifacts: Array<FileEntry & { kind: ArtifactKind; test?: string }>;
   /** What was noticed while its artifacts were gathered (a JUnit report that could not be read). */
   warnings: string[];
@@ -389,7 +398,11 @@ function artifactsOf(
       add(under('test-results').filter(fresh), (f) => testResultKind(f.rel));
       add(directly('gate', /\.log$/i), 'log');
       add(under('ui'), (f) => (IMAGE.test(f.rel) ? 'screenshot' : 'other'));
-      add(under('coverage'), 'report');
+      // coverage/criteria.json is never an artifact: it travels as a vgate.criteria/1 document only when verdict.json binds it.
+      add(
+        under('coverage').filter((f) => f.rel !== 'coverage/criteria.json'),
+        'report',
+      );
       // A mobile service's findings (crashes, ANRs, accessibility): one JSON object per line.
       add(
         under('mobile').filter((f) => f.rel.endsWith('.jsonl') && fresh(f)),
@@ -474,11 +487,16 @@ export function collect(
     const service = typeof parsed.payload.service === 'string' ? parsed.payload.service : undefined;
     if (filter.service !== undefined && service !== filter.service) continue;
     const warnings: string[] = [];
+    const criteriaFile =
+      known.kind === 'gate' && parsed.payload.criteria !== undefined
+        ? files.find((f) => f.rel === 'coverage/criteria.json')
+        : undefined;
     candidates.push({
       kind: known.kind,
       document: { ...file, size: bytes.length },
       bytes,
       ...parsed,
+      ...(criteriaFile ? { criteriaFile } : {}),
       artifacts: artifactsOf(known.kind, parsed.payload, files, reportsDir, warnings),
       warnings,
     });
@@ -1020,10 +1038,16 @@ export interface Prepared {
   blobs: Map<string, string>;
   /** Files left out of this bundle, and why. */
   warnings: string[];
+  /** Problems with secondary bound documents (e.g. coverage/criteria.json); preserved across manifest revalidation. */
+  bindingProblems?: string[];
   /** Why this bundle cannot be pushed at all; empty when it can. */
   problems: string[];
   /** Which message decided `change.revert`. */
   revertFrom?: string;
+}
+
+function revalidate(p: Prepared): void {
+  p.problems = [...(p.bindingProblems ?? []), ...validateManifest(p.manifest)];
 }
 
 /** The bundle of one document: its files hashed, its manifest filled and validated. */
@@ -1075,6 +1099,85 @@ export async function prepare(reportsDir: string, candidate: Candidate, ctx: Bun
   const verdict = verdictOf(kind, payload);
   const service = str(payload.service);
   const commit = commitOf(kind, payload, ctx.ci, ctx.cwd);
+  const bindingProblems: string[] = [];
+  if (kind === 'gate' && payload.criteria !== undefined) {
+    const rawBinding = payload.criteria as Record<string, unknown> | null;
+    const expectedSha =
+      typeof rawBinding === 'object' && rawBinding !== null && typeof rawBinding.sha256 === 'string'
+        ? rawBinding.sha256
+        : undefined;
+    const expectedSummary =
+      typeof rawBinding === 'object' &&
+      rawBinding !== null &&
+      typeof rawBinding.summary === 'object' &&
+      rawBinding.summary !== null
+        ? (rawBinding.summary as CriteriaSummary)
+        : undefined;
+    if (!expectedSha || !/^[0-9a-f]{64}$/.test(expectedSha) || !expectedSummary) {
+      bindingProblems.push('verdict.json has an invalid criteria binding');
+    } else if (!candidate.criteriaFile) {
+      bindingProblems.push(
+        'verdict.json binds coverage/criteria.json, but coverage/criteria.json is missing (or committed/symlinked)',
+      );
+    } else if (candidate.criteriaFile.size > LIMITS.maxDocumentBytes) {
+      bindingProblems.push(
+        `coverage/criteria.json is ${candidate.criteriaFile.size} bytes, over the document limit of ${LIMITS.maxDocumentBytes}`,
+      );
+    } else {
+      let criteriaBytes: Buffer | undefined;
+      try {
+        criteriaBytes = readInside(reportsDir, candidate.criteriaFile.abs);
+      } catch (error) {
+        bindingProblems.push(`coverage/criteria.json cannot be read: ${printable((error as Error).message)}`);
+      }
+      if (criteriaBytes) {
+        const actualSha = createHash('sha256').update(criteriaBytes).digest('hex');
+        if (actualSha !== expectedSha) {
+          bindingProblems.push(
+            `coverage/criteria.json does not match verdict.json (sha256 ${actualSha.slice(0, 12)} != ${expectedSha.slice(0, 12)})`,
+          );
+        } else {
+          let parsedCriteria: unknown;
+          try {
+            parsedCriteria = JSON.parse(criteriaBytes.toString('utf8'));
+          } catch {
+            bindingProblems.push('coverage/criteria.json is not valid JSON');
+          }
+          if (parsedCriteria !== undefined) {
+            const docProblems = validateCriteriaDocument(parsedCriteria);
+            if (docProblems.length > 0) {
+              bindingProblems.push(`coverage/criteria.json is not valid: ${docProblems.join('; ')}`);
+            } else {
+              const doc = parsedCriteria as CriteriaDocument;
+              if (!sameSummary(doc.summary, expectedSummary)) {
+                bindingProblems.push('coverage/criteria.json summary does not match verdict.json');
+              }
+              if (doc.service !== service) {
+                bindingProblems.push(
+                  `coverage/criteria.json is for service ${printable(doc.service)}, not ${printable(service ?? 'none')}`,
+                );
+              }
+              if (doc.commit !== commit.sha) {
+                bindingProblems.push(
+                  `coverage/criteria.json is for commit ${doc.commit ?? 'none'}, not ${commit.sha ?? 'none'}`,
+                );
+              }
+              if (bindingProblems.length === 0) {
+                if (!blobs.has(actualSha)) blobs.set(actualSha, candidate.criteriaFile.abs);
+                documents.push({
+                  path: 'coverage/criteria.json',
+                  sha256: actualSha,
+                  size: criteriaBytes.length,
+                  mediaType: 'application/json',
+                  schema: CRITERIA_SCHEMA,
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+  }
   const reverted = ctx.change?.id !== undefined ? revertOf(ctx.change, commit.sha) : undefined;
   const manifest: BundleManifest = {
     schema: BUNDLE_SCHEMA,
@@ -1106,8 +1209,16 @@ export async function prepare(reportsDir: string, candidate: Candidate, ctx: Bun
     documents,
     artifacts,
   };
-  const problems = validateManifest(manifest);
-  return { candidate, manifest, blobs, warnings, problems, ...(reverted ? { revertFrom: reverted.from } : {}) };
+  const problems = [...bindingProblems, ...validateManifest(manifest)];
+  return {
+    candidate,
+    manifest,
+    blobs,
+    warnings,
+    ...(bindingProblems.length > 0 ? { bindingProblems } : {}),
+    problems,
+    ...(reverted ? { revertFrom: reverted.from } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1537,7 +1648,7 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
   if (options.job !== undefined)
     for (const p of prepared) {
       p.manifest.job = { id: options.job.toLowerCase() };
-      p.problems = validateManifest(p.manifest);
+      revalidate(p);
     }
   // The cost is the change's, not each document's: it goes on one bundle of the push (the decision's when there is
   // one, else the gate's, else the first), so summing per change counts it once per push.
@@ -1548,7 +1659,7 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
       prepared.find((p) => p.manifest.kind === 'gate') ??
       prepared[0];
     carrier.manifest.cost = cost;
-    carrier.problems = validateManifest(carrier.manifest);
+    revalidate(carrier);
   }
 
   if (options.dryRun) {
@@ -1635,7 +1746,7 @@ export async function push(project: ProjectConfig | undefined, options: PushOpti
     for (const p of prepared) {
       p.manifest.project = projectSlug;
       p.manifest.id = bundleId(projectSlug, stage, p.manifest.kind, p.manifest.documents[0].sha256);
-      p.problems = validateManifest(p.manifest);
+      revalidate(p);
     }
   }
 

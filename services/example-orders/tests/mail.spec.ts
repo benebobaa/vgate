@@ -28,7 +28,7 @@ test.describe('POST /orders: the confirmation mail', () => {
     expect((await inbox.messages()).filter((m) => m.to.includes(to))).toHaveLength(1);
   });
 
-  test('[ORD-402-MAIL] an order whose payment is declined sends no mail (rules 5, 9)', async ({
+  test('[ORD-402-MAIL] an order whose payment is declined sends no mail (rules 5, 9) [ORDERS-AC3]', async ({
     api,
     stubs,
     inbox,

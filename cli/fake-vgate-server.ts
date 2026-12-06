@@ -18,6 +18,13 @@ import {
 import type { AddressInfo } from 'node:net';
 import { canonicalJson, verifyEvidenceSignature, type SignedEnvelope } from '../packages/verification/signing.ts';
 import { outcomeOf, validateManifest, type BundleManifest } from '../packages/schema/bundle.ts';
+import {
+  CRITERIA_SCHEMA,
+  sameSummary,
+  validateCriteriaDocument,
+  type CriteriaDocument,
+  type CriteriaSummary,
+} from '../packages/schema/criteria.ts';
 
 export interface FakeRunner {
   id: string;
@@ -653,6 +660,11 @@ export async function startFakeServer(): Promise<FakeServer> {
       const manifest = envelope.payload;
       const problems = validateManifest(manifest);
       if (problems.length > 0) return refuse(422, 'unprocessable', 'the manifest is not valid', problems);
+      const criteriaDocs = manifest.documents.filter((d) => d.schema === CRITERIA_SCHEMA);
+      if (criteriaDocs.length > 0 && manifest.kind !== 'gate')
+        return refuse(422, 'unprocessable', `${CRITERIA_SCHEMA} is only allowed in gate bundles`);
+      if (criteriaDocs.length > 1)
+        return refuse(422, 'unprocessable', `a gate bundle may carry at most one ${CRITERIA_SCHEMA} document`);
       if (manifest.project !== runner.project)
         return refuse(403, 'forbidden', `this runner belongs to project ${runner.project}, not ${manifest.project}`);
       if (runner.ci && !runner.ci.identity.pushStages.includes(manifest.stage))
@@ -697,10 +709,28 @@ export async function startFakeServer(): Promise<FakeServer> {
       const missing = [...new Set(files.map((f) => f.sha256).filter((s) => !state.blobs.has(s)))];
       if (missing.length > 0) return refuse(422, 'unprocessable', `${missing.length} blobs are still missing`);
       // The cross-check: each document, unwrapped from its own signature envelope, must say what the manifest says.
+      const criteriaDocs = bundle.manifest.documents.filter((d) => d.schema === CRITERIA_SCHEMA);
+      if (criteriaDocs.length > 0 && bundle.manifest.kind !== 'gate')
+        return refuse(422, 'unprocessable', `${CRITERIA_SCHEMA} is only allowed in gate bundles`);
+      let verdictPayload: Record<string, unknown> | undefined;
+      let criteriaEntry: { doc: BundleManifest['documents'][number]; payload: CriteriaDocument } | undefined;
       for (const doc of bundle.manifest.documents) {
-        const raw = JSON.parse(state.blobs.get(doc.sha256)!.toString('utf8')) as Record<string, unknown>;
+        let raw: Record<string, unknown>;
+        try {
+          raw = JSON.parse(state.blobs.get(doc.sha256)!.toString('utf8')) as Record<string, unknown>;
+        } catch {
+          return refuse(422, 'unprocessable', `${doc.path}: not valid JSON`);
+        }
         const payload = (raw.signature && raw.payload ? raw.payload : raw) as Record<string, unknown>;
         if (payload.schema !== doc.schema) return refuse(422, 'unprocessable', `${doc.path}: schema differs`);
+        if (doc.schema === CRITERIA_SCHEMA) {
+          const problems = validateCriteriaDocument(payload);
+          if (problems.length > 0)
+            return refuse(422, 'unprocessable', `${doc.path}: invalid criteria document`, problems);
+          criteriaEntry = { doc, payload: payload as unknown as CriteriaDocument };
+          continue;
+        }
+        if (doc.schema === 'vgate.verdict/1' && bundle.manifest.kind === 'gate') verdictPayload = payload;
         const word = String(payload.verdict ?? payload.decision);
         // An agent runner's documents: the outcome follows the document's fields, not its word (docs/agents.md).
         if (bundle.manifest.kind === 'verification' || bundle.manifest.kind === 'reproduction') {
@@ -710,6 +740,29 @@ export async function startFakeServer(): Promise<FakeServer> {
         }
         if (word !== bundle.manifest.verdict || outcomeOf(word) !== bundle.manifest.outcome)
           return refuse(422, 'unprocessable', `${doc.path} says ${word}, the manifest ${bundle.manifest.verdict}`);
+      }
+      if (bundle.manifest.kind === 'gate') {
+        const binding = verdictPayload?.criteria as { sha256?: unknown; summary?: unknown } | undefined;
+        if (binding !== undefined && !criteriaEntry)
+          return refuse(422, 'unprocessable', 'verdict.json binds criteria.json, but the bundle does not carry it');
+        if (criteriaEntry) {
+          if (
+            typeof binding !== 'object' ||
+            binding === null ||
+            typeof binding.sha256 !== 'string' ||
+            typeof binding.summary !== 'object' ||
+            binding.summary === null
+          )
+            return refuse(422, 'unprocessable', 'verdict.json does not bind criteria.json');
+          if (criteriaEntry.doc.sha256 !== binding.sha256)
+            return refuse(422, 'unprocessable', 'criteria.json sha256 does not match verdict.json');
+          if (!sameSummary(criteriaEntry.payload.summary, binding.summary as CriteriaSummary))
+            return refuse(422, 'unprocessable', 'criteria.json summary differs from verdict.json');
+          if (criteriaEntry.payload.service !== bundle.manifest.service)
+            return refuse(422, 'unprocessable', 'criteria.json service differs from manifest');
+          if (criteriaEntry.payload.commit !== bundle.manifest.commit.sha)
+            return refuse(422, 'unprocessable', 'criteria.json commit differs from manifest');
+        }
       }
       bundle.state = 'complete';
       bundle.runId ??= randomUUID();
