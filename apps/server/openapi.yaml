@@ -55,6 +55,7 @@ tags:
   - name: releases
   - name: ci
   - name: criteria
+  - name: journeys
   - name: health
 
 paths:
@@ -1418,6 +1419,50 @@ paths:
         '400': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/journeys:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      tags: [journeys]
+      summary: Each cross-service journey's newest completed run on a branch (docs/journeys.md)
+      description: |
+        For every journey (or the one named), the newest completed run of kind `journey` whose commit branch is `branch`
+        (default `main`), with its members, its wiring edges, its verdict and the tests a shared environment did not
+        run. A journey with no run on the branch is not listed. Verdicts are the CLI's, never recomputed. Members and
+        read tokens.
+      parameters:
+        - { name: branch, in: query, schema: { type: string, minLength: 1, maxLength: 255 } }
+        - { name: journey, in: query, schema: { $ref: '#/components/schemas/JourneyName' } }
+      responses:
+        '200':
+          {
+            description: the journeys,
+            content: { application/json: { schema: { $ref: '#/components/schemas/ProjectJourneys' } } },
+          }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/releases/{version}/journeys:
+    parameters: [{ $ref: '#/components/parameters/Slug' }, { $ref: '#/components/parameters/ReleaseVersion' }]
+    get:
+      tags: [journeys]
+      summary: A release's journeys per stage, from the journey runs of its commit on its digests
+      description: |
+        For each requested stage (`stage`, or every stage the release has reached): every journey the stage requires
+        (`requireJourneys`) and every other journey that ran there, each with the newest completed journey run of the
+        release commit at that stage that counts for the release (a run counts when every member that is a service of
+        the release names exactly the release's digest for it, and every other member carries a digest), or `run: null`
+        when none does. `met` is the `requireJourneys` rule (docs/journeys.md) whether or not the stage requires any
+        journey. Members and read tokens.
+      parameters:
+        - { name: stage, in: query, schema: { $ref: '#/components/schemas/StageName' } }
+      responses:
+        '200':
+          {
+            description: the release's journeys,
+            content: { application/json: { schema: { $ref: '#/components/schemas/ReleaseJourneys' } } },
+          }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /projects/{slug}/ci-identities:
     parameters: [{ $ref: '#/components/parameters/Slug' }]
     get:
@@ -1717,6 +1762,7 @@ components:
             verification,
             reproduction,
             manual,
+            journey,
             other,
           ],
       }
@@ -1811,6 +1857,11 @@ components:
             uniqueItems: true,
             items: { $ref: '#/components/schemas/CriterionId' },
             description: 'kind manual only (422 otherwise): the manual criteria this run evidences (docs/criteria.md)',
+          }
+        journey:
+          {
+            $ref: '#/components/schemas/ManifestJourney',
+            description: 'required for kind journey, refused (422) on any other kind (docs/journeys.md)',
           }
         startedAt: { type: string, format: date-time }
         finishedAt: { type: string, format: date-time }
@@ -2691,6 +2742,104 @@ components:
       properties:
         version: { type: string }
         stages: { type: array, items: { $ref: '#/components/schemas/StageCriteria' } }
+    JourneyName: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,62}$' }
+    ManifestJourney:
+      type: object
+      required: [name, env, members]
+      additionalProperties: false
+      properties:
+        name: { $ref: '#/components/schemas/JourneyName' }
+        env: { type: string, pattern: '^[a-z0-9][a-z0-9_-]{0,31}$', description: 'local (sealed) or a stage environment' }
+        members:
+          type: array
+          minItems: 2
+          maxItems: 30
+          items:
+            type: object
+            required: [name, service, digest]
+            additionalProperties: false
+            properties:
+              name: { $ref: '#/components/schemas/JourneyName' }
+              service:
+                {
+                  type: [string, 'null'],
+                  pattern: '^[a-z0-9][a-z0-9-]{0,62}$',
+                  description: "the project's service; null for a member from outside the project",
+                }
+              digest:
+                {
+                  oneOf: [{ $ref: '#/components/schemas/BuildDigest' }, { type: 'null' }],
+                  description: null for a local build of a sealed run,
+                }
+    JourneyContractState: { type: string, enum: [compatible, breaking, unknown] }
+    JourneyMember:
+      type: object
+      required: [name, service, image, digest]
+      properties:
+        name: { $ref: '#/components/schemas/JourneyName' }
+        service: { type: [string, 'null'] }
+        image: { type: [string, 'null'], description: 'the image run (sealed runs); null on a shared environment' }
+        digest: { oneOf: [{ $ref: '#/components/schemas/BuildDigest' }, { type: 'null' }] }
+    JourneyEdge:
+      type: object
+      required: [from, dependency, to, contract, bytes]
+      properties:
+        from: { $ref: '#/components/schemas/JourneyName' }
+        dependency: { type: string, description: "the consumer's dependency the edge replaces" }
+        to: { $ref: '#/components/schemas/JourneyName' }
+        contract: { $ref: '#/components/schemas/JourneyContractState' }
+        bytes:
+          {
+            type: [integer, 'null'],
+            minimum: 0,
+            description: traffic the edge carried during the run; null on a shared environment,
+          }
+    JourneyRun:
+      type: object
+      required: [journey, runId, commitSha, env, sealed, verdict, outcome, partial, at, members, edges, notRun]
+      properties:
+        journey: { $ref: '#/components/schemas/JourneyName' }
+        runId: { type: string, format: uuid }
+        commitSha: { type: [string, 'null'] }
+        env: { type: string }
+        sealed: { type: boolean }
+        verdict: { type: string }
+        outcome: { $ref: '#/components/schemas/Outcome' }
+        partial: { type: boolean, description: 'a member without a digest on a shared environment, or steps left out' }
+        at: { type: string, format: date-time }
+        members: { type: array, items: { $ref: '#/components/schemas/JourneyMember' } }
+        edges: { type: array, items: { $ref: '#/components/schemas/JourneyEdge' } }
+        notRun:
+          { type: array, items: { type: string }, description: 'tests tagged @sealed that a shared environment skipped' }
+    ProjectJourneys:
+      type: object
+      required: [branch, journeys]
+      properties:
+        branch: { type: string }
+        journeys: { type: array, items: { $ref: '#/components/schemas/JourneyRun' } }
+    StageJourney:
+      type: object
+      required: [journey, required, run, reasons]
+      properties:
+        journey: { $ref: '#/components/schemas/JourneyName' }
+        required: { type: boolean, description: "named in the stage's requireJourneys" }
+        run: { oneOf: [{ $ref: '#/components/schemas/JourneyRun' }, { type: 'null' }] }
+        reasons: { type: array, items: { type: string }, description: why this journey does not count for the stage }
+    StageJourneys:
+      type: object
+      required: [stage, required, met, journeys, reasons]
+      properties:
+        stage: { $ref: '#/components/schemas/StageName' }
+        required: { type: array, items: { $ref: '#/components/schemas/JourneyName' }, description: the stage's requireJourneys }
+        met: { type: boolean }
+        journeys: { type: array, items: { $ref: '#/components/schemas/StageJourney' } }
+        reasons: { type: array, items: { type: string }, description: why `met` is false }
+    ReleaseJourneys:
+      type: object
+      required: [version, stages]
+      properties:
+        version: { type: string }
+        stages: { type: array, items: { $ref: '#/components/schemas/StageJourneys' } }
     SignOffRole: { type: string, enum: [stakeholder, qa_lead, admin] }
     SignOffPolicy:
       type: object
@@ -2707,7 +2856,7 @@ components:
           }
     Stage:
       type: object
-      required: [name, signOff, requireCriteria]
+      required: [name, signOff, requireCriteria, requireJourneys]
       properties:
         name: { $ref: '#/components/schemas/StageName' }
         signOff: { $ref: '#/components/schemas/SignOffPolicy' }
@@ -2715,6 +2864,14 @@ components:
           {
             type: boolean,
             description: 'leaving this stage needs every accepted criterion proven here (docs/criteria.md)',
+          }
+        requireJourneys:
+          {
+            type: array,
+            uniqueItems: true,
+            maxItems: 50,
+            items: { $ref: '#/components/schemas/JourneyName' },
+            description: 'leaving this stage needs each named journey passed here on the release (docs/journeys.md)',
           }
     StageInput:
       type: object
@@ -2724,6 +2881,14 @@ components:
         name: { $ref: '#/components/schemas/StageName' }
         signOff: { $ref: '#/components/schemas/SignOffPolicy' }
         requireCriteria: { type: boolean, default: false }
+        requireJourneys:
+          {
+            type: array,
+            uniqueItems: true,
+            maxItems: 50,
+            items: { $ref: '#/components/schemas/JourneyName' },
+            default: [],
+          }
     StageLadderInput:
       type: object
       required: [stages]

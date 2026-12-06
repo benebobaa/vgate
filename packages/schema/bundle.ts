@@ -22,6 +22,7 @@ export const BUNDLE_KINDS = [
   'verification',
   'reproduction',
   'manual',
+  'journey',
   'other',
 ] as const;
 export type BundleKind = (typeof BUNDLE_KINDS)[number];
@@ -114,12 +115,25 @@ export interface BundleManifest {
    * evidence about criteria travels as a `vgate.criteria/1` document instead.
    */
   criteria?: string[];
+  /**
+   * `kind: journey` only, and required there: the cross-service journey this run judged (docs/journeys.md). `service`
+   * is then the journey's name; `members` names every service the journey ran with and its build digest (null for a
+   * local build in a sealed run).
+   */
+  journey?: ManifestJourney;
   startedAt: string;
   finishedAt: string;
   /** The vgate version that produced it. */
   vgateVersion: string;
   documents: BundleDocument[];
   artifacts: BundleArtifact[];
+}
+
+export interface ManifestJourney {
+  name: string;
+  /** `local` (sealed) or the stage environment it ran against. */
+  env: string;
+  members: Array<{ name: string; service: string | null; digest: string | null }>;
 }
 
 /** Per-file limits the server enforces; the CLI checks them first so a push fails fast and says why. */
@@ -141,6 +155,8 @@ const SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const STAGE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 /** An OCI content digest: `algorithm:encoded` (the OCI image spec grammar); a release binds `sha256:<64 hex>` ones. */
 const BUILD_DIGEST = /^[a-z0-9]+(?:[+._-][a-z0-9]+)*:[a-zA-Z0-9=_-]+$/;
+/** The digest a release binds (packages/schema: BuildDigest in the API contract). */
+const RELEASE_DIGEST = /^sha256:[0-9a-f]{64}$/;
 const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*(;\s*[a-z0-9-]+=[a-z0-9._-]+)?$/i;
 
 /**
@@ -265,6 +281,13 @@ export function validateManifest(value: unknown): string[] {
     else if (new Set(criteria).size !== criteria.length) add('criteria must not repeat an id');
   }
 
+  const journey = m.journey;
+  if (m.kind === 'journey' && journey === undefined) add('a journey bundle needs journey');
+  if (journey !== undefined) {
+    if (m.kind !== 'journey') add('journey is only for journey bundles');
+    else problems.push(...journeyProblems(journey, m.service as string | undefined));
+  }
+
   const seen = new Set<string>();
   let total = 0;
   let count = 0;
@@ -382,4 +405,35 @@ export function changeIdOf(
 /** Whether a commit message undoes an earlier commit (`git revert`'s own wording, as GitHub and GitLab keep it). */
 export function isRevertMessage(message: string): boolean {
   return /^Revert "/.test(message) || /^This reverts commit [0-9a-f]{7,64}/m.test(message);
+}
+
+/** The problems with a manifest's `journey` block (docs/journeys.md), in plain words. */
+function journeyProblems(value: unknown, service: string | undefined): string[] {
+  const out: string[] = [];
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return ['journey must be an object'];
+  const j = value as Record<string, unknown>;
+  const allowed = new Set(['name', 'env', 'members']);
+  for (const key of Object.keys(j)) if (!allowed.has(key)) out.push(`journey.${key} is not a known field`);
+  if (typeof j.name !== 'string' || !SLUG.test(j.name)) out.push('journey.name must be a journey name');
+  else if (service !== j.name) out.push('service must be the journey name for a journey bundle');
+  if (typeof j.env !== 'string' || !STAGE.test(j.env)) out.push('journey.env must be an environment name');
+  if (!Array.isArray(j.members) || j.members.length < 2 || j.members.length > 30)
+    return [...out, 'journey.members must list 2 to 30 members'];
+  const names = new Set<string>();
+  j.members.forEach((raw, i) => {
+    const at = `journey.members[${i}]`;
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return out.push(`${at} must be an object`);
+    const mem = raw as Record<string, unknown>;
+    for (const key of Object.keys(mem))
+      if (!['name', 'service', 'digest'].includes(key)) out.push(`${at}.${key} is not a known field`);
+    if (typeof mem.name !== 'string' || !SLUG.test(mem.name)) out.push(`${at}.name must be a member name`);
+    else if (names.has(mem.name)) out.push(`${at}.name ${mem.name} appears twice`);
+    else names.add(mem.name);
+    if (mem.service !== null && (typeof mem.service !== 'string' || !SLUG.test(mem.service)))
+      out.push(`${at}.service must be a service name or null`);
+    if (mem.digest !== null && (typeof mem.digest !== 'string' || !RELEASE_DIGEST.test(mem.digest)))
+      out.push(`${at}.digest must be sha256:<64 hex> or null`);
+    return undefined;
+  });
+  return out;
 }

@@ -3230,6 +3230,112 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/projects/{slug}/journeys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Each cross-service journey's newest completed run on a branch (docs/journeys.md)
+         * @description For every journey (or the one named), the newest completed run of kind `journey` whose commit branch is `branch`
+         *     (default `main`), with its members, its wiring edges, its verdict and the tests a shared environment did not
+         *     run. A journey with no run on the branch is not listed. Verdicts are the CLI's, never recomputed. Members and
+         *     read tokens.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    branch?: string;
+                    journey?: components["schemas"]["JourneyName"];
+                };
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description the journeys */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProjectJourneys"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/releases/{version}/journeys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+                version: components["parameters"]["ReleaseVersion"];
+            };
+            cookie?: never;
+        };
+        /**
+         * A release's journeys per stage, from the journey runs of its commit on its digests
+         * @description For each requested stage (`stage`, or every stage the release has reached): every journey the stage requires
+         *     (`requireJourneys`) and every other journey that ran there, each with the newest completed journey run of the
+         *     release commit at that stage that counts for the release (a run counts when every member that is a service of
+         *     the release names exactly the release's digest for it, and every other member carries a digest), or `run: null`
+         *     when none does. `met` is the `requireJourneys` rule (docs/journeys.md) whether or not the stage requires any
+         *     journey. Members and read tokens.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    stage?: components["schemas"]["StageName"];
+                };
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                    version: components["parameters"]["ReleaseVersion"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description the release's journeys */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ReleaseJourneys"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/projects/{slug}/ci-identities": {
         parameters: {
             query?: never;
@@ -3637,7 +3743,7 @@ export interface components {
             revokedAt?: string | null;
         };
         /** @enum {string} */
-        BundleKind: "gate" | "guard" | "decision" | "resources" | "mutation" | "migrations" | "smoke" | "canary" | "verification" | "reproduction" | "manual" | "other";
+        BundleKind: "gate" | "guard" | "decision" | "resources" | "mutation" | "migrations" | "smoke" | "canary" | "verification" | "reproduction" | "manual" | "journey" | "other";
         /** @enum {string} */
         Outcome: "passed" | "failed" | "attention" | "neutral";
         /** @enum {string} */
@@ -3687,6 +3793,8 @@ export interface components {
             cost?: components["schemas"]["Cost"];
             /** @description kind manual only (422 otherwise): the manual criteria this run evidences (docs/criteria.md) */
             criteria?: components["schemas"]["CriterionId"][];
+            /** @description required for kind journey, refused (422) on any other kind (docs/journeys.md) */
+            journey?: components["schemas"]["ManifestJourney"];
             /** Format: date-time */
             startedAt: string;
             /** Format: date-time */
@@ -4392,6 +4500,80 @@ export interface components {
             version: string;
             stages: components["schemas"]["StageCriteria"][];
         };
+        JourneyName: string;
+        ManifestJourney: {
+            name: components["schemas"]["JourneyName"];
+            /** @description local (sealed) or a stage environment */
+            env: string;
+            members: {
+                name: components["schemas"]["JourneyName"];
+                /** @description the project's service; null for a member from outside the project */
+                service: string | null;
+                /** @description null for a local build of a sealed run */
+                digest: components["schemas"]["BuildDigest"] | null;
+            }[];
+        };
+        /** @enum {string} */
+        JourneyContractState: "compatible" | "breaking" | "unknown";
+        JourneyMember: {
+            name: components["schemas"]["JourneyName"];
+            service: string | null;
+            /** @description the image run (sealed runs); null on a shared environment */
+            image: string | null;
+            digest: components["schemas"]["BuildDigest"] | null;
+        };
+        JourneyEdge: {
+            from: components["schemas"]["JourneyName"];
+            /** @description the consumer's dependency the edge replaces */
+            dependency: string;
+            to: components["schemas"]["JourneyName"];
+            contract: components["schemas"]["JourneyContractState"];
+            /** @description traffic the edge carried during the run; null on a shared environment */
+            bytes: number | null;
+        };
+        JourneyRun: {
+            journey: components["schemas"]["JourneyName"];
+            /** Format: uuid */
+            runId: string;
+            commitSha: string | null;
+            env: string;
+            sealed: boolean;
+            verdict: string;
+            outcome: components["schemas"]["Outcome"];
+            /** @description a member without a digest on a shared environment, or steps left out */
+            partial: boolean;
+            /** Format: date-time */
+            at: string;
+            members: components["schemas"]["JourneyMember"][];
+            edges: components["schemas"]["JourneyEdge"][];
+            /** @description tests tagged @sealed that a shared environment skipped */
+            notRun: string[];
+        };
+        ProjectJourneys: {
+            branch: string;
+            journeys: components["schemas"]["JourneyRun"][];
+        };
+        StageJourney: {
+            journey: components["schemas"]["JourneyName"];
+            /** @description named in the stage's requireJourneys */
+            required: boolean;
+            run: components["schemas"]["JourneyRun"] | null;
+            /** @description why this journey does not count for the stage */
+            reasons: string[];
+        };
+        StageJourneys: {
+            stage: components["schemas"]["StageName"];
+            /** @description the stage's requireJourneys */
+            required: components["schemas"]["JourneyName"][];
+            met: boolean;
+            journeys: components["schemas"]["StageJourney"][];
+            /** @description why `met` is false */
+            reasons: string[];
+        };
+        ReleaseJourneys: {
+            version: string;
+            stages: components["schemas"]["StageJourneys"][];
+        };
         /** @enum {string} */
         SignOffRole: "stakeholder" | "qa_lead" | "admin";
         SignOffPolicy: {
@@ -4405,12 +4587,16 @@ export interface components {
             signOff: components["schemas"]["SignOffPolicy"];
             /** @description leaving this stage needs every accepted criterion proven here (docs/criteria.md) */
             requireCriteria: boolean;
+            /** @description leaving this stage needs each named journey passed here on the release (docs/journeys.md) */
+            requireJourneys: components["schemas"]["JourneyName"][];
         };
         StageInput: {
             name: components["schemas"]["StageName"];
             signOff?: components["schemas"]["SignOffPolicy"];
             /** @default false */
             requireCriteria: boolean;
+            /** @default [] */
+            requireJourneys: components["schemas"]["JourneyName"][];
         };
         StageLadderInput: {
             /** @description ladder order; names unique */
