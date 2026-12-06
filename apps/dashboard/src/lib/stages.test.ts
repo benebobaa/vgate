@@ -105,38 +105,48 @@ describe('digests', () => {
 describe('ladder editor', () => {
   let n = 0;
   const key = () => `k${++n}`;
-  const row = (name: string, required = 0, roles: StageDraft['roles'] = []): StageDraft => ({
+  const row = (name: string, required = 0, roles: StageDraft['roles'] = [], requireCriteria = false): StageDraft => ({
     key: key(),
     name,
     required,
     roles,
+    requireCriteria,
   });
 
   it('starts from the ladder as the server has it, roles in a fixed order', () => {
     const drafts = draftsOf(
       [
-        { name: 'sit', signOff: { required: 1, roles: ['admin', 'qa_lead'] } },
-        { name: 'uat', signOff: { required: 0, roles: [] } },
+        { name: 'sit', signOff: { required: 1, roles: ['admin', 'qa_lead'] }, requireCriteria: false },
+        { name: 'uat', signOff: { required: 0, roles: [] }, requireCriteria: true },
       ],
       key,
     );
-    expect(drafts.map((d) => [d.name, d.required, d.roles])).toEqual([
-      ['sit', 1, ['qa_lead', 'admin']],
-      ['uat', 0, []],
+    expect(drafts.map((d) => [d.name, d.required, d.roles, d.requireCriteria])).toEqual([
+      ['sit', 1, ['qa_lead', 'admin'], false],
+      ['uat', 0, [], true],
     ]);
     expect(new Set(drafts.map((d) => d.key)).size).toBe(2);
   });
 
   it('accepts a valid ladder and builds exactly the contract body', () => {
-    const drafts = [row('sit', 1, ['admin', 'qa_lead']), row(' uat ', 1, ['stakeholder']), row('production')];
+    const drafts = [row('sit', 1, ['admin', 'qa_lead']), row(' uat ', 1, ['stakeholder'], true), row('production')];
     expect(ladderProblems(drafts).ok).toBe(true);
     expect(ladderInput(drafts)).toEqual({
       stages: [
-        { name: 'sit', signOff: { required: 1, roles: ['qa_lead', 'admin'] } },
-        { name: 'uat', signOff: { required: 1, roles: ['stakeholder'] } },
-        { name: 'production', signOff: { required: 0, roles: [] } },
+        { name: 'sit', signOff: { required: 1, roles: ['qa_lead', 'admin'] }, requireCriteria: false },
+        { name: 'uat', signOff: { required: 1, roles: ['stakeholder'] }, requireCriteria: true },
+        { name: 'production', signOff: { required: 0, roles: [] }, requireCriteria: false },
       ],
     });
+  });
+
+  it('keeps requireCriteria through a save: on stays on, and a stage from a server without it stays off', () => {
+    const fromServer: Stage[] = [
+      { name: 'uat', signOff: { required: 0, roles: [] }, requireCriteria: true },
+      { name: 'old', signOff: { required: 0, roles: [] } } as unknown as Stage,
+    ];
+    const sent = ladderInput(draftsOf(fromServer, key)).stages.map((s) => s.requireCriteria);
+    expect(sent).toEqual([true, false]);
   });
 
   it('refuses an empty ladder and more than 10 stages', () => {

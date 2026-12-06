@@ -3124,6 +3124,112 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/projects/{slug}/criteria": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Each service's acceptance criteria (docs/criteria.md) from its newest completed gate run on a branch
+         * @description For every service (or the one named), the `criteria.json` of the newest completed gate run whose commit branch
+         *     is `branch` (default `main`). A service whose newest gate run carries no criteria is listed with `runId` set
+         *     and `stories` empty; a service with no gate run on the branch is not listed. States are the CLI's, never
+         *     recomputed. Members and read tokens.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    branch?: string;
+                    service?: string;
+                };
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description the criteria */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProjectCriteria"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/releases/{version}/criteria": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+                version: components["parameters"]["ReleaseVersion"];
+            };
+            cookie?: never;
+        };
+        /**
+         * A release's acceptance criteria per stage, from the gate runs on its digests and the approved manual evidence
+         * @description For each requested stage (`stage`, or every stage the release has reached) and each service of the release:
+         *     the newest completed gate run at that stage whose `build.digest` is the release's digest for the service, its
+         *     criteria, and for every `manual` criterion the completed manual runs at that stage on that digest that name it,
+         *     with whether one of them is approved (latest approval `approve` by someone other than the uploader, no current
+         *     rejection). `met` is the `requireCriteria` rule (docs/criteria.md) whether or not the stage requires it.
+         *     Members and read tokens.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    stage?: components["schemas"]["StageName"];
+                };
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                    version: components["parameters"]["ReleaseVersion"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description the release's criteria */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ReleaseCriteria"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/projects/{slug}/ci-identities": {
         parameters: {
             query?: never;
@@ -3579,6 +3685,8 @@ export interface components {
             };
             change?: components["schemas"]["ChangeRef"];
             cost?: components["schemas"]["Cost"];
+            /** @description kind manual only (400 otherwise): the manual criteria this run evidences (docs/criteria.md) */
+            criteria?: components["schemas"]["CriterionId"][];
             /** Format: date-time */
             startedAt: string;
             /** Format: date-time */
@@ -4192,6 +4300,98 @@ export interface components {
             }[];
         };
         StageName: string;
+        CriterionId: string;
+        StoryId: string;
+        /** @enum {string} */
+        CriterionState: "passed" | "failed" | "untested" | "manual" | "draft" | "retired";
+        CriteriaSummary: {
+            accepted: number;
+            passed: number;
+            failed: number;
+            untested: number;
+            manual: number;
+            draft: number;
+            retired: number;
+        };
+        CriterionTest: {
+            title: string;
+            file?: string | null;
+            /** @enum {string} */
+            outcome: "passed" | "failed" | "skipped";
+        };
+        ManualEvidence: {
+            /** Format: uuid */
+            runId: string;
+            /** @description the uploader's name */
+            uploadedBy: string;
+            /** @description latest approval approve, by someone else, no current rejection */
+            approved: boolean;
+            approvedBy?: string | null;
+            /** Format: date-time */
+            at: string;
+        };
+        Criterion: {
+            id: components["schemas"]["CriterionId"];
+            /** @enum {string} */
+            status: "draft" | "accepted" | "retired";
+            /** @enum {string} */
+            verifiedBy: "auto" | "manual";
+            reason?: string | null;
+            given: string;
+            when: string;
+            then: string;
+            /** @enum {string|null} */
+            priority?: "high" | "medium" | "low" | null;
+            state: components["schemas"]["CriterionState"];
+            tests: components["schemas"]["CriterionTest"][];
+            /** @description release view only */
+            manualEvidence?: components["schemas"]["ManualEvidence"][];
+        };
+        CriteriaStory: {
+            story: components["schemas"]["StoryId"];
+            title: string;
+            ticket?: string | null;
+            url?: string | null;
+            file?: string | null;
+            criteria: components["schemas"]["Criterion"][];
+        };
+        ServiceCriteria: {
+            service: string;
+            /**
+             * Format: uuid
+             * @description null when no gate run qualifies (release view)
+             */
+            runId: string | null;
+            commitSha: string | null;
+            digest?: components["schemas"]["BuildDigest"] | null;
+            /** Format: date-time */
+            at: string | null;
+            summary: components["schemas"]["CriteriaSummary"];
+            stories: components["schemas"]["CriteriaStory"][];
+            /** @description ids carried by tests that no criteria file declares */
+            unknown: {
+                id: string;
+                test: string;
+            }[];
+        };
+        ProjectCriteria: {
+            branch: string;
+            services: components["schemas"]["ServiceCriteria"][];
+            totals: components["schemas"]["CriteriaSummary"];
+        };
+        StageCriteria: {
+            stage: components["schemas"]["StageName"];
+            /** @description the stage's requireCriteria */
+            required: boolean;
+            met: boolean;
+            services: components["schemas"]["ServiceCriteria"][];
+            /** @description why `met` is false */
+            reasons: string[];
+        };
+        ReleaseCriteria: {
+            version: string;
+            stages: components["schemas"]["StageCriteria"][];
+        };
         /** @enum {string} */
         SignOffRole: "stakeholder" | "qa_lead" | "admin";
         SignOffPolicy: {
@@ -4203,10 +4403,14 @@ export interface components {
         Stage: {
             name: components["schemas"]["StageName"];
             signOff: components["schemas"]["SignOffPolicy"];
+            /** @description leaving this stage needs every accepted criterion proven here (docs/criteria.md) */
+            requireCriteria: boolean;
         };
         StageInput: {
             name: components["schemas"]["StageName"];
             signOff?: components["schemas"]["SignOffPolicy"];
+            /** @default false */
+            requireCriteria: boolean;
         };
         StageLadderInput: {
             /** @description ladder order; names unique */

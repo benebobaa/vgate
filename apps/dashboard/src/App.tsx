@@ -33,9 +33,24 @@ function Signed() {
   );
 }
 
+/** Signed in, but no navigation around it: the page is laid out for paper. */
+function SignedBare() {
+  return <RequireAuth>{() => <Outlet />}</RequireAuth>;
+}
+
 const router = createBrowserRouter([
   { path: '/login', element: <Login /> },
   { path: '/setup', element: <Setup /> },
+  {
+    element: <SignedBare />,
+    children: [
+      {
+        path: 'p/:slug/releases/:version/criteria/print',
+        lazy: () =>
+          import('./pages/criteria/ReleaseCriteriaPrint.tsx').then((m) => ({ Component: m.ReleaseCriteriaPrint })),
+      },
+    ],
+  },
   {
     element: <Signed />,
     children: [
@@ -55,6 +70,10 @@ const router = createBrowserRouter([
       {
         path: 'p/:slug/incidents',
         lazy: () => import('./pages/Incidents.tsx').then((m) => ({ Component: m.Incidents })),
+      },
+      {
+        path: 'p/:slug/criteria',
+        lazy: () => import('./pages/criteria/Criteria.tsx').then((m) => ({ Component: m.Criteria })),
       },
       {
         path: 'p/:slug/agents',

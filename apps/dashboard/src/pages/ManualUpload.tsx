@@ -34,6 +34,13 @@ import {
   type ManualOutcome,
 } from '../lib/manifest.ts';
 import { TONE_ICON } from '../lib/outcome.ts';
+import {
+  DEFAULT_BRANCH,
+  MAX_MANUAL_CRITERIA,
+  manifestCriteria,
+  manualCriterionIds,
+  parseCriterionIds,
+} from '../lib/criteria.ts';
 
 interface Item {
   key: number;
@@ -70,6 +77,16 @@ export function ManualUpload() {
     queryFn: () => api.changes(slug, { limit: 200 }),
     retry: false,
   });
+  const [pickedCriteria, setPickedCriteria] = useState<string[]>([]);
+  const [typedCriteria, setTypedCriteria] = useState('');
+  // The manual criteria the project knows (its main branch's newest gate run): the list to tick from.
+  const knownCriteria = useQuery({
+    queryKey: keys.criteria(slug, DEFAULT_BRANCH, ''),
+    queryFn: () => api.criteria(slug, { branch: DEFAULT_BRANCH }),
+    retry: false,
+  });
+  const manualIds = manualCriterionIds(knownCriteria.data?.services ?? []);
+  const typed = parseCriterionIds(typedCriteria);
   const [items, setItems] = useState<Item[]>([]);
   const [dragging, setDragging] = useState(false);
   const [touched, setTouched] = useState(false);
@@ -95,6 +112,12 @@ export function ManualUpload() {
     title: !title.trim() ? t.upload.required : null,
     commit: commit.trim() && !COMMIT_PATTERN.test(commit.trim().toLowerCase()) ? t.upload.commitInvalid : null,
     files: items.length === 0 ? t.upload.noFiles : null,
+    criteria:
+      typed.invalid.length > 0
+        ? t.upload.criteriaInvalid(typed.invalid.join(', '))
+        : new Set([...pickedCriteria, ...typed.ids]).size > MAX_MANUAL_CRITERIA
+          ? t.upload.criteriaTooMany
+          : null,
   };
   const valid = Object.values(errors).every((e) => e === null);
   const busy = phase !== 'idle';
@@ -181,6 +204,8 @@ export function ManualUpload() {
         commitSha: commit.trim() || undefined,
         branch: branch.trim() || undefined,
         changeId: changeId || undefined,
+        // Omitted when nothing is named: the server reads an absent field as "no criteria", never as an empty list.
+        criteria: manifestCriteria(pickedCriteria, typed.ids),
       };
       const files = items.map((i) => ({
         name: i.file.name,
@@ -355,6 +380,47 @@ export function ManualUpload() {
                     </option>
                   ))}
                 </Select>
+              )}
+            </Field>
+          </div>
+        </Section>
+
+        <Section title={t.upload.criteria} lead={t.upload.criteriaHint}>
+          <div className="stack">
+            {manualIds.length > 0 ? (
+              <fieldset className="crit-pick" disabled={busy}>
+                <legend className="field__label">{t.upload.criteriaPick}</legend>
+                <div className="crit-pick__list">
+                  {manualIds.map((id) => (
+                    <label key={id} className="check">
+                      <input
+                        type="checkbox"
+                        checked={pickedCriteria.includes(id)}
+                        onChange={(e) =>
+                          setPickedCriteria((current) =>
+                            e.target.checked ? [...current, id] : current.filter((x) => x !== id),
+                          )
+                        }
+                      />
+                      <code className="mono">{id}</code>
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+            ) : (
+              <p className="muted">{t.upload.criteriaNone}</p>
+            )}
+            <Field label={t.upload.criteriaTyped} optional hint={t.upload.criteriaTypedHint} error={errors.criteria}>
+              {(props) => (
+                <Input
+                  {...props}
+                  value={typedCriteria}
+                  onChange={(e) => setTypedCriteria(e.target.value)}
+                  className="mono-input"
+                  spellCheck={false}
+                  autoComplete="off"
+                  disabled={busy}
+                />
               )}
             </Field>
           </div>

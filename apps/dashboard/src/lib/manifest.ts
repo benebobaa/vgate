@@ -130,6 +130,8 @@ export interface ManualForm {
   branch?: string;
   /** The change the result belongs to (`pr-12`, ...): it then joins that change's story. A manual result never names a cost. */
   changeId?: string;
+  /** The manual acceptance criteria this run evidences (docs/criteria.md); left out of the manifest when empty. */
+  criteria?: readonly string[];
 }
 
 export interface BuildOptions {
@@ -172,6 +174,7 @@ export function buildManualManifest(form: ManualForm, files: ManualFile[], optio
     summary: form.summary.trim(),
     commit: { sha, ...(branch ? { branch } : {}), dirty: false },
     ...(form.changeId ? { change: { id: form.changeId } } : {}),
+    ...(form.criteria && form.criteria.length > 0 ? { criteria: [...form.criteria] } : {}),
     startedAt: now,
     finishedAt: now,
     vgateVersion: options.vgateVersion ?? 'dashboard',

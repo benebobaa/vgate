@@ -170,6 +170,27 @@ function LadderForm({ ladder, slug, editable }: { ladder: StageLadder; slug: str
                       </p>
                     )}
                   </fieldset>
+                  <div className="stage-row__criteria">
+                    {editable ? (
+                      <label className="check">
+                        <input
+                          type="checkbox"
+                          checked={row.requireCriteria}
+                          onChange={(e) => change(i, { requireCriteria: e.target.checked })}
+                        />
+                        {t.stages.requireCriteria}
+                      </label>
+                    ) : (
+                      <p className="stage-row__criteria-read">
+                        <span className="field__label">{t.stages.requireCriteria}: </span>
+                        <span className={`badge badge--sm ${row.requireCriteria ? 'badge--info' : 'badge--pending'}`}>
+                          <Icon name={row.requireCriteria ? 'check' : 'dash'} size={14} />
+                          <span>{row.requireCriteria ? t.stages.requireCriteriaOn : t.stages.requireCriteriaOff}</span>
+                        </span>
+                      </p>
+                    )}
+                    <p className="field__hint">{t.stages.requireCriteriaHint}</p>
+                  </div>
                   {editable && (
                     <div className="stage-row__actions">
                       <Button
@@ -216,7 +237,12 @@ function LadderForm({ ladder, slug, editable }: { ladder: StageLadder; slug: str
           <Button
             icon="plus"
             disabled={rows.length >= LADDER_LIMITS.maxStages}
-            onClick={() => edit([...rows, { key: newKey(), name: '', required: 0, roles: [] as SignOffRole[] }])}
+            onClick={() =>
+              edit([
+                ...rows,
+                { key: newKey(), name: '', required: 0, roles: [] as SignOffRole[], requireCriteria: false },
+              ])
+            }
           >
             {t.stages.add}
           </Button>
