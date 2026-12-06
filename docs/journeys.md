@@ -141,7 +141,8 @@ Steps:
    (`spec:` on its entry in `journey.yaml`) makes its edges `unknown`, which fails strict.
 3. **test**: the journey's tests (local: every test; a shared environment: every test not tagged `@sealed`).
 4. **coverage**: every wiring edge carried traffic during the run (the edge's per-proxy byte counters; an edge that
-   carried nothing is `UNEXERCISED` and fails), every member was called, the journey's criteria are judged like a
+   carried nothing is `UNEXERCISED` and fails), every member was called (its front proxy `<member>-app` or a wiring
+   edge into it carried traffic; else `UNCALLED`), the journey's criteria are judged like a
    service's (`criteria.json`), and a test that carries an unknown criterion id fails.
 
 The outbound watch applies to every member: an attempt by any member's app to reach outside the environment fails the
