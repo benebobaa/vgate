@@ -65,7 +65,7 @@ export function problemText(t: Words, problem: RunProblem): string {
     case 'partial':
       return p.partial;
     case 'memberDigest':
-      return p.memberDigest(problem.member);
+      return problem.external ? p.memberDigestExternal(problem.member) : p.memberDigest(problem.member);
     case 'edge':
       return p[problem.issue](problem.from, problem.to, problem.dependency);
     case 'invalid':

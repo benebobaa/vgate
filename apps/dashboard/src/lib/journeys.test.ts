@@ -6,6 +6,7 @@ import {
   edgeCell,
   edgeIssues,
   entryState,
+  entryStatus,
   filterRuns,
   headline,
   journeyFromSearch,
@@ -129,7 +130,7 @@ describe('journeyStatus', () => {
     const { status, problems } = journeyStatus(run({ members, partial: false }));
     expect(status).toBe('unconfirmed');
     expect(problems).toContainEqual({ kind: 'partial' });
-    expect(problems).toContainEqual({ kind: 'memberDigest', member: 'payments' });
+    expect(problems).toContainEqual({ kind: 'memberDigest', member: 'payments', external: false });
   });
 
   it('never calls a run passed over an edge that is breaking, unknown or UNEXERCISED', () => {
@@ -193,6 +194,18 @@ describe('journeyStatus', () => {
   it('lists nothing for a clean run', () => {
     expect(runProblems(run())).toEqual([]);
   });
+
+  it('flags an external member without a digest even on a sealed run, but not a local build', () => {
+    const external = { name: 'fraud', service: null, image: 'registry.example/fraud@x', digest: null };
+    const sealed = run({ sealed: true });
+    expect(runProblems(sealed)).toEqual([]);
+    expect(runProblems({ ...sealed, members: [...sealed.members, external] })).toContainEqual({
+      kind: 'memberDigest',
+      member: 'fraud',
+      external: true,
+    });
+    expect(journeyStatus({ ...sealed, members: [...sealed.members, external] }).status).toBe('unconfirmed');
+  });
 });
 
 describe('headline and filter', () => {
@@ -241,7 +254,11 @@ describe('stageGaps and stageState', () => {
     const s = stage({
       journeys: [entry({ run: null, reasons: ['checkout has no journey run of the release commit at sit'] })],
     });
-    expect(stageGaps(s)).toEqual([{ kind: 'noRun', journey: 'checkout' }]);
+    // The met stage still lists the server's reason for the journey: a gap of its own.
+    expect(stageGaps(s)).toEqual([
+      { kind: 'noRun', journey: 'checkout' },
+      { kind: 'reason', journey: 'checkout', reason: 'checkout has no journey run of the release commit at sit' },
+    ]);
     expect(stageState(s).state).toBe('unconfirmed');
   });
 
@@ -297,6 +314,59 @@ describe('stageGaps and stageState', () => {
   it('finds a run that belongs to another journey', () => {
     const s = stage({ journeys: [entry({ run: run({ journey: 'refund' }) })] });
     expect(stageGaps(s, release)).toContainEqual({ kind: 'runOf', journey: 'checkout', of: 'refund' });
+  });
+
+  it('flags a required journey listed twice and checks every entry, not the first', () => {
+    const s = stage({ journeys: [entry(), entry({ run: null, reasons: ['checkout has no journey run'] })] });
+    const kinds = stageGaps(s, release).map((g) => g.kind);
+    expect(kinds).toContain('duplicate');
+    expect(kinds).toContain('noRun');
+    expect(stageState(s, release).state).toBe('unconfirmed');
+    // A failing second entry is found as well, under a first one that passed.
+    const failing = stage({
+      journeys: [entry(), entry({ run: run({ verdict: 'fail', outcome: 'failed' }) })],
+    });
+    expect(stageGaps(failing, release).map((g) => g.kind)).toEqual(expect.arrayContaining(['duplicate', 'outcome']));
+    expect(stageState(failing, release).state).toBe('unconfirmed');
+  });
+
+  it('does not call a met stage met while it still lists a reason of its own or of a required journey', () => {
+    const own = stage({ reasons: ['checkout failed at sit'] });
+    expect(stageGaps(own, release)).toEqual([{ kind: 'reason', journey: '', reason: 'checkout failed at sit' }]);
+    expect(stageState(own, release).state).toBe('unconfirmed');
+    const journey = stage({ journeys: [entry({ reasons: ['checkout at sit needs attention (review)'] })] });
+    expect(stageGaps(journey, release)).toEqual([
+      { kind: 'reason', journey: 'checkout', reason: 'checkout at sit needs attention (review)' },
+    ]);
+    expect(stageState(journey, release).state).toBe('unconfirmed');
+    // The reasons of a journey the stage does not require, and of a stage that is not met, are not gaps.
+    const optional = stage({
+      required: [],
+      journeys: [
+        entry({
+          required: false,
+          reasons: ['checkout failed at sit'],
+          run: run({ outcome: 'failed', verdict: 'fail' }),
+        }),
+      ],
+    });
+    expect(stageGaps(optional, release)).toEqual([]);
+    expect(stageGaps({ ...own, met: false }, release)).toEqual([]);
+  });
+
+  it('judges an entry on its own: a clean run of another commit is not passed, required or not, met or not', () => {
+    const other = run({ commitSha: 'b'.repeat(40) });
+    for (const s of [
+      stage({ journeys: [entry({ run: other })] }),
+      stage({ met: false, journeys: [entry({ run: other })] }),
+      stage({ required: [], journeys: [entry({ required: false, run: other })] }),
+    ])
+      expect(entryStatus(s.journeys[0] as StageJourney, s, release)?.status).toBe('unconfirmed');
+    const clean = stage();
+    expect(entryStatus(clean.journeys[0] as StageJourney, clean, release)).toEqual({ status: 'passed', gaps: [] });
+    expect(entryStatus(entry({ run: null }), clean, release)).toBeNull();
+    const failed = stage({ journeys: [entry({ run: run({ verdict: 'fail', outcome: 'failed' }) })] });
+    expect(entryStatus(failed.journeys[0] as StageJourney, failed, release)?.status).toBe('failed');
   });
 
   it('does not hold a stage that requires nothing to the evidence of the journeys that ran there', () => {
@@ -459,13 +529,39 @@ describe('CSV', () => {
   });
 
   it('names the state of every row the same in every language', () => {
-    expect(entryState({ run: null })).toBe('no-run');
-    expect(entryState({ run: run() })).toBe('passed');
-    expect(entryState({ run: run({ verdict: 'fail', outcome: 'failed' }) })).toBe('failed');
-    expect(entryState({ run: run({ partial: true }) })).toBe('unconfirmed:partial');
-    expect(entryState({ run: run({ sealed: true, edges: [edge('orders', 'payments', 'breaking', 0)] }) })).toBe(
-      'unconfirmed:edge-breaking+edge-unexercised',
+    const state = (over: Partial<StageJourney>, s = stage(), r: ReleaseContext | undefined = release) =>
+      entryState(entry(over), { ...s, journeys: [entry(over)] }, r);
+    expect(state({ run: null })).toBe('no-run');
+    expect(state({ run: run() })).toBe('passed');
+    expect(state({ run: run({ verdict: 'fail', outcome: 'failed' }) })).toBe('failed');
+    expect(state({ run: run({ partial: true }) })).toBe('unconfirmed:partial');
+    expect(state({ run: run({ sealed: true, edges: [edge('orders', 'payments', 'breaking', 0)] }) })).toBe(
+      'unconfirmed:edge-breaking+edge-unexercised+sealed',
     );
+  });
+
+  it('names what the release or the stage holds against a clean run, never writing it as passed', () => {
+    const state = (over: Partial<StageJourney>, s: Partial<StageJourneys> = {}, r = release) =>
+      entryState(entry(over), stage({ ...s, journeys: [entry(over)] }), r);
+    expect(state({ run: run({ commitSha: 'b'.repeat(40) }) })).toBe('unconfirmed:commit');
+    const moved = run().members.map((m) => (m.name === 'payments' ? { ...m, digest: D('9') } : m));
+    expect(state({ run: run({ members: moved }) })).toBe('unconfirmed:digest');
+    expect(state({ run: run({ journey: 'refund' }) })).toBe('unconfirmed:runOf');
+    expect(state({ run: run({ sealed: true, edges: [edge('orders', 'payments', 'compatible', 5)] }) })).toBe(
+      'unconfirmed:sealed',
+    );
+    expect(state({ required: false })).toBe('unconfirmed:flag');
+    expect(state({ required: false }, { required: [] })).toBe('passed');
+    // Without the release only the evidence of the run itself is judged.
+    expect(entryState(entry({ run: run({ commitSha: 'b'.repeat(40) }) }), stage())).toBe('passed');
+  });
+
+  it('writes both rows of a journey listed twice as unconfirmed', () => {
+    const twice = stage({ journeys: [entry(), entry()] });
+    expect(twice.journeys.map((j) => entryState(j, twice, release))).toEqual([
+      'unconfirmed:duplicate',
+      'unconfirmed:duplicate',
+    ]);
   });
 
   it('writes a row per journey with its run, and every row has the header’s width', () => {
@@ -493,6 +589,29 @@ describe('CSV', () => {
   it('writes a row for a partial run, saying so', () => {
     const lines = rowsOf([stage({ journeys: [entry({ run: run({ partial: true }) })] })]);
     expect(lines[1]).toContain(',unconfirmed:partial,passed,pass,true,');
+  });
+
+  it('writes the gaps the release finds in a clean run into its State, so it is never exported as passed', () => {
+    const members = run().members.map((m) => (m.name === 'payments' ? { ...m, digest: D('9') } : m));
+    const cases: Array<[string, StageJourneys, string]> = [
+      ['commit', stage({ journeys: [entry({ run: run({ commitSha: 'b'.repeat(40) }) })] }), 'unconfirmed:commit'],
+      ['digest', stage({ journeys: [entry({ run: run({ members }) })] }), 'unconfirmed:digest'],
+      [
+        'sealed',
+        stage({
+          journeys: [entry({ run: run({ sealed: true, edges: [edge('orders', 'payments', 'compatible', 4)] }) })],
+        }),
+        'unconfirmed:sealed',
+      ],
+      ['runOf', stage({ journeys: [entry({ run: run({ journey: 'refund' }) })] }), 'unconfirmed:runOf'],
+      ['flag', stage({ required: [], journeys: [entry({ required: true })] }), 'unconfirmed:flag'],
+    ];
+    for (const [name, s, state] of cases) {
+      const lines = journeysCsv([s], { header }, release).trimEnd().split('\r\n');
+      expect(lines[1]?.split(',')[3], name).toBe(state);
+    }
+    // The same clean run is passed without the release to hold it to.
+    expect(rowsOf([cases[0]![1]])[1]?.split(',')[3]).toBe('passed');
   });
 
   it('writes a row for a required journey the answer does not list, and for a stage with no journeys', () => {

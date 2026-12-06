@@ -1,17 +1,17 @@
 /**
  * The mock server's cross-service journeys (docs/journeys.md, apps/server/openapi.yaml tag `journeys`): invented
- * example data for the fictional Toko Kopi, and a copy of the `requireJourneys` rule computed from it the way the server
- * computes it from signed journey runs:
+ * example data for the fictional Toko Kopi, and a port of the server's `requireJourneys` rule (apps/server/src/
+ * journeys.ts: whyNotCounted, evaluateStageJourneys, loadCandidates), wording included:
  *
- * - the run that counts for a release at a stage is the newest completed journey run of the release's commit there
- *   whose members that are a service of the release name exactly the release's digest for it, and whose every other
- *   member carries a digest. None counts: `run: null`, with the reasons (a run of another commit, another digest, or a
- *   member without a digest never counts);
- * - a stage's rule is met when each required journey has a counting run that passed and is not partial. A failed
- *   journey blocks; missing evidence (no run that counts, a partial run, a verdict that needs a person) only waits.
+ * - the candidates of a stage are the completed journey runs of the release's commit there, for the required journeys
+ *   and the others alike, newest first;
+ * - the run that counts is the newest candidate that is not partial, whose members that are a service of the release
+ *   name exactly the release's digest, and whose every other member has a digest. A partial run never counts: it is
+ *   skipped for an older counting run, or the journey has `run: null` and the newest candidate's reasons;
+ * - a stage is met when each required journey has a counting run that passed. A failed counting run blocks; anything
+ *   else (no run that counts, a verdict that needs a person) only waits.
  *
- * The wording of the first reason is docs/journeys.md's own ("checkout has no journey run of the release commit at
- * sit"); the others are in the same style. The server never recomputes a verdict and neither does this mock.
+ * The server never recomputes a verdict and neither does this mock.
  */
 import { createHash } from 'node:crypto';
 import type {
@@ -163,45 +163,122 @@ export function projectJourneys(runs: Record<string, JourneyRun[]>, branch: stri
 
 // ----------------------------------------------------------------------------------------------- a release
 
-/** Whether a run names, for every member, a digest the release accepts; else why not. */
-function whyNotCounting(run: JourneyRun, builds: readonly BuildRef[]): string | null {
-  for (const m of run.members) {
-    const build = m.service === null ? undefined : builds.find((b) => b.service === m.service);
-    if (m.digest === null) return `member ${m.name} has no digest`;
-    if (build && m.digest !== build.digest)
-      return `member ${m.name} is on ${m.digest}, not the release's ${build.digest}`;
+/** Candidate runs kept per (release, stage, journey), as the server keeps them (loadCandidates). */
+const CANDIDATES_PER_JOURNEY = 50;
+
+/**
+ * Why a journey run does not count for a release (empty when it does): the server's whyNotCounted, word for word. It is
+ * partial, or a member of the release's services is on another digest than the release's, or any other member has no
+ * digest at all.
+ */
+export function whyNotCounted(run: JourneyRun, stageName: string, builds: readonly BuildRef[]): string[] {
+  const at = `${run.journey} at ${stageName}`;
+  const digestOf = new Map(builds.map((b) => [b.service, b.digest]));
+  const reasons: string[] = [];
+  if (run.partial) {
+    const bare = run.members.filter((m) => m.digest === null).map((m) => m.name);
+    reasons.push(
+      bare.length > 0
+        ? `${at} is partial: ${bare.join(', ')} ran without a build digest, and a partial run never counts`
+        : `${at} is partial: it left gate steps out, and a partial run never counts`,
+    );
   }
-  return null;
+  for (const m of run.members) {
+    const released = m.service !== null ? digestOf.get(m.service) : undefined;
+    if (released !== undefined) {
+      if (m.digest === null) reasons.push(`${at} ran ${m.name} without a build digest, not the release's ${released}`);
+      else if (m.digest !== released) reasons.push(`${at} ran ${m.name} on ${m.digest} not the release's ${released}`);
+    } else if (m.digest === null && !run.partial) {
+      reasons.push(`${at} ran ${m.name} without a build digest`);
+    }
+  }
+  return reasons;
 }
 
-/** The run of this journey that counts for the release at the stage, and why none does. */
+/** The completed journey runs of the release's commit at one stage, newest first per journey (loadCandidates). */
+export function candidatesOf(
+  runs: readonly JourneyRun[] | undefined,
+  rec: Pick<ReleaseRecord, 'commitSha'>,
+): Map<string, JourneyRun[]> {
+  const out = new Map<string, JourneyRun[]>();
+  const ofCommit = (runs ?? [])
+    .filter((r) => r.commitSha === rec.commitSha)
+    .sort((a, b) => b.at.localeCompare(a.at) || b.runId.localeCompare(a.runId));
+  for (const r of ofCommit) {
+    const list = out.get(r.journey) ?? [];
+    if (list.length < CANDIDATES_PER_JOURNEY) list.push(r);
+    out.set(r.journey, list);
+  }
+  return out;
+}
+
+export interface StageEvaluation {
+  met: boolean;
+  blocked: string[];
+  waiting: string[];
+  /** Blocked ones first, then the waiting ones: the stage's `reasons`. */
+  reasons: string[];
+  journeys: StageJourney[];
+}
+
+/**
+ * The server's evaluateStageJourneys: for each journey a stage requires, the newest candidate that counts must have
+ * passed. A partial run never counts: it is skipped for an older counting run, or, with none, the journey has no run and
+ * the reasons are the newest candidate's. A failed counting run blocks; anything else that is not a pass only waits. The
+ * journeys that ran without being required are listed with the same judgement and never change `met`. The required
+ * ones come first in the stage's order, then the others sorted.
+ */
+export function evaluateStageJourneys(
+  stageName: string,
+  required: readonly string[],
+  builds: readonly BuildRef[],
+  candidates: ReadonlyMap<string, readonly JourneyRun[]>,
+): StageEvaluation {
+  const names = [...required, ...[...candidates.keys()].filter((n) => !required.includes(n)).sort()];
+  const journeys: StageJourney[] = [];
+  const blocked: string[] = [];
+  const waiting: string[] = [];
+  for (const name of names) {
+    const isRequired = required.includes(name);
+    const runs = candidates.get(name) ?? [];
+    const why = new Map(runs.map((r) => [r.runId, whyNotCounted(r, stageName, builds)]));
+    const counting = runs.find((r) => (why.get(r.runId) as string[]).length === 0) ?? null;
+    const reasons: string[] = [];
+    let failed = false;
+    if (counting === null) {
+      reasons.push(
+        ...(runs.length === 0
+          ? [`${name} has no journey run of the release commit at ${stageName}`]
+          : (why.get((runs[0] as JourneyRun).runId) as string[])),
+      );
+    } else if (counting.outcome === 'failed') {
+      failed = true;
+      reasons.push(`${name} failed at ${stageName}`);
+    } else if (counting.outcome !== 'passed') {
+      reasons.push(
+        counting.outcome === 'attention'
+          ? `${name} at ${stageName} needs attention (${counting.verdict}); it has not passed`
+          : `${name} at ${stageName} judged nothing (${counting.verdict}); it has not passed`,
+      );
+    }
+    if (isRequired) (failed ? blocked : waiting).push(...reasons);
+    journeys.push({ journey: name, required: isRequired, run: counting, reasons });
+  }
+  const reasons = [...blocked, ...waiting];
+  return { met: reasons.length === 0, blocked, waiting, reasons, journeys };
+}
+
+/** The run of this journey that counts for the release at the stage, and why none does (or what holds it back). */
 export function countingRun(
   runs: readonly JourneyRun[] | undefined,
   journey: string,
   rec: Pick<ReleaseRecord, 'commitSha' | 'builds'>,
   stage: string,
 ): { run: JourneyRun | null; reasons: string[] } {
-  const own = (runs ?? []).filter((r) => r.journey === journey).sort((a, b) => b.at.localeCompare(a.at));
-  const ofCommit = own.filter((r) => r.commitSha === rec.commitSha);
-  if (ofCommit.length === 0)
-    return { run: null, reasons: [`${journey} has no journey run of the release commit at ${stage}`] };
-  const found = ofCommit.find((r) => whyNotCounting(r, rec.builds) === null);
-  if (!found) {
-    const newest = ofCommit[0] as JourneyRun;
-    return {
-      run: null,
-      reasons: [`${journey}: the newest run at ${stage} does not count, ${whyNotCounting(newest, rec.builds)}`],
-    };
-  }
-  return { run: found, reasons: [] };
-}
-
-/** What stops a counting run from meeting the rule: a failed journey blocks, anything else waits. */
-function runReasons(journey: string, run: JourneyRun, stage: string): { blocked: string[]; waiting: string[] } {
-  if (run.outcome === 'failed') return { blocked: [`${journey} failed at ${stage}`], waiting: [] };
-  if (run.outcome !== 'passed') return { blocked: [], waiting: [`${journey} has no passing verdict at ${stage}`] };
-  if (run.partial) return { blocked: [], waiting: [`${journey} run at ${stage} is partial`] };
-  return { blocked: [], waiting: [] };
+  const found = evaluateStageJourneys(stage, [journey], rec.builds, candidatesOf(runs, rec)).journeys.find(
+    (j) => j.journey === journey,
+  ) as StageJourney;
+  return { run: found.run, reasons: found.reasons };
 }
 
 /** The requireJourneys rule for one stage (docs/journeys.md): what blocks and what only waits. Empty both means met. */
@@ -211,17 +288,7 @@ export function journeyRule(
   rec: Pick<ReleaseRecord, 'commitSha' | 'builds'>,
   runs: readonly JourneyRun[] | undefined,
 ): { blocked: string[]; waiting: string[] } {
-  const blocked: string[] = [];
-  const waiting: string[] = [];
-  for (const journey of required) {
-    const counting = countingRun(runs, journey, rec, stage);
-    if (!counting.run) waiting.push(...counting.reasons);
-    else {
-      const r = runReasons(journey, counting.run, stage);
-      blocked.push(...r.blocked);
-      waiting.push(...r.waiting);
-    }
-  }
+  const { blocked, waiting } = evaluateStageJourneys(stage, required, rec.builds, candidatesOf(runs, rec));
   return { blocked, waiting };
 }
 
@@ -237,22 +304,9 @@ export function releaseJourneysAnswer(
   const names = only ? [only] : reached;
   const out: StageJourneys[] = names.map((name) => {
     const policy = stages.find((s) => s.name === name) as Stage;
-    const runs = data[rec.version]?.[name];
     const required = policy.requireJourneys;
-    const seen = [...new Set([...required, ...(runs ?? []).map((r) => r.journey)])].sort();
-    const journeys: StageJourney[] = seen.map((journey) => {
-      const counting = countingRun(runs, journey, rec, name);
-      const rule = counting.run ? runReasons(journey, counting.run, name) : { blocked: [], waiting: [] };
-      return {
-        journey,
-        required: required.includes(journey),
-        run: counting.run,
-        reasons: [...counting.reasons, ...rule.blocked, ...rule.waiting],
-      };
-    });
-    const { blocked, waiting } = journeyRule(name, required, rec, runs);
-    const reasons = [...blocked, ...waiting];
-    return { stage: name, required: [...required], met: reasons.length === 0, journeys, reasons };
+    const e = evaluateStageJourneys(name, required, rec.builds, candidatesOf(data[rec.version]?.[name], rec));
+    return { stage: name, required: [...required], met: e.met, journeys: e.journeys, reasons: e.reasons };
   });
   return { version: rec.version, stages: out };
 }

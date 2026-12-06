@@ -115,7 +115,7 @@ export function RequiredJourneys({
         <div role="group" aria-label={t.stages.journeySuggest} className="jr-suggest">
           <span className="crit__label">{t.stages.journeySuggest}</span>
           {offered.map((name) => (
-            <Button key={name} size="sm" icon="plus" onClick={() => onChange([...names, name])}>
+            <Button key={name} size="sm" icon="plus" onClick={() => add(name)}>
               {t.stages.journeySuggestAdd(name)}
             </Button>
           ))}

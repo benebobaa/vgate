@@ -110,6 +110,11 @@ const BAD_RUNS: Array<{ name: string; run: Partial<JourneyRun>; says: string; ba
     says: 'The verdict word “fail” does not match the outcome passed.',
   },
   {
+    name: 'an external member without a digest on a sealed run',
+    run: { members: checkoutMembers({ sealed: true, fraud: null }) },
+    says: 'fraud is not built here and has no digest, so it is not pinned.',
+  },
+  {
     name: 'a member without a digest on a shared environment',
     run: {
       sealed: false,
@@ -538,11 +543,15 @@ test.describe('a release’s journeys', () => {
     await page.goto(release('1.4.2'));
     const moved = stage(page, 'sit');
     await expect(moved.locator('.jr-stage-state')).toHaveText('Waiting');
-    await expect(moved.locator('.jr-entry[data-journey="checkout"]')).toContainText('member payments is on sha256:');
+    await expect(moved.locator('.jr-entry[data-journey="checkout"]')).toContainText(
+      /checkout at sit ran payments on sha256:[0-9a-f]{64} not the release's sha256:[0-9a-f]{64}/,
+    );
     await page.goto(release('1.5.0-rc2'));
     const partial = stage(page, 'sit');
     await expect(partial.locator('.jr-stage-state')).toHaveText('Waiting');
-    await expect(partial.locator('.jr-entry[data-journey="checkout"]')).toContainText('member fraud has no digest');
+    await expect(partial.locator('.jr-entry[data-journey="checkout"]')).toContainText(
+      'checkout at sit is partial: fraud ran without a build digest, and a partial run never counts',
+    );
   });
 
   test('blocks on a failed journey, and shows the run with the edge that broke', async ({ page, api }) => {
@@ -604,6 +613,8 @@ test.describe('a release’s journeys', () => {
     entries: (api: MockApi) => StageJourney[];
     says: string;
     required?: string[];
+    /** A clean run that only the release or the stage's list holds against: its entry says so, and is no pass. */
+    held?: boolean;
   }> = [
     {
       name: 'no run that counts',
@@ -704,6 +715,7 @@ test.describe('a release’s journeys', () => {
         },
       ],
       says: 'checkout: the run is of another commit than the release’s',
+      held: true,
     },
     {
       name: 'a member on another digest than the release’s',
@@ -726,6 +738,7 @@ test.describe('a release’s journeys', () => {
         ];
       },
       says: 'checkout: member payments ran payments on another digest than the release’s',
+      held: true,
     },
     {
       name: 'a sealed run, which never met the stage’s environment',
@@ -743,11 +756,13 @@ test.describe('a release’s journeys', () => {
         },
       ],
       says: 'checkout: the run is sealed, so it never met this stage’s environment',
+      held: true,
     },
     {
       name: 'a journey marked required that the stage’s list does not name',
       entries: (api) => [{ journey: 'checkout', required: false, run: goodRun(api, '1.4.0', 'sit'), reasons: [] }],
       says: 'checkout: listed as not required, but the stage’s list says it is required',
+      held: true,
     },
     {
       name: 'a run that belongs to another journey',
@@ -755,6 +770,7 @@ test.describe('a release’s journeys', () => {
         { journey: 'checkout', required: true, run: goodRun(api, '1.4.0', 'sit', { journey: 'refund' }), reasons: [] },
       ],
       says: 'checkout: the run listed belongs to refund',
+      held: true,
     },
   ];
 
@@ -770,8 +786,154 @@ test.describe('a release’s journeys', () => {
         'The server says met, but the evidence below has gaps.',
       );
       await expect(page.locator('.jr-stage-state--met')).toHaveCount(0);
+      // Nor is any journey on the page drawn as passed over this evidence.
+      await expect(page.locator('.jr-status--passed')).toHaveCount(0);
+      if (c.held) {
+        const entry = sit.locator('.jr-entry[data-journey="checkout"]');
+        await expect(entry.locator('.jr-status')).toHaveText('Not confirmed');
+        await expect(entry.getByRole('alert').filter({ hasText: 'Why this run does not count here' })).toContainText(
+          c.says,
+        );
+      }
     });
   }
+
+  for (const c of CONTRADICTED.filter((x) => x.held)) {
+    test(`writes ${c.name} into the CSV as unconfirmed, never as passed`, async ({ page, api }) => {
+      claimMet(api, '1.4.0', 'sit', c.entries(api), c.required);
+      await page.goto(release('1.4.0'));
+      const [download] = await Promise.all([
+        page.waitForEvent('download'),
+        section(page).getByRole('button', { name: 'Download CSV' }).click(),
+      ]);
+      const rows = parseCsv(readFileSync(await download.path(), 'utf8').slice(1));
+      expect(rows).toHaveLength(2);
+      expect(rows[1]?.[3]).toMatch(/^unconfirmed:/);
+      expect(rows[1]?.[3]).not.toBe('passed');
+    });
+  }
+
+  test('writes the kind of what the release holds against a run into the CSV State', async ({ page, api }) => {
+    claimMet(api, '1.4.0', 'sit', [
+      {
+        journey: 'checkout',
+        required: true,
+        run: goodRun(api, '1.4.0', 'sit', { commitSha: 'b'.repeat(40) }),
+        reasons: [],
+      },
+    ]);
+    await page.goto(release('1.4.0'));
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      section(page).getByRole('button', { name: 'Download CSV' }).click(),
+    ]);
+    const rows = parseCsv(readFileSync(await download.path(), 'utf8').slice(1));
+    expect(rows[1]?.slice(0, 5)).toEqual(['sit', 'checkout', 'true', 'unconfirmed:commit', 'passed']);
+  });
+
+  test('judges every entry on its own: a clean run of another commit on a journey the stage does not require, with the stage not met, is no pass', async ({
+    page,
+    api,
+  }) => {
+    api.releaseJourneysOverride = {
+      version: '1.4.0',
+      stages: [
+        {
+          stage: 'sit',
+          required: ['checkout'],
+          met: false,
+          journeys: [
+            {
+              journey: 'checkout',
+              required: true,
+              run: null,
+              reasons: ['checkout has no journey run of the release commit at sit'],
+            },
+            {
+              journey: 'refund',
+              required: false,
+              run: goodRun(api, '1.4.0', 'sit', { journey: 'refund', commitSha: 'b'.repeat(40) }),
+              reasons: [],
+            },
+          ],
+          reasons: ['checkout has no journey run of the release commit at sit'],
+        },
+      ],
+    };
+    await page.goto(release('1.4.0'));
+    const sit = stage(page, 'sit');
+    await expect(sit.locator('.jr-stage-state')).toHaveText('Waiting');
+    const refund = sit.locator('.jr-entry[data-journey="refund"]');
+    await expect(refund.locator('.jr-status')).toHaveText('Not confirmed');
+    await expect(refund.getByRole('alert').filter({ hasText: 'Why this run does not count here' })).toContainText(
+      'refund: the run is of another commit than the release’s',
+    );
+    await expect(page.locator('.jr-status--passed')).toHaveCount(0);
+  });
+
+  test('checks every entry of a journey listed twice, not the first, and flags the duplicate', async ({
+    page,
+    api,
+  }) => {
+    claimMet(api, '1.4.0', 'sit', [
+      { journey: 'checkout', required: true, run: goodRun(api, '1.4.0', 'sit'), reasons: [] },
+      { journey: 'checkout', required: true, run: null, reasons: [] },
+    ]);
+    await page.goto(release('1.4.0'));
+    const sit = stage(page, 'sit');
+    await expect(sit.locator('.jr-stage-state')).toHaveText('Not confirmed');
+    const notice = sit.getByRole('alert').filter({ hasText: 'The server says met' });
+    await expect(notice).toContainText('checkout: listed more than once, so which run counts is unclear');
+    await expect(notice).toContainText('checkout: no run counts for this release');
+    await expect(sit.locator('.jr-entry[data-journey="checkout"]')).toHaveCount(2);
+    // The clean run of the first entry is not a pass either while it is listed twice.
+    await expect(page.locator('.jr-status--passed')).toHaveCount(0);
+  });
+
+  test('does not call a met stage met while it still gives a reason, and always shows the reasons', async ({
+    page,
+    api,
+  }) => {
+    api.releaseJourneysOverride = {
+      version: '1.4.0',
+      stages: [
+        {
+          stage: 'sit',
+          required: ['checkout'],
+          met: true,
+          journeys: [{ journey: 'checkout', required: true, run: goodRun(api, '1.4.0', 'sit'), reasons: [] }],
+          reasons: ['checkout failed at sit'],
+        },
+      ],
+    };
+    await page.goto(release('1.4.0'));
+    const sit = stage(page, 'sit');
+    await expect(sit.locator('.jr-stage-state')).toHaveText('Not confirmed');
+    await expect(sit.locator('.crit-stage__reasons')).toContainText('checkout failed at sit');
+    await expect(sit.getByRole('alert').filter({ hasText: 'The server says met' })).toContainText(
+      'the server says met but still gives a reason: checkout failed at sit',
+    );
+  });
+
+  test('does the same for a reason a required journey carries under a met stage', async ({ page, api }) => {
+    claimMet(api, '1.4.0', 'sit', [
+      {
+        journey: 'checkout',
+        required: true,
+        run: goodRun(api, '1.4.0', 'sit'),
+        reasons: ['checkout at sit needs attention (review); it has not passed'],
+      },
+    ]);
+    await page.goto(release('1.4.0'));
+    const sit = stage(page, 'sit');
+    await expect(sit.locator('.jr-stage-state')).toHaveText('Not confirmed');
+    await expect(sit.locator('.jr-entry[data-journey="checkout"]')).toContainText(
+      'checkout at sit needs attention (review); it has not passed',
+    );
+    await expect(sit.getByRole('alert').filter({ hasText: 'The server says met' })).toContainText(
+      'checkout: the server says met but still gives a reason',
+    );
+  });
 
   test('does not believe a server that says every stage is met whatever the evidence holds', async ({ page, api }) => {
     api.journeysAlwaysMet = true;
@@ -1048,6 +1210,37 @@ test.describe('the printed journey report', () => {
     );
   });
 
+  test('prints no pass over a clean run of another commit, in the entry as in the summary', async ({ page, api }) => {
+    claimMet(api, '1.4.0', 'sit', [
+      {
+        journey: 'checkout',
+        required: true,
+        run: goodRun(api, '1.4.0', 'sit', { commitSha: 'b'.repeat(40) }),
+        reasons: [],
+      },
+    ]);
+    await page.goto(PRINT('1.4.0', '?lang=en&stage=sit'));
+    const entry = page.locator('.jr-entry[data-journey="checkout"]');
+    await expect(entry.locator('.jr-status')).toHaveText('Not confirmed');
+    await expect(entry.getByRole('alert').filter({ hasText: 'Why this run does not count here' })).toContainText(
+      'checkout: the run is of another commit than the release’s',
+    );
+    await expect(page.getByRole('list', { name: 'Stages' })).toContainText('sit: 1 journey required, not confirmed');
+    await expect(page.locator('.jr-status--passed, .jr-stage-state--met')).toHaveCount(0);
+  });
+
+  test('summarises a stage that requires nothing as requiring nothing, not as met', async ({ page }) => {
+    await page.goto(PRINT('1.4.0', '?lang=en'));
+    const summary = page.getByRole('list', { name: 'Stages' });
+    await expect(summary.getByRole('listitem').first()).toHaveText('sit: no journey required');
+    await expect(summary).not.toContainText(/\bmet\b/);
+    await expect(page.locator('.jr-stage-state').first()).toHaveText('Nothing required');
+    await page.goto(PRINT('1.4.0', '?lang=id'));
+    await expect(page.getByRole('list', { name: 'Tahap' }).getByRole('listitem').first()).toHaveText(
+      'sit: tidak ada journey yang wajib',
+    );
+  });
+
   test('opens from the release page with the stage and language chosen there', async ({ page, api }) => {
     await prefer(page, { locale: 'id' });
     api.setLocales('id');
@@ -1143,6 +1336,33 @@ test.describe('stage setting: require journeys', () => {
     ]);
   });
 
+  test('keeps the suggestion buttons to the cap of 50 too', async ({ page, api }) => {
+    api.signInAs('rina@tokokopi.example');
+    api.stageLadder.stages[0]!.requireJourneys = Array.from({ length: 50 }, (_, i) => `j${i}`);
+    const before = api.stageLadder.updatedAt;
+    await page.goto(STAGES);
+    const sit = rows(page).nth(0);
+    const list = sit.getByRole('list', { name: 'Journeys required at sit' }).getByRole('listitem');
+    await expect(list).toHaveCount(50);
+    await sit
+      .getByRole('group', { name: 'Journeys of this project' })
+      .getByRole('button', { name: 'Add checkout' })
+      .click();
+    await expect(list).toHaveCount(50);
+    await expect(sit.getByText('A stage may require at most 50 journeys.')).toBeVisible();
+    await expect(sit.getByRole('list', { name: 'Journeys required at sit' })).not.toContainText('checkout');
+    // Nothing is sent: the ladder is saved only on the button, and a list over the cap never reaches it.
+    expect(api.stageLadder.updatedAt).toBe(before);
+    // Below the cap a suggestion adds.
+    await sit.getByRole('button', { name: 'Remove journey j0' }).click();
+    await sit
+      .getByRole('group', { name: 'Journeys of this project' })
+      .getByRole('button', { name: 'Add checkout' })
+      .click();
+    await expect(list).toHaveCount(50);
+    await expect(sit.getByRole('list', { name: 'Journeys required at sit' })).toContainText('checkout');
+  });
+
   test('removes a journey from the list', async ({ page, api }) => {
     api.signInAs('rina@tokokopi.example');
     api.stageLadder.stages[1]!.requireJourneys = ['checkout', 'refund'];
@@ -1208,7 +1428,7 @@ test.describe('stage setting: require journeys', () => {
     await page.goto(release('1.4.2'));
     const uat = page.getByRole('region', { name: 'uat', exact: true });
     await expect(uat).toContainText('Waiting');
-    await expect(uat.getByText(/checkout: the newest run at sit does not count/)).toBeVisible();
+    await expect(uat.getByText(/checkout at sit ran payments on sha256:/)).toBeVisible();
     await expect(uat.getByRole('button', { name: 'Promote to uat' })).toHaveCount(0);
     await page.goto(release('1.4.1'));
     await expect(page.getByRole('region', { name: 'uat', exact: true })).toContainText('Blocked');

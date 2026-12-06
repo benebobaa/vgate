@@ -55,7 +55,8 @@ export function mainIssue(issues: readonly EdgeIssue[]): EdgeIssue | null {
 export type RunProblem =
   | { kind: 'verdict'; verdict: string; outcome: string }
   | { kind: 'partial' }
-  | { kind: 'memberDigest'; member: string }
+  /** `external`: a member from outside the project pinned by digest on a sealed run; else a shared environment's. */
+  | { kind: 'memberDigest'; member: string; external: boolean }
   | { kind: 'edge'; from: string; to: string; dependency: string; issue: EdgeIssue }
   | { kind: 'invalid'; problems: string[] };
 
@@ -92,8 +93,11 @@ export function runProblems(run: JourneyRun): RunProblem[] {
   if (verdictTone(run.verdict) !== run.outcome)
     out.push({ kind: 'verdict', verdict: run.verdict, outcome: run.outcome });
   if (run.partial || isPartial(blockOf(run))) out.push({ kind: 'partial' });
-  if (!run.sealed)
-    for (const m of run.members) if (m.digest === null) out.push({ kind: 'memberDigest', member: m.name });
+  // A shared environment names a digest for every member; a sealed run builds its own services, but a member from
+  // outside (no service) is still pinned by digest, and the page shows a missing one as "No digest".
+  for (const m of run.members)
+    if (m.digest === null && (!run.sealed || m.service === null))
+      out.push({ kind: 'memberDigest', member: m.name, external: run.sealed });
   for (const e of run.edges)
     for (const issue of edgeIssues(e, run.sealed))
       out.push({ kind: 'edge', from: e.from, to: e.to, dependency: e.dependency, issue });
@@ -182,8 +186,12 @@ export type StageGap =
   | { kind: 'commit'; journey: string }
   | { kind: 'digest'; journey: string; member: string; service: string }
   | { kind: 'flag'; journey: string; required: boolean }
-  | { kind: 'runOf'; journey: string; of: string };
+  | { kind: 'runOf'; journey: string; of: string }
+  | { kind: 'duplicate'; journey: string }
+  /** The server says met, yet gives a reason (`journey` is empty for the stage's own). */
+  | { kind: 'reason'; journey: string; reason: string };
 
+/** The gaps of one run listed for a journey of a stage (its own evidence, and against the release when known). */
 function runGaps(entry: StageJourney, run: JourneyRun, release?: ReleaseContext): StageGap[] {
   const journey = entry.journey;
   const gaps: StageGap[] = [];
@@ -205,30 +213,65 @@ function runGaps(entry: StageJourney, run: JourneyRun, release?: ReleaseContext)
   return gaps;
 }
 
+type StageEvidence = Pick<StageJourneys, 'required' | 'journeys'> & Partial<Pick<StageJourneys, 'met' | 'reasons'>>;
+
+/**
+ * The gaps of one journey's entry, for the run it lists: its own evidence (`runGaps`), an entry whose `required` flag
+ * contradicts the stage's list, and a journey listed more than once. An entry with no run has none (the page says that
+ * no run counts). Applies to every entry, required or not, whether or not the stage is met.
+ */
+export function entryGaps(entry: StageJourney, stage: StageEvidence, release?: ReleaseContext): StageGap[] {
+  if (!entry.run) return [];
+  const gaps = runGaps(entry, entry.run, release);
+  const isRequired = stage.required.includes(entry.journey);
+  if (entry.required !== isRequired) gaps.push({ kind: 'flag', journey: entry.journey, required: isRequired });
+  if (stage.journeys.filter((j) => j.journey === entry.journey).length > 1)
+    gaps.push({ kind: 'duplicate', journey: entry.journey });
+  return gaps;
+}
+
+/**
+ * What a journey may be called on a release's page: its run's status, and never `passed` while the entry has a gap
+ * (a clean run of another commit or digest, a sealed one, one listed for another journey, a contradicted flag).
+ */
+export function entryStatus(
+  entry: StageJourney,
+  stage: StageEvidence,
+  release?: ReleaseContext,
+): { status: JourneyStatus; gaps: StageGap[] } | null {
+  if (!entry.run) return null;
+  const gaps = entryGaps(entry, stage, release);
+  const { status } = journeyStatus(entry.run);
+  return { status: status === 'passed' && gaps.length > 0 ? 'unconfirmed' : status, gaps };
+}
+
 /**
  * What the evidence on screen says about a stage's `requireJourneys` rule, independent of the server's `met`. Empty
  * means the evidence shown does meet it. The server's answer wins when it says not met; when it says met and this
  * finds a gap, the page shows the gap instead of a green "met" (missing evidence never passes). With `release`, a run
- * of another commit or on another digest than the release's own is a gap too.
+ * of another commit or on another digest than the release's own is a gap too. Every entry listed for a required
+ * journey is checked, not the first; a met stage that still lists a reason is a gap.
  */
-export function stageGaps(stage: Pick<StageJourneys, 'required' | 'journeys'>, release?: ReleaseContext): StageGap[] {
+export function stageGaps(stage: StageEvidence, release?: ReleaseContext): StageGap[] {
   const gaps: StageGap[] = [];
   for (const entry of stage.journeys) {
     const isRequired = stage.required.includes(entry.journey);
     if (entry.required !== isRequired) gaps.push({ kind: 'flag', journey: entry.journey, required: isRequired });
   }
   for (const name of stage.required) {
-    const entry = stage.journeys.find((j) => j.journey === name);
-    if (!entry) {
+    const entries = stage.journeys.filter((j) => j.journey === name);
+    if (entries.length === 0) {
       gaps.push({ kind: 'absent', journey: name });
       continue;
     }
-    if (!entry.run) {
-      gaps.push({ kind: 'noRun', journey: name });
-      continue;
+    if (entries.length > 1) gaps.push({ kind: 'duplicate', journey: name });
+    for (const entry of entries) {
+      if (!entry.run) gaps.push({ kind: 'noRun', journey: name });
+      else gaps.push(...runGaps(entry, entry.run, release));
+      if (stage.met === true) for (const reason of entry.reasons) gaps.push({ kind: 'reason', journey: name, reason });
     }
-    gaps.push(...runGaps(entry, entry.run, release));
   }
+  if (stage.met === true) for (const reason of stage.reasons ?? []) gaps.push({ kind: 'reason', journey: '', reason });
   return gaps;
 }
 
@@ -240,7 +283,7 @@ export type StageState = 'met' | 'unconfirmed' | 'blocked' | 'waiting';
  * (a failed journey blocks), otherwise `waiting` (missing evidence keeps the stage waiting).
  */
 export function stageState(
-  stage: Pick<StageJourneys, 'met' | 'required' | 'journeys'>,
+  stage: StageEvidence & Pick<StageJourneys, 'met'>,
   release?: ReleaseContext,
 ): { state: StageState; gaps: StageGap[] } {
   if (stage.met) {
@@ -464,16 +507,23 @@ export function memberCell(member: JourneyMember): string {
   return `${member.name} [${member.service ?? 'external'}] ${member.digest ?? 'no-digest'}`;
 }
 
+/** The word a gap goes by in a state: a run problem by its kind, an edge by its issue, the rest by their own kind. */
+function gapWord(gap: StageGap): string {
+  if (gap.kind !== 'problem') return gap.kind;
+  return gap.problem.kind === 'edge' ? `edge-${gap.problem.issue}` : gap.problem.kind;
+}
+
 /**
  * The machine word of what a stage's journey stands at, the same in every language: `no-run` (nothing counts),
  * `passed`, `failed`, `attention`, `neutral`, or `unconfirmed:<what is wrong>` for a verdict of passed that its own
- * evidence does not back.
+ * evidence, or the release it is listed for, does not back (a partial run, a breaking edge, another commit or digest,
+ * a sealed run, a run of another journey, a contradicted required flag, a duplicate).
  */
-export function entryState(entry: Pick<StageJourney, 'run'>): string {
-  if (!entry.run) return 'no-run';
-  const { status, problems } = journeyStatus(entry.run);
-  if (status !== 'unconfirmed') return status;
-  const kinds = [...new Set(problems.map((p) => (p.kind === 'edge' ? `edge-${p.issue}` : p.kind)))];
+export function entryState(entry: StageJourney, stage: StageEvidence, release?: ReleaseContext): string {
+  const evaluated = entryStatus(entry, stage, release);
+  if (!evaluated) return 'no-run';
+  if (evaluated.status !== 'unconfirmed') return evaluated.status;
+  const kinds = [...new Set(evaluated.gaps.filter((g) => g.kind !== 'outcome').map(gapWord))];
   return `unconfirmed:${kinds.join('+')}`;
 }
 
@@ -484,9 +534,10 @@ export function entryState(entry: Pick<StageJourney, 'run'>): string {
  * - a journey with no run that counts still gets a row (state `no-run`), with the server's reasons;
  * - a required journey the answer does not list gets a row (state `absent`);
  * - a stage with no journeys at all gets a row (state `no-journeys`);
- * - a run whose evidence does not back its verdict is written `unconfirmed:<why>`, never as the bare outcome.
+ * - a run whose evidence does not back its verdict, or that the release does not accept, is written
+ *   `unconfirmed:<why>`, never as the bare outcome.
  */
-export function journeysCsv(stages: readonly StageJourneys[], labels: CsvLabels): string {
+export function journeysCsv(stages: readonly StageJourneys[], labels: CsvLabels, release?: ReleaseContext): string {
   const lines = [csvRow(labels.header)];
   for (const stage of stages) {
     const required = (name: string) => stage.required.includes(name);
@@ -512,7 +563,7 @@ export function journeysCsv(stages: readonly StageJourneys[], labels: CsvLabels)
     for (const entry of orderedEntries(stage)) {
       const run = entry.run;
       if (!run) {
-        lines.push(bare(entry.journey, entryState(entry), entry.reasons.join(' | ')));
+        lines.push(bare(entry.journey, entryState(entry, stage, release), entry.reasons.join(' | ')));
         continue;
       }
       lines.push(
@@ -520,7 +571,7 @@ export function journeysCsv(stages: readonly StageJourneys[], labels: CsvLabels)
           stage.stage,
           entry.journey,
           entry.required,
-          entryState(entry),
+          entryState(entry, stage, release),
           run.outcome,
           run.verdict,
           run.partial,

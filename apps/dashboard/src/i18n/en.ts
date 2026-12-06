@@ -1762,6 +1762,7 @@ export const en = {
         `The verdict word “${verdict}” does not match the outcome ${outcome}.`,
       partial: 'The run is partial: a member has no digest, or steps were left out.',
       memberDigest: (member: string) => `${member} has no digest on a shared environment.`,
+      memberDigestExternal: (member: string) => `${member} is not built here and has no digest, so it is not pinned.`,
       breaking: (from: string, to: string, dependency: string) =>
         `${from} to ${to} (${dependency}): the contract is breaking.`,
       unknown: (from: string, to: string, dependency: string) =>
@@ -1805,7 +1806,11 @@ export const en = {
       flag: (journey: string, required: boolean) =>
         `${journey}: listed as ${required ? 'not required' : 'required'}, but the stage’s list says it is ${required ? 'required' : 'not required'}`,
       runOf: (journey: string, of: string) => `${journey}: the run listed belongs to ${of}`,
+      duplicate: (journey: string) => `${journey}: listed more than once, so which run counts is unclear`,
+      reason: (journey: string, reason: string) =>
+        `${journey ? `${journey}: ` : ''}the server says met but still gives a reason: ${reason}`,
     },
+    entryGaps: 'Why this run does not count here',
     noRun: 'No run counts for this release at this stage.',
     reasonsForJourney: 'Why no run counts',
     countingRun: 'The run that counts',
@@ -1842,7 +1847,7 @@ export const en = {
       'A journey counts as passed only when its verdict passed on the real services wired together, the run is not partial, every wiring edge has a compatible contract and carried traffic, and every member names the build digest of this release. A shared environment skips the tests that need a sealed one: they are listed as not run and never counted as passed. Missing evidence is never counted as passed.',
     noStages: 'The release has not reached any stage, so there is nothing to report.',
     stageStatus: (stage: string, required: number, state: string) =>
-      `${stage}: ${required === 0 ? 'no journey required' : `${required} ${s(required, 'journey', 'journeys')} required`}, ${state.toLowerCase()}`,
+      `${stage}: ${required === 0 ? 'no journey required' : `${required} ${s(required, 'journey', 'journeys')} required`}${state ? `, ${state.toLowerCase()}` : ''}`,
   },
   time: {
     justNow: 'just now',

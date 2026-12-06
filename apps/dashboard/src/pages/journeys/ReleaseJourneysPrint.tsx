@@ -7,13 +7,19 @@
 import { useQuery } from '@tanstack/react-query';
 import { useParams, useSearchParams } from 'react-router';
 import { api, keys } from '../../api/endpoints.ts';
-import type { Locale } from '../../api/types.ts';
+import type { Locale, StageJourneys } from '../../api/types.ts';
 import { LocaleOverride, useI18n } from '../../i18n/index.tsx';
 import { isLocale } from '../../i18n/locale.ts';
-import { stageState } from '../../lib/journeys.ts';
+import { stageState, type ReleaseContext } from '../../lib/journeys.ts';
 import { STAGE_PATTERN } from '../../lib/manifest.ts';
 import { PaperReport } from '../criteria/Paper.tsx';
 import { StageJourneysBlock, contextOf, journeysPrintPath } from './ReleaseJourneys.tsx';
+
+/** The state of a stage as the summary words it; a stage that requires nothing has no state to report. */
+function stateWord(t: ReturnType<typeof useI18n>['t'], stage: StageJourneys, release?: ReleaseContext): string {
+  const { state } = stageState(stage, release);
+  return state === 'met' && stage.required.length === 0 ? '' : t.releaseJourneys.state[state];
+}
 
 function Report({ slug, version, stage, lang }: { slug: string; version: string; stage: string; lang: Locale }) {
   const { t } = useI18n();
@@ -39,17 +45,14 @@ function Report({ slug, version, stage, lang }: { slug: string; version: string;
     >
       {stages.length === 0 ? (
         <p>{t.journeyReport.noStages}</p>
+      ) : release.isPending ? (
+        // The release's commit and digests are what a run is checked against: nothing is judged before they are here.
+        <p role="status">{t.app.loading}</p>
       ) : (
         <>
           <ul className="paper__stages" aria-label={t.report.stages}>
             {stages.map((s) => (
-              <li key={s.stage}>
-                {t.journeyReport.stageStatus(
-                  s.stage,
-                  s.required.length,
-                  t.releaseJourneys.state[stageState(s, context).state],
-                )}
-              </li>
+              <li key={s.stage}>{t.journeyReport.stageStatus(s.stage, s.required.length, stateWord(t, s, context))}</li>
             ))}
           </ul>
           {stages.map((s) => (

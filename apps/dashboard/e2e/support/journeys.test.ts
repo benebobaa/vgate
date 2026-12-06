@@ -2,13 +2,17 @@
 import { describe, expect, it } from 'vitest';
 import { validateJourneyBlock } from '../../../../packages/schema/journey.ts';
 import { releasesFixture, STAGES, type ReleaseRecord } from './fixtures.ts';
+import type { JourneyRun } from '../../src/api/types.ts';
 import {
+  candidatesOf,
   countingRun,
+  evaluateStageJourneys,
   journeyRule,
   journeyRunsFixture,
   projectJourneys,
   releaseJourneyFixture,
   releaseJourneysAnswer,
+  whyNotCounted,
 } from './journeys.ts';
 import { checkPromotion, releaseOf } from './releases.ts';
 
@@ -82,13 +86,72 @@ describe('the run that counts for a release', () => {
     expect(countingRun(data()['1.4.0']?.sit, 'checkout', other, 'sit').run).toBeNull();
   });
 
-  it('is none when a member is on another digest than the release’s, or has no digest', () => {
-    const moved = countingRun(data()['1.4.2']?.sit, 'checkout', rec('1.4.2'), 'sit');
+  it('is none when a member is on another digest than the release’s, worded as the server words it', () => {
+    const r = rec('1.4.2');
+    const moved = countingRun(data()['1.4.2']?.sit, 'checkout', r, 'sit');
     expect(moved.run).toBeNull();
-    expect(moved.reasons[0]).toContain('member payments is on sha256:');
+    const released = r.builds.find((b) => b.service === 'payments')?.digest;
+    expect(moved.reasons).toHaveLength(1);
+    expect(moved.reasons[0]).toMatch(
+      new RegExp(`^checkout at sit ran payments on sha256:[0-9a-f]{64} not the release's ${released}$`),
+    );
+  });
+
+  it('is none for a partial run, with the server’s reason naming the members without a digest', () => {
     const partial = countingRun(data()['1.5.0-rc2']?.sit, 'checkout', rec('1.5.0-rc2'), 'sit');
     expect(partial.run).toBeNull();
-    expect(partial.reasons[0]).toContain('member fraud has no digest');
+    expect(partial.reasons).toEqual([
+      'checkout at sit is partial: fraud ran without a build digest, and a partial run never counts',
+    ]);
+  });
+});
+
+describe('whyNotCounted, as the server words it', () => {
+  const r = rec('1.4.0');
+  const clean = (data()['1.4.0']?.sit ?? [])[0] as JourneyRun;
+  const member = (name: string, service: string | null, digest: string | null) => ({
+    name,
+    service,
+    image: null,
+    digest,
+  });
+
+  it('is empty for a run on the release’s digests with a digest on every other member', () => {
+    expect(whyNotCounted(clean, 'sit', r.builds)).toEqual([]);
+  });
+
+  it('says a partial run without bare members left gate steps out', () => {
+    expect(whyNotCounted({ ...clean, partial: true }, 'sit', r.builds)).toEqual([
+      'checkout at sit is partial: it left gate steps out, and a partial run never counts',
+    ]);
+  });
+
+  it('lists every member that is wrong, not the first', () => {
+    const orders = r.builds.find((b) => b.service === 'orders')?.digest;
+    const run = {
+      ...clean,
+      members: [
+        member('orders', 'orders', null),
+        member('payments', 'payments', 'sha256:' + '9'.repeat(64)),
+        member('fraud', null, null),
+        member('ledger', 'ledger', null),
+      ],
+    };
+    const payments = r.builds.find((b) => b.service === 'payments')?.digest;
+    expect(whyNotCounted(run, 'uat', r.builds)).toEqual([
+      `checkout at uat ran orders without a build digest, not the release's ${orders}`,
+      `checkout at uat ran payments on sha256:${'9'.repeat(64)} not the release's ${payments}`,
+      'checkout at uat ran fraud without a build digest',
+      // ledger is no build of this release: a digest-less member is named by the generic reason
+      'checkout at uat ran ledger without a build digest',
+    ]);
+  });
+
+  it('does not repeat a bare member as its own reason on a partial run', () => {
+    const run = { ...clean, partial: true, members: [member('fraud', null, null)] };
+    expect(whyNotCounted(run, 'sit', r.builds)).toEqual([
+      'checkout at sit is partial: fraud ran without a build digest, and a partial run never counts',
+    ]);
   });
 });
 
@@ -112,14 +175,81 @@ describe('the requireJourneys rule', () => {
     expect(journeyRule('sit', ['checkout'], rec('1.4.2'), data()['1.4.2']?.sit).waiting).toHaveLength(1);
   });
 
-  it('waits for a run that counts but is partial, or whose verdict needs a person', () => {
+  it('waits for a run whose verdict needs a person, or judged nothing, worded as the server words it', () => {
     const r = rec('1.4.0');
     const runs = (patch: object) => (data()['1.4.0']?.sit ?? []).map((x) => ({ ...x, ...patch }));
-    expect(journeyRule('sit', ['checkout'], r, runs({ partial: true })).waiting).toEqual([
-      'checkout run at sit is partial',
-    ]);
     expect(journeyRule('sit', ['checkout'], r, runs({ outcome: 'attention', verdict: 'review' })).waiting).toEqual([
-      'checkout has no passing verdict at sit',
+      'checkout at sit needs attention (review); it has not passed',
+    ]);
+    expect(journeyRule('sit', ['checkout'], r, runs({ outcome: 'neutral', verdict: 'skipped' })).waiting).toEqual([
+      'checkout at sit judged nothing (skipped); it has not passed',
+    ]);
+  });
+
+  it('never counts a partial run: it only waits, and a failed partial run does not block', () => {
+    const r = rec('1.4.1');
+    const failedPartial = (data()['1.4.1']?.sit ?? []).map((x) => ({ ...x, partial: true }));
+    const rule = journeyRule('sit', ['checkout'], r, failedPartial);
+    expect(rule.blocked).toEqual([]);
+    expect(rule.waiting).toHaveLength(1);
+    expect(rule.waiting[0]).toContain('checkout at sit is partial');
+  });
+
+  it('falls back to an older run that counts when the newest one is partial', () => {
+    const r = rec('1.4.0');
+    const [older] = data()['1.4.0']?.sit ?? [];
+    const newest = {
+      ...(older as JourneyRun),
+      runId: '9b1e0c00-0000-4000-8000-0000000009aa',
+      partial: true,
+      at: '2026-11-27T10:00:00.000Z',
+    };
+    const answer = evaluateStageJourneys('sit', ['checkout'], r.builds, candidatesOf([newest, older as JourneyRun], r));
+    expect(answer.met).toBe(true);
+    expect(answer.journeys[0]?.run?.runId).toBe(older?.runId);
+    expect(answer.journeys[0]?.reasons).toEqual([]);
+  });
+});
+
+describe('the candidates of a stage', () => {
+  it('are the runs of the release commit only, for journeys that are not required too, newest first', () => {
+    const r = rec('1.4.0');
+    const [base] = data()['1.4.0']?.sit ?? [];
+    const run = (journey: string, runId: string, at: string, commitSha = r.commitSha) => ({
+      ...(base as JourneyRun),
+      journey,
+      runId,
+      at,
+      commitSha,
+    });
+    const candidates = candidatesOf(
+      [
+        run('zeta', 'a1', '2026-11-27T08:00:00.000Z'),
+        run('zeta', 'a2', '2026-11-27T09:00:00.000Z'),
+        run('alpha', 'a3', '2026-11-27T09:00:00.000Z'),
+        run('elsewhere', 'a4', '2026-11-27T09:00:00.000Z', 'f'.repeat(40)),
+      ],
+      r,
+    );
+    expect([...candidates.keys()].sort()).toEqual(['alpha', 'zeta']);
+    expect(candidates.get('zeta')?.map((x) => x.runId)).toEqual(['a2', 'a1']);
+  });
+
+  it('keep the required journeys in the stage’s order, then the others sorted', () => {
+    const r = rec('1.4.0');
+    const [base] = data()['1.4.0']?.sit ?? [];
+    const run = (journey: string) => ({ ...(base as JourneyRun), journey, runId: `id-${journey}` });
+    const answer = evaluateStageJourneys(
+      'sit',
+      ['refund', 'checkout'],
+      r.builds,
+      candidatesOf([run('zeta'), run('checkout'), run('alpha')], r),
+    );
+    expect(answer.journeys.map((j) => [j.journey, j.required])).toEqual([
+      ['refund', true],
+      ['checkout', true],
+      ['alpha', false],
+      ['zeta', false],
     ]);
   });
 });

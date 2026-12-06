@@ -22,7 +22,7 @@ import { safeFileName } from '../../lib/criteria.ts';
 import { downloadText } from '../../lib/download.ts';
 import {
   absentRequired,
-  journeyStatus,
+  entryStatus,
   journeysCsv,
   orderedEntries,
   stageState,
@@ -57,6 +57,10 @@ export function gapText(t: Words, gap: StageGap): string {
       return g.flag(gap.journey, gap.required);
     case 'runOf':
       return g.runOf(gap.journey, gap.of);
+    case 'duplicate':
+      return g.duplicate(gap.journey);
+    case 'reason':
+      return g.reason(gap.journey, gap.reason);
   }
 }
 
@@ -101,17 +105,25 @@ function StateBadge({ state, nothingRequired }: { state: StageState; nothingRequ
 
 function Entry({
   entry,
+  stage,
+  release,
   slug,
   print,
   level,
 }: {
   entry: StageJourney;
+  stage: StageJourneys;
+  release?: ReleaseContext;
   slug: string;
   print?: boolean;
   level: 3 | 4 | 5;
 }) {
   const { t } = useI18n();
-  const status = entry.run ? journeyStatus(entry.run).status : null;
+  const evaluated = entryStatus(entry, stage, release);
+  const status = evaluated?.status ?? null;
+  // The problems of the run itself and its verdict are shown by the evidence and the badge; what is left is what the
+  // release or the stage's list holds against this run.
+  const held = (evaluated?.gaps ?? []).filter((g) => g.kind !== 'problem' && g.kind !== 'outcome');
   const parts = Math.min(level + 1, 5) as 3 | 4 | 5;
   return (
     <div className="jr-entry" data-journey={entry.journey}>
@@ -120,6 +132,15 @@ function Entry({
         <span className="chip">{entry.required ? t.releaseJourneys.required : t.releaseJourneys.notRequired}</span>
         {status && <StatusBadge status={status} size="sm" />}
       </div>
+      {held.length > 0 && (
+        <Notice tone="failed" title={t.releaseJourneys.entryGaps}>
+          <ul className="lines">
+            {held.map((gap, i) => (
+              <li key={i}>{gapText(t, gap)}</li>
+            ))}
+          </ul>
+        </Notice>
+      )}
       {entry.run ? (
         <JourneyEvidence run={entry.run} slug={slug} level={parts} plain={print} />
       ) : (
@@ -178,7 +199,7 @@ export function StageJourneysBlock({
         <span className="chip">{t.releaseJourneys.requiredCount(stage.required.length)}</span>
         <StateBadge state={state} nothingRequired={stage.required.length === 0} />
       </header>
-      {!stage.met && stage.reasons.length > 0 && (
+      {stage.reasons.length > 0 && (
         <div className="crit-stage__reasons">
           <p className="crit__label">{t.releaseJourneys.reasons}</p>
           <ul className="lines">
@@ -202,8 +223,16 @@ export function StageJourneysBlock({
       {stage.journeys.length === 0 && absent.length === 0 && (
         <p className="crit-empty">{t.releaseJourneys.noJourneys}</p>
       )}
-      {orderedEntries(stage).map((entry) => (
-        <Entry key={entry.journey} entry={entry} slug={slug} print={print} level={entryLevel} />
+      {orderedEntries(stage).map((entry, i) => (
+        <Entry
+          key={`${i}:${entry.journey}:${entry.run?.runId ?? ''}`}
+          entry={entry}
+          stage={stage}
+          release={release}
+          slug={slug}
+          print={print}
+          level={entryLevel}
+        />
       ))}
       {absent.map((name) => (
         <div key={name} className="jr-entry" data-journey={name}>
@@ -219,28 +248,32 @@ export function StageJourneysBlock({
 }
 
 /** The CSV of the stages shown: every journey, in full, with its state, members, wiring and evidence. */
-export function csvOf(stages: readonly StageJourneys[], t: Words): string {
+export function csvOf(stages: readonly StageJourneys[], t: Words, release?: ReleaseContext): string {
   const h = t.releaseJourneys.csvHeader;
-  return journeysCsv(stages, {
-    header: [
-      h.stage,
-      h.journey,
-      h.required,
-      h.state,
-      h.outcome,
-      h.verdict,
-      h.partial,
-      h.environment,
-      h.sealed,
-      h.run,
-      h.commit,
-      h.at,
-      h.members,
-      h.edges,
-      h.notRun,
-      h.reasons,
-    ],
-  });
+  return journeysCsv(
+    stages,
+    {
+      header: [
+        h.stage,
+        h.journey,
+        h.required,
+        h.state,
+        h.outcome,
+        h.verdict,
+        h.partial,
+        h.environment,
+        h.sealed,
+        h.run,
+        h.commit,
+        h.at,
+        h.members,
+        h.edges,
+        h.notRun,
+        h.reasons,
+      ],
+    },
+    release,
+  );
 }
 
 export function journeysPrintPath(slug: string, version: string, stage: string, lang: Locale): string {
@@ -276,7 +309,7 @@ export function ReleaseJourneysSection({
     if (!data) return;
     downloadText(
       `${safeFileName(t.releaseJourneys.csvFile, slug, version, chosen || t.releaseJourneys.allStagesFile)}.csv`,
-      csvOf(shown, t),
+      csvOf(shown, t, context),
     );
   };
 

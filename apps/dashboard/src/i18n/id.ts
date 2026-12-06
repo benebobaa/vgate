@@ -1777,6 +1777,8 @@ export const id: Dict = {
       verdict: (verdict: string, outcome: string) => `Kata verdict “${verdict}” tidak sesuai dengan hasil ${outcome}.`,
       partial: 'Run ini parsial: ada anggota tanpa digest, atau ada langkah yang dilewati.',
       memberDigest: (member: string) => `${member} tidak punya digest di lingkungan bersama.`,
+      memberDigestExternal: (member: string) =>
+        `${member} tidak dibangun di sini dan tidak punya digest, jadi tidak terpaku.`,
       breaking: (from: string, to: string, dependency: string) =>
         `${from} ke ${to} (${dependency}): kontraknya merusak.`,
       unknown: (from: string, to: string, dependency: string) =>
@@ -1820,7 +1822,12 @@ export const id: Dict = {
       flag: (journey: string, required: boolean) =>
         `${journey}: tercantum ${required ? 'tidak wajib' : 'wajib'}, tetapi daftar tahap menyatakan ${required ? 'wajib' : 'tidak wajib'}`,
       runOf: (journey: string, of: string) => `${journey}: run yang tercantum milik ${of}`,
+      duplicate: (journey: string) =>
+        `${journey}: tercantum lebih dari sekali, jadi run mana yang dihitung tidak jelas`,
+      reason: (journey: string, reason: string) =>
+        `${journey ? `${journey}: ` : ''}server menyatakan terpenuhi tetapi tetap memberi alasan: ${reason}`,
     },
+    entryGaps: 'Mengapa run ini tidak dihitung di sini',
     noRun: 'Belum ada run yang dihitung untuk rilis ini di tahap ini.',
     reasonsForJourney: 'Mengapa tidak ada run yang dihitung',
     countingRun: 'Run yang dihitung',
@@ -1857,7 +1864,7 @@ export const id: Dict = {
       'Sebuah journey dihitung lulus hanya bila verdict-nya lulus pada layanan asli yang saling tersambung, run-nya tidak parsial, setiap sambungan punya kontrak yang kompatibel serta dilalui lalu lintas, dan setiap anggota menyebut digest build rilis ini. Lingkungan bersama melewati tes yang butuh lingkungan tersegel: tes itu dicantumkan sebagai tidak dijalankan dan tidak pernah dihitung lulus. Bukti yang tidak ada tidak pernah dihitung lulus.',
     noStages: 'Rilis ini belum mencapai tahap mana pun, jadi tidak ada yang dilaporkan.',
     stageStatus: (stage: string, required: number, state: string) =>
-      `${stage}: ${required === 0 ? 'tidak ada journey yang wajib' : `${required} journey wajib`}, ${state.toLowerCase()}`,
+      `${stage}: ${required === 0 ? 'tidak ada journey yang wajib' : `${required} journey wajib`}${state ? `, ${state.toLowerCase()}` : ''}`,
   },
   time: {
     justNow: 'baru saja',
