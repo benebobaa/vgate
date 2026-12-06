@@ -191,7 +191,10 @@ describe('manifest criteria', () => {
 
 describe('criterion source', () => {
   it('accepts a single-line source and keeps it out of the evidence', () => {
-    const text = CHECKOUT.replace('    then: an order is created\n', '    then: an order is created\n    source: C1041\n');
+    const text = CHECKOUT.replace(
+      '    then: an order is created\n',
+      '    then: an order is created\n    source: C1041\n',
+    );
     const { story: s, problems } = parseStory(text, 'criteria/CHECKOUT.yaml');
     assert.deepEqual(problems, []);
     assert.equal(s!.criteria[0].source, 'C1041');
