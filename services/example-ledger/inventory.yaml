@@ -1,0 +1,90 @@
+# Test plan of example-ledger: the fictional shop's double-entry ledger (Postgres, Kafka consumer of
+# orders.created and payments.captured, HTTP read API GET /entries?order=<id>).
+service: example-ledger
+contract: openapi.yaml
+backend: { repo: ., commit: none }
+
+sources:
+  - openapi.yaml
+  - README.md
+  - deps/events/orders.created.schema.json
+  - deps/events/payments.captured.schema.json
+
+personas:
+  auditor: { kind: seeded, role: auditor }
+  anonymous: { kind: none, state: no X-Api-Key }
+
+dependencies:
+  events:
+    kind: kafka
+    topics: [orders.created, payments.captured]
+    isolation: each test publishes events with a unique order UUID and charge id
+
+conventions:
+  rules:
+    - rule: every response carries a UUID X-Request-Id, a JSON body where there is one, UTC datetimes
+      sources: [README.md]
+      checkedBy: framework client on every call (service.yaml rules)
+    - rule: ledger rows are booked only when payments.captured arrives for a known order, never twice per payment
+      sources: [README.md]
+      checkedBy: tests/ledger.spec.ts
+
+operations:
+  - id: health
+    operation: GET /health
+    area: HLT
+    permission: null
+    responses: { '200': [] }
+    scenarios:
+      - id: HLT-200
+        title: answers UP without a key
+        as: anonymous
+        expect: { status: 200 }
+        sources: [openapi.yaml health]
+
+  - id: listEntries
+    operation: GET /entries
+    area: LED
+    permission: auditor
+    responses: { '200': [], '400': [], '401': [] }
+    scenarios:
+      - id: LED-200-BOOKED
+        title: books a balanced double-entry pair when payments.captured arrives for a known order
+        as: auditor
+        expect: { status: 200, state: [two ledger_entries rows debit customer_receivable and credit revenue] }
+        sources: [README.md, openapi.yaml listEntries]
+      - id: LED-200-OUT-OF-ORDER
+        title: books a balanced double-entry pair when payments.captured arrives before orders.created
+        as: auditor
+        expect: { status: 200, state: [two ledger_entries rows] }
+        sources: [README.md]
+      - id: LED-200-NO-CAPTURE
+        title: does not book anything on orders.created alone without payments.captured
+        as: auditor
+        expect: { status: 200, state: [zero ledger_entries rows] }
+        sources: [README.md]
+      - id: LED-200-UNKNOWN-ORDER
+        title: does not book anything on payments.captured alone without a known order
+        as: auditor
+        expect: { status: 200, state: [zero ledger_entries rows] }
+        sources: [README.md]
+      - id: LED-200-IDEMPOTENT
+        title: duplicate payments.captured or orders.created events never book twice
+        as: auditor
+        expect: { status: 200, state: [exactly two ledger_entries rows] }
+        sources: [README.md]
+      - id: LED-200-EMPTY
+        title: returns an empty list for an unknown order UUID
+        as: auditor
+        expect: { status: 200 }
+        sources: [openapi.yaml listEntries]
+      - id: LED-400
+        title: returns 400 when the order query parameter is missing or not a UUID
+        as: auditor
+        expect: { status: 400 }
+        sources: [openapi.yaml listEntries]
+      - id: LED-401
+        title: refuses a call without an X-Api-Key or with an unknown key
+        as: anonymous
+        expect: { status: 401, headers: [WWW-Authenticate ApiKey] }
+        sources: [openapi.yaml listEntries]

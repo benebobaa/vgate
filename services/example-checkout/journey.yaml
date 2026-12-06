@@ -1,0 +1,37 @@
+# example-checkout: cross-service reference journey (docs/journeys.md).
+# Wires example-orders to the real example-payments (replacing orders' WireMock stub through Toxiproxy edge proxy
+# `orders-payments`), shares one Kafka broker across orders, payments and ledger, and keeps payments' third-party
+# card acquirer as a contract-checked stub.
+name: example-checkout
+title: A customer pays for an order; payments captures it; the ledger books it; the customer gets a mail
+
+members:
+  orders: { service: example-orders }
+  payments: { service: example-payments }
+  ledger: { service: example-ledger }
+
+wiring:
+  orders.payments: payments
+
+shared:
+  - [orders.events, payments.events, ledger.events]
+
+environments:
+  local: {}
+  sit:
+    members:
+      orders:
+        baseUrl: https://orders.sit.example.test
+        users:
+          clerk: { token: '${SIT_ORDERS_CLERK_KEY:-sit-orders-key}', role: clerk }
+        versionPath: /version
+      payments:
+        baseUrl: https://payments.sit.example.test
+        users:
+          orders: { token: '${SIT_PAYMENTS_API_KEY:-sit-payments-key}', role: service }
+        versionPath: /version
+      ledger:
+        baseUrl: https://ledger.sit.example.test
+        users:
+          auditor: { token: '${SIT_LEDGER_API_KEY:-sit-ledger-key}', role: auditor }
+        versionPath: /version
