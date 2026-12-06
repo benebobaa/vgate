@@ -24,6 +24,7 @@ import {
 import { useI18n } from '../i18n/index.tsx';
 import {
   COMMIT_PATTERN,
+  isBuildDigest,
   MANUAL_LIMITS,
   MANUAL_OUTCOMES,
   ManifestError,
@@ -34,6 +35,13 @@ import {
   type ManualOutcome,
 } from '../lib/manifest.ts';
 import { TONE_ICON } from '../lib/outcome.ts';
+import {
+  DEFAULT_BRANCH,
+  MAX_MANUAL_CRITERIA,
+  manifestCriteria,
+  manualCriterionIds,
+  parseCriterionIds,
+} from '../lib/criteria.ts';
 
 interface Item {
   key: number;
@@ -70,6 +78,39 @@ export function ManualUpload() {
     queryFn: () => api.changes(slug, { limit: 200 }),
     retry: false,
   });
+  const [releaseVersion, setReleaseVersion] = useState('');
+  const [digest, setDigest] = useState('');
+  const releases = useQuery({
+    queryKey: keys.releases(slug),
+    queryFn: () => api.releases(slug, { limit: 100 }),
+    retry: false,
+  });
+  const [pickedCriteria, setPickedCriteria] = useState<string[]>([]);
+  const [typedCriteria, setTypedCriteria] = useState('');
+  // The manual criteria the project knows (its main branch's newest gate run): the list to tick from.
+  const knownCriteria = useQuery({
+    queryKey: keys.criteria(slug, DEFAULT_BRANCH, ''),
+    queryFn: () => api.criteria(slug, { branch: DEFAULT_BRANCH }),
+    retry: false,
+  });
+  // Only the chosen service's manual criteria are offered: evidence counts for the service and build it names.
+  const manualIds = manualCriterionIds(knownCriteria.data?.services ?? [], service.trim());
+  const pickedNow = pickedCriteria.filter((id) => manualIds.includes(id));
+  const typed = parseCriterionIds(typedCriteria);
+  const namedCriteria = manifestCriteria(pickedNow, typed.ids) ?? [];
+  const releaseItems = releases.data?.items ?? [];
+  const buildOf = (version: string, name: string) =>
+    releaseItems.find((r) => r.version === version)?.builds.find((b) => b.service === name)?.digest;
+  const chooseRelease = (version: string) => {
+    setReleaseVersion(version);
+    const found = buildOf(version, service.trim());
+    if (found) setDigest(found);
+  };
+  const chooseService = (name: string) => {
+    setService(name);
+    const found = buildOf(releaseVersion, name.trim());
+    if (found) setDigest(found);
+  };
   const [items, setItems] = useState<Item[]>([]);
   const [dragging, setDragging] = useState(false);
   const [touched, setTouched] = useState(false);
@@ -90,11 +131,23 @@ export function ManualUpload() {
     );
 
   const errors = {
-    service: service.trim() && !SLUG_PATTERN.test(service.trim()) ? t.upload.serviceInvalid : null,
+    service:
+      service.trim() && !SLUG_PATTERN.test(service.trim())
+        ? t.upload.serviceInvalid
+        : namedCriteria.length > 0 && !service.trim()
+          ? t.upload.serviceForCriteria
+          : null,
+    digest: digest.trim() && !isBuildDigest(digest.trim()) ? t.upload.digestInvalid : null,
     stage: !stage.trim() ? t.upload.required : !STAGE_PATTERN.test(stage.trim()) ? t.upload.stageInvalid : null,
     title: !title.trim() ? t.upload.required : null,
     commit: commit.trim() && !COMMIT_PATTERN.test(commit.trim().toLowerCase()) ? t.upload.commitInvalid : null,
     files: items.length === 0 ? t.upload.noFiles : null,
+    criteria:
+      typed.invalid.length > 0
+        ? t.upload.criteriaInvalid(typed.invalid.join(', '))
+        : namedCriteria.length > MAX_MANUAL_CRITERIA
+          ? t.upload.criteriaTooMany
+          : null,
   };
   const valid = Object.values(errors).every((e) => e === null);
   const busy = phase !== 'idle';
@@ -181,6 +234,9 @@ export function ManualUpload() {
         commitSha: commit.trim() || undefined,
         branch: branch.trim() || undefined,
         changeId: changeId || undefined,
+        // Omitted when nothing is named: the server reads an absent field as "no criteria", never as an empty list.
+        criteria: manifestCriteria(pickedNow, typed.ids),
+        buildDigest: digest.trim() || undefined,
       };
       const files = items.map((i) => ({
         name: i.file.name,
@@ -284,13 +340,19 @@ export function ManualUpload() {
                 <Input
                   {...props}
                   value={service}
-                  onChange={(e) => setService(e.target.value)}
+                  onChange={(e) => chooseService(e.target.value)}
                   placeholder={t.upload.servicePlaceholder}
                   spellCheck={false}
+                  list="release-services"
                   disabled={busy}
                 />
               )}
             </Field>
+            <datalist id="release-services">
+              {(releaseItems.find((r) => r.version === releaseVersion)?.builds ?? []).map((b) => (
+                <option key={b.service} value={b.service} />
+              ))}
+            </datalist>
             <Field label={t.upload.stage} error={touched ? errors.stage : null}>
               {(props) => (
                 <Input
@@ -308,6 +370,37 @@ export function ManualUpload() {
                 <option key={s} value={s} />
               ))}
             </datalist>
+            <Field label={t.upload.release} optional hint={t.upload.releaseHint}>
+              {(props) => (
+                <Select
+                  {...props}
+                  value={releaseVersion}
+                  onChange={(e) => chooseRelease(e.target.value)}
+                  disabled={busy}
+                >
+                  <option value="">{t.upload.releaseNone}</option>
+                  {releaseItems.map((r) => (
+                    <option key={r.version} value={r.version}>
+                      {r.version}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </Field>
+            <Field label={t.upload.digest} optional hint={t.upload.digestHint} error={touched ? errors.digest : null}>
+              {(props) => (
+                <Input
+                  {...props}
+                  value={digest}
+                  onChange={(e) => setDigest(e.target.value)}
+                  className="mono-input"
+                  placeholder="sha256:…"
+                  spellCheck={false}
+                  autoComplete="off"
+                  disabled={busy}
+                />
+              )}
+            </Field>
             <Field label={t.upload.summary} className="span-2" optional>
               {(props) => (
                 <Textarea
@@ -355,6 +448,56 @@ export function ManualUpload() {
                     </option>
                   ))}
                 </Select>
+              )}
+            </Field>
+          </div>
+        </Section>
+
+        <Section title={t.upload.criteria} lead={t.upload.criteriaHint}>
+          <div className="stack">
+            {knownCriteria.isPending ? (
+              <p className="muted">{t.upload.criteriaLoading}</p>
+            ) : knownCriteria.isError ? (
+              <Notice tone="attention" title={t.upload.criteriaLoadFailed} />
+            ) : !service.trim() ? (
+              <p className="muted">{t.upload.criteriaPickService}</p>
+            ) : manualIds.length > 0 ? (
+              <fieldset className="crit-pick" disabled={busy}>
+                <legend className="field__label">{t.upload.criteriaPickFor(service.trim())}</legend>
+                <div className="crit-pick__list">
+                  {manualIds.map((id) => (
+                    <label key={id} className="check">
+                      <input
+                        type="checkbox"
+                        checked={pickedNow.includes(id)}
+                        onChange={(e) =>
+                          setPickedCriteria((current) =>
+                            e.target.checked ? [...current, id] : current.filter((x) => x !== id),
+                          )
+                        }
+                      />
+                      <code className="mono">{id}</code>
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+            ) : (
+              <p className="muted">{t.upload.criteriaNoneFor(service.trim())}</p>
+            )}
+            {namedCriteria.length > 0 && !digest.trim() && (
+              <Notice tone="attention" title={t.upload.criteriaNoDigest} />
+            )}
+            <Field label={t.upload.criteriaTyped} optional hint={t.upload.criteriaTypedHint} error={errors.criteria}>
+              {(props) => (
+                <Input
+                  {...props}
+                  value={typedCriteria}
+                  onChange={(e) => setTypedCriteria(e.target.value)}
+                  className="mono-input"
+                  spellCheck={false}
+                  autoComplete="off"
+                  disabled={busy}
+                />
               )}
             </Field>
           </div>

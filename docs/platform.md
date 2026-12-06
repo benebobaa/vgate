@@ -170,6 +170,23 @@ detected, optionally the change that introduced it (`pr-123`), the service and a
 postmortem. Resolving it, and naming the regression test that guards it now (`vgate incident add` writes one), is a
 PATCH. Both are on the audit trail. Incidents linked to a change show on that change's page.
 
+## Acceptance criteria
+
+When a service declares acceptance criteria (`criteria/<STORY>.yaml`), the CLI gate writes a `vgate.criteria/1`
+document bound by SHA-256 and summary to `verdict.json`, and `vgate push` uploads both in the signed `gate` bundle.
+The server validates the binding and stores the criteria as written (never recomputing states from test results).
+Manual criteria (`verifiedBy: manual`) are evidenced by manual runs naming their ids and approved by someone other
+than the uploader.
+
+- `GET /api/v1/projects/{slug}/criteria?branch=&service=` shows each service's criteria from its newest completed gate
+  run on a branch (default `main`).
+- `GET /api/v1/projects/{slug}/releases/{version}/criteria?stage=` shows a release's criteria per stage on its build
+  digests, together with the manual evidence runs and their approval status.
+- Stages on the ladder can set `requireCriteria: true` to refuse promotion until every accepted criterion of the
+  release is proven at that stage.
+
+Both endpoints are readable by project members and read tokens. See [criteria.md](criteria.md) for the full design.
+
 ## Sign-off as a GitHub check
 
 With this, the approval in vgate is what lets a pull request merge.

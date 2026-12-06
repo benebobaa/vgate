@@ -329,18 +329,18 @@ once per push: give it on one push per change.
 Push reads only the files vgate's commands write, at the places they write them, in the project's reports directory
 (`reportsDir` in vgate.yaml, `reports` by default). Each document becomes one bundle with its artifacts:
 
-| Document (top of the reports directory)    | Kind           | Artifacts                                                                                                                                                                                                 |
-| ------------------------------------------ | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `verdict.json` (`vgate gate`)              | `gate`         | `junit/*.xml`; the `test-results/**` written since the gate started (screenshots, videos, `trace.zip`, other); `gate/*.log`; `ui/**`; `coverage/**` (report)                                              |
-| `smoke.json` (`vgate smoke`)               | `smoke`        | `smoke/**`; the `junit/*.xml` and `test-results/**` written since the smoke run started (the gate shares those directories)                                                                               |
-| `guard.json` (`vgate guard`)               | `guard`        | none (a repository-wide guard, `_repo`, is pushed without a service)                                                                                                                                      |
-| `decision.json` (`vgate decide`)           | `decision`     | `decision.md`                                                                                                                                                                                             |
-| `resources.json` (`vgate resources`)       | `resources`    | `resources.md`                                                                                                                                                                                            |
-| `mutation.json` (`vgate mutate`)           | `mutation`     | none                                                                                                                                                                                                      |
-| `migrations.json` (`vgate migrations`)     | `migrations`   | none                                                                                                                                                                                                      |
-| `canary.json` (`vgate canary`)             | `canary`       | none                                                                                                                                                                                                      |
-| `verification.json` (`vgate runner serve`) | `verification` | `agent/**` (the agent's tests as `report`, `agent/transcript.log` and the re-check's logs as `log`, its JUnit as `junit`); the `junit/*.xml`, `test-results/**` and `gate/*.log` written since it started |
-| `reproduction.json` (`vgate runner serve`) | `reproduction` | as `verification.json`                                                                                                                                                                                    |
+| Document (top of the reports directory)    | Kind           | Artifacts                                                                                                                                                                                                                                                                               |
+| ------------------------------------------ | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `verdict.json` (`vgate gate`)              | `gate`         | `junit/*.xml`; the `test-results/**` written since the gate started (screenshots, videos, `trace.zip`, other); `gate/*.log`; `ui/**`; `coverage/**` (report, except `coverage/criteria.json`, which attaches as a second document `vgate.criteria/1` only when bound by `verdict.json`) |
+| `smoke.json` (`vgate smoke`)               | `smoke`        | `smoke/**`; the `junit/*.xml` and `test-results/**` written since the smoke run started (the gate shares those directories)                                                                                                                                                             |
+| `guard.json` (`vgate guard`)               | `guard`        | none (a repository-wide guard, `_repo`, is pushed without a service)                                                                                                                                                                                                                    |
+| `decision.json` (`vgate decide`)           | `decision`     | `decision.md`                                                                                                                                                                                                                                                                           |
+| `resources.json` (`vgate resources`)       | `resources`    | `resources.md`                                                                                                                                                                                                                                                                          |
+| `mutation.json` (`vgate mutate`)           | `mutation`     | none                                                                                                                                                                                                                                                                                    |
+| `migrations.json` (`vgate migrations`)     | `migrations`   | none                                                                                                                                                                                                                                                                                    |
+| `canary.json` (`vgate canary`)             | `canary`       | none                                                                                                                                                                                                                                                                                    |
+| `verification.json` (`vgate runner serve`) | `verification` | `agent/**` (the agent's tests as `report`, `agent/transcript.log` and the re-check's logs as `log`, its JUnit as `junit`); the `junit/*.xml`, `test-results/**` and `gate/*.log` written since it started                                                                               |
+| `reproduction.json` (`vgate runner serve`) | `reproduction` | as `verification.json`                                                                                                                                                                                                                                                                  |
 
 A file of that name anywhere else (`reports/api/verdict.json`) is not read. A file git tracks is never pushed and is
 listed as skipped: evidence is what this run wrote, not what the pull request committed. A document is also checked
@@ -358,6 +358,16 @@ The manifest records the document's own verdict word and the outcome it maps to 
 judged, the commit CI checked out (`ci.sha`, from `GITHUB_SHA` / `CI_COMMIT_SHA`: the dashboard can show when the two
 differ, and `--dry-run` prints it), the branch, the pull or merge request, the CI run's URL and job, its times and the
 vgate version.
+
+#### Acceptance criteria binding
+
+When `verdict.json` records `criteria: { sha256, summary }` (written by a gate run for a service with a `criteria/`
+directory, see [criteria.md](criteria.md)), `vgate push` attaches `reports/coverage/criteria.json` as a second document
+of the gate bundle (schema `vgate.criteria/1`, path `coverage/criteria.json`) only after checking that its SHA-256
+matches `verdict.json`, its document validates (`validateCriteriaDocument`), its summary matches `verdict.json`, and
+its `service` and `commit` match the manifest. If `coverage/criteria.json` is missing, stale, forged, or mismatched,
+the push fails with exit code 1 and sends nothing. When `verdict.json` carries no `criteria` binding, any
+`coverage/criteria.json` lying in the reports directory is ignored and never attached.
 
 ### Upload
 

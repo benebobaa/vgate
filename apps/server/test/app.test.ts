@@ -113,6 +113,7 @@ describe('dashboard and headers', () => {
         '0004_agent_sandbox.sql',
         '0005_run_author_family.sql',
         '0006_stage_ladder.sql',
+        '0007_criteria.sql',
       ],
     );
   });

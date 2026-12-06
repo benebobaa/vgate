@@ -1,0 +1,37 @@
+story: ORDERS
+title: Clerks can create and pay for orders
+ticket: ORD-100
+url: https://tracker.example/browse/ORD-100
+criteria:
+  - id: ORDERS-AC1
+    status: accepted
+    priority: high
+    given: a clerk with a valid API key and an order request carrying a fresh Idempotency-Key whose charge succeeds
+    when: the clerk submits POST /orders
+    then: the service returns 201 with status paid, charges the payment provider once, stores one order row, publishes one orders.created event, and remembers the idempotency entry for 24 hours
+  - id: ORDERS-AC2
+    status: accepted
+    priority: high
+    given: an order that was already created with an Idempotency-Key
+    when: the clerk repeats POST /orders with the same key and the same body, or with the same key and a different body
+    then: an identical repeat returns the first order without charging again, and a different body returns 409 idempotency_conflict without charging again
+  - id: ORDERS-AC3
+    status: accepted
+    priority: high
+    given: a clerk submitting an order whose charge is declined by the payment provider
+    when: the clerk submits POST /orders
+    then: the service returns 402 payment_declined with the provider reason and keeps no order row, no idempotency entry, no orders.created event, and sends no confirmation mail
+  - id: ORDERS-AC4
+    status: accepted
+    verifiedBy: manual
+    reason: requires reconciling the end-of-day settlement batch in the external payment partner portal
+    priority: medium
+    given: a paid order settled at end of day
+    when: finance checks the daily settlement report in the payment partner portal
+    then: the settled amount and reference match the stored order and its charge id
+  - id: ORDERS-AC5
+    status: draft
+    priority: low
+    given: a paid order still within the cancellation window
+    when: the clerk cancels the order
+    then: the order status changes to cancelled and a refund is requested from the payment provider

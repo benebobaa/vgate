@@ -8,10 +8,13 @@
  *   pending by the shared decision rule (the fixtures hold that answer per stage and service).
  * - Each person's latest sign-off counts. A rejection by someone the stage allows blocks until they approve again.
  *   A person counts once. The sign-off is met when enough distinct allowed people approve and nobody rejects.
+ * - A stage that sets `requireCriteria` also needs every accepted acceptance criterion proven at it (criteria.ts): a
+ *   failing criterion blocks, missing evidence (no gate run, no criteria, no approved manual run) waits.
  * - A release may enter stage k when stage k-1 is promoted and, at k-1, no service failed or was rejected (blocked),
  *   nothing is pending or missing (waiting), else it is eligible. A stage after one not promoted is not reached.
  */
 import type { Release, ReleaseServiceStatus, ReleaseSignOff, ReleaseStageStatus, Stage } from '../../src/api/types.ts';
+import { criteriaRule, type ReleaseCriteriaData } from './criteria.ts';
 import type { ReleaseRecord } from './fixtures.ts';
 
 /** Each person's latest sign-off at a stage, oldest first. */
@@ -38,6 +41,7 @@ function servicesAt(rec: ReleaseRecord, stage: string): ReleaseServiceStatus[] {
 export function leaving(
   rec: ReleaseRecord,
   policy: Stage,
+  criteria?: ReleaseCriteriaData[string],
 ): { state: 'blocked' | 'waiting' | 'clear'; reasons: string[] } {
   const services = servicesAt(rec, policy.name);
   const signOffs = latestSignOffs(rec, policy.name).filter((s) => policy.signOff.roles.includes(s.role));
@@ -50,6 +54,11 @@ export function leaving(
   }
   for (const s of signOffs.filter((x) => x.decision === 'reject'))
     blocked.push(`${s.user} rejected at ${policy.name}${s.comment ? `: ${s.comment}` : ''}`);
+  if (policy.requireCriteria) {
+    const rule = criteriaRule(policy.name, rec.builds, criteria?.[policy.name], rec.commitSha);
+    blocked.push(...rule.blocked);
+    waiting.push(...rule.waiting);
+  }
   if (approvers < policy.signOff.required)
     waiting.push(
       `${policy.name} needs ${policy.signOff.required} sign-off(s) from distinct people; ${approvers} so far`,
@@ -60,7 +69,11 @@ export function leaving(
 }
 
 /** The release as `GET /releases/{version}` answers it, computed now against the ladder as it is now. */
-export function releaseOf(rec: ReleaseRecord, stages: readonly Stage[]): Release {
+export function releaseOf(
+  rec: ReleaseRecord,
+  stages: readonly Stage[],
+  criteria?: ReleaseCriteriaData[string],
+): Release {
   const promoted: boolean[] = [];
   const status: ReleaseStageStatus[] = stages.map((policy, k) => {
     const promotion = rec.promotions.find((p) => p.stage === policy.name);
@@ -93,7 +106,7 @@ export function releaseOf(rec: ReleaseRecord, stages: readonly Stage[]): Release
         promotedBy: null,
         reasons: [`The release is not on ${prev?.name ?? 'the stage before'} yet`],
       };
-    const before = leaving(rec, prev);
+    const before = leaving(rec, prev, criteria);
     return {
       ...own,
       state: before.state === 'clear' ? ('eligible' as const) : before.state,
@@ -124,10 +137,15 @@ export type PromotionCheck =
  * Whether a release may be promoted to `to`: only to the stage right after its highest promoted stage, and only when
  * eligible. A stage already reached is idempotent; anything else is refused with the reasons.
  */
-export function checkPromotion(rec: ReleaseRecord, stages: readonly Stage[], to: string): PromotionCheck {
+export function checkPromotion(
+  rec: ReleaseRecord,
+  stages: readonly Stage[],
+  to: string,
+  criteria?: ReleaseCriteriaData[string],
+): PromotionCheck {
   const index = stages.findIndex((s) => s.name === to);
   if (index < 0) return { kind: 'unknown' };
-  const ladder = releaseOf(rec, stages).ladder;
+  const ladder = releaseOf(rec, stages, criteria).ladder;
   const reached = ladder.reduce((at, s, i) => (s.state === 'promoted' ? i : at), 0);
   if (index <= reached) return { kind: 'already', stage: to };
   if (index !== reached + 1)

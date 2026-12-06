@@ -4,6 +4,7 @@ import {
   ManifestError,
   artifactKindOf,
   buildManualManifest,
+  isBuildDigest,
   mediaTypeOf,
   safePathFor,
   sha256Hex,
@@ -126,6 +127,45 @@ describe('buildManualManifest', () => {
     const m = buildManualManifest({ ...form, service: '  ' }, [file('a.png', 'image/png', 'c'.repeat(64), 1, '  ')]);
     expect('service' in m).toBe(false);
     expect('test' in (m.artifacts[0] ?? {})).toBe(false);
+  });
+
+  it('names the manual criteria it evidences, and omits the field when there are none', () => {
+    const m = buildManualManifest({ ...form, criteria: ['CHECKOUT-AC2', 'PAYMENT-AC2'] }, [file('a.png', 'image/png')]);
+    expect(m.criteria).toEqual(['CHECKOUT-AC2', 'PAYMENT-AC2']);
+    expect(validateManifest(m)).toEqual([]);
+    for (const none of [undefined, []]) {
+      const bare = buildManualManifest({ ...form, criteria: none }, [file('a.png', 'image/png')]);
+      expect('criteria' in bare).toBe(false);
+    }
+  });
+
+  it('names the build tested, which is what lets a run evidence a release’s criterion, and omits it when empty', () => {
+    const digest = `sha256:${'d4'.repeat(32)}`;
+    const m = buildManualManifest({ ...form, buildDigest: `  ${digest} `, criteria: ['CHECKOUT-AC2'] }, [
+      file('a.png'),
+    ]);
+    expect(m.build).toEqual({ digest });
+    expect(validateManifest(m)).toEqual([]);
+    for (const none of [undefined, '', '  ']) {
+      expect('build' in buildManualManifest({ ...form, buildDigest: none }, [file('a.png')])).toBe(false);
+    }
+    expect(() => buildManualManifest({ ...form, buildDigest: 'not a digest' }, [file('a.png')])).toThrow(/digest/);
+  });
+
+  it('checks a typed digest with the schema’s grammar', () => {
+    expect(isBuildDigest(`sha256:${'a'.repeat(64)}`)).toBe(true);
+    expect(isBuildDigest('sha512:AbC123_-=')).toBe(true);
+    for (const bad of ['', 'sha256', 'sha256:', ':abc', 'SHA256:abc', 'sha256:abc def', `sha256:${'a'.repeat(300)}`])
+      expect(isBuildDigest(bad), bad).toBe(false);
+  });
+
+  it('refuses a criterion id the schema refuses, and a repeated one', () => {
+    expect(() => buildManualManifest({ ...form, criteria: ['checkout-ac2'] }, [file('a.png')])).toThrow(
+      /criterion ids/,
+    );
+    expect(() => buildManualManifest({ ...form, criteria: ['CHECKOUT-AC2', 'CHECKOUT-AC2'] }, [file('a.png')])).toThrow(
+      /repeat/,
+    );
   });
 
   it('refuses what the schema refuses, with its reasons', () => {

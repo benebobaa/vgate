@@ -8,8 +8,8 @@ The server stores, verifies and shows evidence; it never computes a verdict.
 It runs on [Bun](https://bun.sh) 1.4.4 and uses its native pieces: `Bun.serve` (through Hono's Bun adapter),
 `Bun.SQL` for Postgres, `Bun.S3Client` for S3-compatible storage and `Bun.password` (argon2id) for passwords. Hono,
 zod, openid-client and nodemailer are its only dependencies. It is its own package (own `package.json`, `bun.lock`
-and `tsconfig.json`), so the vgate CLI's runtime never installs them. It imports `packages/schema/bundle.ts` and
-`packages/verification/signing.ts` by relative path; the build bundles them.
+and `tsconfig.json`), so the vgate CLI's runtime never installs them. It imports `packages/schema/bundle.ts`,
+`packages/schema/criteria.ts` and `packages/verification/signing.ts` by relative path; the build bundles them.
 
 ## Run it
 
@@ -110,7 +110,9 @@ and verify as Ed25519. `GET /runners/self` uses the same scheme over `GET /api/v
 The ladder, releases, sign-offs and promotions (docs/stages.md) live in `src/stages.ts` and `src/routes/stages.ts`. A
 release is judged by the one shared decision rule (`releaseDecisionCtes` in `src/decisions.ts`, the same
 `decisionStateCtes` the GitHub status uses) over the runs whose `build.digest` is the release's digest, per stage and
-service. Sign-off and promotion of one release are serialized with `SELECT ... FOR UPDATE` on its row.
+service. When a stage sets `requireCriteria: true`, eligibility also enforces the pure acceptance criteria rule in
+`src/criteria.ts` (`run_criteria` and `run_manual_criteria`, served by `src/routes/criteria.ts`; docs/criteria.md).
+Sign-off and promotion of one release are serialized with `SELECT ... FOR UPDATE` on its row.
 
 - **Token exchange** (`src/ci-oidc.ts`): RS256 and ES256 with Web Crypto, no dependency. The issuer must be in
   `VGATE_CI_OIDC_ISSUERS` (default `https://token.actions.githubusercontent.com,https://gitlab.com`) before any request is made for it; its JWKS comes from

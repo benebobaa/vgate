@@ -191,6 +191,7 @@ test.describe('settings: stage ladder', () => {
     expect(api.stageLadder.stages[1]).toEqual({
       name: 'uat',
       signOff: { required: 2, roles: ['stakeholder', 'qa_lead'] },
+      requireCriteria: false,
     });
     expect(api.stageLadder.updatedBy).toBe('Rina Wijaya');
     expect(api.csrfMisses).toEqual([]);
@@ -219,7 +220,11 @@ test.describe('settings: stage ladder', () => {
     await save.click();
     await expect(page.getByText('Stage ladder saved.')).toBeVisible();
     expect(puts(api)).toHaveLength(1);
-    expect(api.stageLadder.stages.at(-1)).toEqual({ name: 'canary', signOff: { required: 2, roles: ['qa_lead'] } });
+    expect(api.stageLadder.stages.at(-1)).toEqual({
+      name: 'canary',
+      signOff: { required: 2, roles: ['qa_lead'] },
+      requireCriteria: false,
+    });
   });
 
   test('a ladder has at most 10 stages and at least one', async ({ page, api }) => {
@@ -265,7 +270,9 @@ test.describe('settings: stage ladder', () => {
     await rows(page).first().getByLabel('Stage name').fill('sit');
     await page.getByRole('button', { name: 'Save the ladder' }).click();
     await expect(page.getByText('Stage ladder saved.')).toBeVisible();
-    expect(api.stageLadder.stages).toEqual([{ name: 'sit', signOff: { required: 0, roles: [] } }]);
+    expect(api.stageLadder.stages).toEqual([
+      { name: 'sit', signOff: { required: 0, roles: [] }, requireCriteria: false },
+    ]);
   });
 
   test('anyone else reads the ladder and cannot change it', async ({ page, api }) => {

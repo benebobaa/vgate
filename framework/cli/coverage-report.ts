@@ -1,18 +1,27 @@
 /**
  * The coverage gate. Compares what the contract documents (operation x status x code) with what the last test run
- * observed, and the inventory's scenario ids with the titles of the tests that run collected (its JUnit reports).
+ * observed, the inventory's scenario ids with the titles of the tests that run collected (its JUnit reports), and
+ * the service's acceptance criteria (framework/criteria.ts) with the tests that passed in THIS gate run.
  *
  *   tsx framework/cli/coverage-report.ts --service example [--strict]
  *
- * Writes reports/coverage/coverage.{md,json}. With --strict it exits 1 on a gap, on a response code the contract
- * does not document, on an inventory scenario without a test, or on an incident (framework/incidents.ts) that no
- * scenario of the plan and no collected test guards.
+ * Writes reports/coverage/coverage.{md,json} (and reports/coverage/criteria.json when the service has a criteria/
+ * directory). With --strict it exits 1 on a gap, on a response code the contract does not document, on an inventory
+ * scenario without a test, on an incident (framework/incidents.ts) that no scenario of the plan and no collected test
+ * guards, or on any acceptance criteria file problem or unproven/failing/unknown criterion.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { parse } from 'yaml';
 import { testcaseNames } from '../../cli/junit.ts';
-import { loadService, reportsDir, type CoverageExclusion } from '../config.ts';
+import { loadService, projectRoot, reportsDir, type CoverageExclusion } from '../config.ts';
+import {
+  criteriaLines,
+  criteriaMarkdown,
+  headCommit,
+  runFromEnv,
+  writeCriteriaEvidence,
+} from '../criteria-evidence.ts';
 import { loadContract, type DocumentedPair } from '../http/openapi.ts';
 import { incidentCoverage, readIncidents } from '../incidents.ts';
 import { committedBaselines, comparedBaselines, uncomparedBaselines } from '../ui/baselines.ts';
@@ -29,8 +38,24 @@ interface Observed {
 
 type State = 'covered' | 'excluded' | 'gap';
 
-/** What `task test` writes, one report per suite (Taskfile.yml). */
+/** What `task test` writes, one report per suite (Taskfile.yml): the same two files the gate summarises and clears. */
 const JUNIT_FILES = ['playwright-api.xml', 'playwright-faults.xml'];
+
+function listJunitFiles(reports: string, isMobile: boolean): string[] {
+  const dir = resolve(reports, 'junit');
+  if (!existsSync(dir)) return [];
+  if (isMobile) {
+    return readdirSync(dir)
+      .filter((name) => /^maestro-.*\.xml$/.test(name))
+      .sort()
+      .map((name) => resolve(dir, name));
+  }
+  return JUNIT_FILES.map((file) => resolve(dir, file)).filter((file) => existsSync(file));
+}
+
+const outDir = resolve(reportsDir, 'coverage');
+// An earlier run's criteria.json must never survive a run that fails early (writeCriteriaEvidence removes it too).
+rmSync(resolve(outDir, 'criteria.json'), { force: true });
 
 const args = parseArgs(process.argv.slice(2));
 const svc = loadService(str(args.service));
@@ -97,7 +122,7 @@ const undocumented = [
 
 // Inventory traceability: every planned scenario id is in the title of a test the last run collected. Searching the
 // test sources instead would count an id that only sits in a comment or an unused string.
-const junitFiles = JUNIT_FILES.map((file) => resolve(reportsDir, 'junit', file)).filter((file) => existsSync(file));
+const junitFiles = listJunitFiles(reportsDir, svc.mobile !== undefined);
 if (junitFiles.length === 0) fail('No JUnit reports in reports/junit: run the tests first (task test).');
 const testTitles = junitFiles.flatMap((file) => testcaseNames(readFileSync(file, 'utf8'))).join('\n');
 // Every `scenarios: [{ id }]` list anywhere in the plan (per operation, and cross-cutting sections such as auth).
@@ -133,6 +158,16 @@ const uncompared = svc.ui
     )
   : [];
 
+// Acceptance criteria (docs/criteria.md): proven only by tests in reports written since THIS gate run started.
+const criteria = writeCriteriaEvidence({
+  service: svc,
+  projectRoot,
+  reportsDir,
+  junitFiles,
+  ...runFromEnv(),
+  commit: headCommit(projectRoot),
+});
+
 const count = (state: State) => rows.filter((r) => r.state === state).length;
 const covered = count('covered');
 const excluded = count('excluded');
@@ -151,6 +186,9 @@ const md: string[] = [
   `- Responses outside the contract: **${undocumented.length}**`,
   `- Inventory scenarios without a test: **${untested.length}** of ${scenarioIds.length}`,
   `- Incidents without a regression test: **${unguarded.length}** of ${incidents.length}`,
+  ...(criteria
+    ? [`- Acceptance criteria passed: **${criteria.judgement.summary.passed}/${criteria.judgement.summary.accepted}**`]
+    : []),
   '',
 ];
 if (gaps.length > 0) {
@@ -174,6 +212,7 @@ if (incidents.length > 0) {
   incidents.forEach((i) => md.push(`| \`${i.id}\` ${i.title} | ${i.missedBy ?? '-'} | ${i.detail} |`));
   md.push('');
 }
+md.push(...criteriaMarkdown(criteria));
 md.push('## Matrix', '');
 for (const op of contract.operations) {
   md.push(`### \`${op.key}\``, '', '| Status | Code | State | Tests / reason |', '|---|---|---|---|');
@@ -187,7 +226,6 @@ for (const op of contract.operations) {
   md.push('');
 }
 
-const outDir = resolve(reportsDir, 'coverage');
 mkdirSync(outDir, { recursive: true });
 writeFileSync(resolve(outDir, 'coverage.md'), md.join('\n'));
 writeFileSync(
@@ -205,6 +243,7 @@ writeFileSync(
       untested,
       incidents,
       uncomparedBaselines: uncompared,
+      ...(criteria ? { criteria: criteria.report } : {}),
     },
     null,
     2,
@@ -215,16 +254,25 @@ process.stdout.write(
   `Coverage ${svc.name}: ${covered}/${demanded} documented responses (${percent}%), ${excluded} excluded, ` +
     `${gaps.length} gaps, ${undocumented.length} outside the contract, ${untested.length}/${scenarioIds.length} scenarios untested` +
     (incidents.length > 0 ? `, ${unguarded.length}/${incidents.length} incidents unguarded` : '') +
+    (criteria ? `, ${criteria.judgement.summary.passed}/${criteria.judgement.summary.accepted} criteria passed` : '') +
     '\n' +
     gaps.map((g) => `  GAP        ${g.operation} ${g.status} ${g.code ?? '-'}\n`).join('') +
     undocumented.map((u) => `  UNDOCUMENTED ${opKey(u)} ${u.status} ${u.code ?? '-'} (${u.test})\n`).join('') +
     untested.map((id) => `  UNTESTED   ${id}\n`).join('') +
     unguarded.map((i) => `  INCIDENT   ${i.detail}\n`).join('') +
     uncompared.map((path) => `  UNCOMPARED ${path} (a committed baseline no test compares)\n`).join('') +
+    criteriaLines(criteria)
+      .map((line) => `${line}\n`)
+      .join('') +
     `Report: ${relative(process.cwd(), resolve(outDir, 'coverage.md'))}\n`,
 );
 if (
   args.strict === true &&
-  (gaps.length > 0 || undocumented.length > 0 || untested.length > 0 || unguarded.length > 0 || uncompared.length > 0)
+  (gaps.length > 0 ||
+    undocumented.length > 0 ||
+    untested.length > 0 ||
+    unguarded.length > 0 ||
+    uncompared.length > 0 ||
+    criteria?.failed === true)
 )
   process.exit(1);

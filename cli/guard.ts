@@ -24,8 +24,11 @@ import { QUARANTINE_FILE, quarantineGuardRule } from '../packages/verification/f
 import { formalGuardRule, formalModelRule, type FormalSpecConfig } from '../packages/verification/formal.ts';
 import { writeSignedOrPlainJson } from '../packages/verification/signing.ts';
 import { treeState, type TreeState } from './commit.ts';
+import { criteriaRule } from './criteria-guard.ts';
 import { withoutJudgeSecrets } from '../packages/verification/secrets.ts';
 import { CLI, EXIT, UsageError, type Result } from './output.ts';
+
+export { criteriaRule };
 
 export const GUARD_FILE = 'reports/guard.json';
 
@@ -36,6 +39,7 @@ export type Rule =
   | 'known-failure-added'
   | 'tests-weakened'
   | 'incident-dropped'
+  | 'criteria-changed'
   | 'visual-changed'
   | 'guardrails-loosened'
   | 'quarantine-added'
@@ -1094,6 +1098,8 @@ const TEST_DIRS = (svc: string) => [`${svc}/tests`, `${svc}/support`];
 const SOURCE = /\.(ts|js|mts|mjs)$/;
 /** Incident records (framework/incidents.ts). */
 const INCIDENT_FILE = /\/INC-\d+\.ya?ml$/;
+/** Acceptance criteria files (framework/criteria.ts). */
+const CRITERIA_FILE = /\/criteria\/[^/.][^/]*\.ya?ml$/;
 
 export interface GuardReport {
   schema: 'vgate.guard/1';
@@ -1208,6 +1214,10 @@ export function guard(root: string, options: { service?: string; base: string | 
       incidentsRule(
         sources(repo.baseFiles(`${svc}/incidents`), (path) => repo.baseFile(path), INCIDENT_FILE),
         sources(repo.headFiles(`${svc}/incidents`), (path) => repo.headFile(path), INCIDENT_FILE),
+      ),
+      criteriaRule(
+        sources(repo.baseFiles(`${svc}/criteria`), (path) => repo.baseFile(path), CRITERIA_FILE),
+        sources(repo.headFiles(`${svc}/criteria`), (path) => repo.headFile(path), CRITERIA_FILE),
       ),
       testsRule(baseTests, headTests),
       uiConfigRule(`${svc}/service.yaml`, baseService, headService),

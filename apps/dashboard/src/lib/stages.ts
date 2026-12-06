@@ -116,6 +116,8 @@ export interface StageDraft {
   name: string;
   required: number;
   roles: SignOffRole[];
+  /** Leaving this stage needs every accepted acceptance criterion proven here (docs/criteria.md). */
+  requireCriteria: boolean;
 }
 
 export function draftsOf(stages: readonly Stage[], newKey: () => string): StageDraft[] {
@@ -124,6 +126,8 @@ export function draftsOf(stages: readonly Stage[], newKey: () => string): StageD
     name: s.name,
     required: s.signOff.required,
     roles: SIGN_OFF_ROLES.filter((r) => s.signOff.roles.includes(r)),
+    // Carried through the edit: saving a ladder never switches a stage's criteria policy on or off by accident.
+    requireCriteria: s.requireCriteria === true,
   }));
 }
 
@@ -167,6 +171,7 @@ export function ladderInput(drafts: readonly StageDraft[]): StageLadderInput {
     stages: drafts.map((d) => ({
       name: d.name.trim(),
       signOff: { required: d.required, roles: SIGN_OFF_ROLES.filter((r) => d.roles.includes(r)) },
+      requireCriteria: d.requireCriteria,
     })),
   };
 }
