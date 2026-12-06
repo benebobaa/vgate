@@ -62,12 +62,12 @@ export interface ManualEvidenceJson {
 }
 
 /**
- * Pure manual-evidence approval rule: a manual run counts as approved only when it did not fail, its latest approval
+ * Pure manual-evidence approval rule: a manual run counts as approved only when its outcome is passed, its latest approval
  * is `approve` by someone other than its uploader, and no reviewer holds a current rejection on that run.
  */
 export function evaluateManualRunApproval(input: ManualRunApprovalInput): ManualEvidenceJson {
   const approved =
-    input.outcome !== 'failed' &&
+    input.outcome === 'passed' &&
     input.runApproval === 'approved' &&
     input.latestDecision === 'approve' &&
     input.latestApproverId !== null &&

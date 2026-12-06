@@ -180,7 +180,7 @@ async function uploadManual(
 describe('criteria pure rules', () => {
   const now = new Date('2026-12-06T09:00:00.000Z');
 
-  test('evaluateManualRunApproval: requires non-failed, approve by someone else, and no current rejection', () => {
+  test('evaluateManualRunApproval: requires a passed outcome, approve by someone else, and no current rejection', () => {
     const base = {
       runId: 'run-1',
       outcome: 'passed',
@@ -208,6 +208,7 @@ describe('criteria pure rules', () => {
     assert.equal(evaluateManualRunApproval({ ...base, hasCurrentRejection: true }).approvedBy, null);
     // Failed manual run never proves a criterion.
     assert.equal(evaluateManualRunApproval({ ...base, outcome: 'failed' }).approved, false);
+    assert.equal(evaluateManualRunApproval({ ...base, outcome: 'attention' }).approved, false);
     // Unapproved run never counts.
     assert.equal(
       evaluateManualRunApproval({ ...base, runApproval: 'none', latestDecision: null, latestApproverId: null })

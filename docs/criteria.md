@@ -266,7 +266,7 @@ On completion of a gate bundle that carries `criteria.json`, the server stores o
 `run_criteria`: run, service, story, criterion id, status, verifiedBy, given/when/then, ticket, url, priority, state
 and tests (JSON). The stored document stays the source of truth, and the rows are for queries. A manual bundle may
 name the criteria it evidences in its manifest (`criteria: ["CHECKOUT-AC2"]`). These are kept in
-`run_manual_criteria`. Only `kind: manual` bundles may carry `criteria` (400 otherwise). Each id must match the id
+`run_manual_criteria`. Only `kind: manual` bundles may carry `criteria` (422 otherwise). Each id must match the id
 grammar.
 
 ### What the dashboard shows
@@ -288,8 +288,8 @@ when, for every service of the release:
 
 - the newest completed gate run at that stage on the service's release digest carries `criteria.json`, and every
   accepted criterion in it is `passed` or `manual`;
-- every `manual` criterion is evidenced by a completed manual run at that stage, on that digest, naming it. Its
-  latest approval must be `approve`, by someone other than its uploader, with no current rejection.
+- every `manual` criterion is evidenced by a completed manual run with outcome `passed` at that stage, on that
+  digest, for that service, naming it. Its latest approval must be `approve`, by someone other than its uploader, with no current rejection.
 
 The promotion refusal names each missing criterion: `orders CHECKOUT-AC2 (manual) has no approved manual evidence at
 uat`. The rule is pure aggregation of signed CLI evidence and human approvals. It lives next to the shared decision

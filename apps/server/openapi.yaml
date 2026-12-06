@@ -1817,7 +1817,7 @@ components:
             maxItems: 200,
             uniqueItems: true,
             items: { $ref: '#/components/schemas/CriterionId' },
-            description: 'kind manual only (400 otherwise): the manual criteria this run evidences (docs/criteria.md)',
+            description: 'kind manual only (422 otherwise): the manual criteria this run evidences (docs/criteria.md)',
           }
         startedAt: { type: string, format: date-time }
         finishedAt: { type: string, format: date-time }
