@@ -1,0 +1,325 @@
+/* ---------------------------------------------------------------- cross-service journeys (docs/journeys.md) */
+
+/*
+ * A journey's state is a word and an icon first. The wiring picture repeats the list next to it and never says more:
+ * an edge is also a line style and a marker (dotted and ?, dashed and ×, dashed and 0), not a colour alone.
+ */
+
+.jr-filter {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.jr-filter .field {
+  flex: 0 1 320px;
+  min-width: 200px;
+}
+
+.jr-headline .kpi--alert .kpi__label {
+  color: var(--failed);
+}
+
+.jr-run {
+  min-width: 0;
+}
+
+.jr-facts {
+  padding: 0;
+}
+
+.jr-facts dd {
+  overflow-wrap: anywhere;
+}
+
+.jr-part {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.jr-part__title {
+  font-size: var(--text-md);
+}
+
+/* members */
+
+.jr-members th[scope='row'] {
+  font-weight: 600;
+}
+
+.jr-digest {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.jr-digest__copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.jr-digest__copy:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+/* wiring: the list in words */
+
+.jr-edges {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.jr-edge {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--passed-line);
+  border-radius: var(--radius-md);
+  min-width: 0;
+}
+
+.jr-edge--bad {
+  border-left-color: var(--failed);
+  border-left-style: dashed;
+  background: var(--failed-soft);
+}
+
+.jr-edge__what {
+  overflow-wrap: anywhere;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.jr-bytes {
+  font-variant-numeric: tabular-nums;
+}
+
+/* wiring: the picture */
+
+.jr-graph {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.jr-graph__svg {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+}
+
+.jr-graph__legend {
+  font-size: var(--text-xs);
+}
+
+.jr-gnode rect {
+  fill: var(--surface);
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+}
+
+.jr-gnode text {
+  fill: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.jr-gedge path {
+  stroke: var(--passed);
+  stroke-width: 2;
+}
+
+.jr-arrow {
+  fill: var(--text-2);
+}
+
+.jr-gedge--unknown path {
+  stroke: var(--attention);
+  stroke-dasharray: 2 5;
+  stroke-linecap: round;
+}
+
+.jr-gedge--breaking path {
+  stroke: var(--failed);
+  stroke-width: 3;
+  stroke-dasharray: 9 5;
+}
+
+.jr-gedge--unexercised path {
+  stroke: var(--failed);
+  stroke-dasharray: 4 4;
+}
+
+.jr-gedge__dot {
+  fill: var(--surface);
+  stroke: var(--text);
+  stroke-width: 1.5;
+}
+
+.jr-gedge__mark {
+  fill: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+/* tests not run */
+
+.jr-notrun {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.jr-notrun > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+}
+
+.jr-notrun__title {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.jr-notrun__count {
+  font-weight: 600;
+}
+
+/* a release's journeys */
+
+.jr-entry {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+.jr-entry__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.jr-entry__name {
+  font-size: var(--text-md);
+  overflow-wrap: anywhere;
+}
+
+.jr-norun {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+/* stage settings: required journeys */
+
+.stage-row__journeys {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.jr-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.jr-chip {
+  height: 28px;
+  gap: 6px;
+  padding-right: 4px;
+  font-family: var(--font-mono);
+}
+
+.stage-row__criteria-read .jr-chip {
+  padding-right: 8px;
+}
+
+.jr-chip__remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.jr-chip__remove:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.jr-add {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.jr-add .field {
+  flex: 1 1 260px;
+  max-width: 420px;
+}
+
+.jr-add .btn {
+  margin-top: 26px;
+}
+
+.jr-suggest {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+@media (max-width: 640px) {
+  .jr-add .btn {
+    margin-top: 0;
+  }
+
+  .jr-edge {
+    padding: var(--space-2);
+  }
+}
+
+@media print {
+  .jr-entry,
+  .jr-edge,
+  .jr-part {
+    break-inside: avoid;
+  }
+
+  .jr-edge--bad {
+    background: #ffffff;
+  }
+}

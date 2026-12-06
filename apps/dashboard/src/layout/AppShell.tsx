@@ -150,6 +150,9 @@ function Sidebar({ me, onNavigate }: { me: Me; onNavigate?: () => void }) {
               <Item to={`/p/${slug}/criteria`} icon="check">
                 {t.nav.criteria}
               </Item>
+              <Item to={`/p/${slug}/journeys`} icon="branch">
+                {t.nav.journeys}
+              </Item>
               <Item to={`/p/${slug}/runs`} icon="list">
                 {t.nav.runs}
               </Item>

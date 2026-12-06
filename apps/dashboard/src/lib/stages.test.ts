@@ -105,48 +105,100 @@ describe('digests', () => {
 describe('ladder editor', () => {
   let n = 0;
   const key = () => `k${++n}`;
-  const row = (name: string, required = 0, roles: StageDraft['roles'] = [], requireCriteria = false): StageDraft => ({
+  const row = (
+    name: string,
+    required = 0,
+    roles: StageDraft['roles'] = [],
+    requireCriteria = false,
+    requireJourneys: string[] = [],
+  ): StageDraft => ({
     key: key(),
     name,
     required,
     roles,
     requireCriteria,
+    requireJourneys,
   });
 
   it('starts from the ladder as the server has it, roles in a fixed order', () => {
     const drafts = draftsOf(
       [
-        { name: 'sit', signOff: { required: 1, roles: ['admin', 'qa_lead'] }, requireCriteria: false },
-        { name: 'uat', signOff: { required: 0, roles: [] }, requireCriteria: true },
+        {
+          name: 'sit',
+          signOff: { required: 1, roles: ['admin', 'qa_lead'] },
+          requireCriteria: false,
+          requireJourneys: [],
+        },
+        { name: 'uat', signOff: { required: 0, roles: [] }, requireCriteria: true, requireJourneys: ['checkout'] },
       ],
       key,
     );
-    expect(drafts.map((d) => [d.name, d.required, d.roles, d.requireCriteria])).toEqual([
-      ['sit', 1, ['qa_lead', 'admin'], false],
-      ['uat', 0, [], true],
+    expect(drafts.map((d) => [d.name, d.required, d.roles, d.requireCriteria, d.requireJourneys])).toEqual([
+      ['sit', 1, ['qa_lead', 'admin'], false, []],
+      ['uat', 0, [], true, ['checkout']],
     ]);
     expect(new Set(drafts.map((d) => d.key)).size).toBe(2);
   });
 
   it('accepts a valid ladder and builds exactly the contract body', () => {
-    const drafts = [row('sit', 1, ['admin', 'qa_lead']), row(' uat ', 1, ['stakeholder'], true), row('production')];
+    const drafts = [
+      row('sit', 1, ['admin', 'qa_lead']),
+      row(' uat ', 1, ['stakeholder'], true, ['checkout']),
+      row('production'),
+    ];
     expect(ladderProblems(drafts).ok).toBe(true);
     expect(ladderInput(drafts)).toEqual({
       stages: [
-        { name: 'sit', signOff: { required: 1, roles: ['qa_lead', 'admin'] }, requireCriteria: false },
-        { name: 'uat', signOff: { required: 1, roles: ['stakeholder'] }, requireCriteria: true },
-        { name: 'production', signOff: { required: 0, roles: [] }, requireCriteria: false },
+        {
+          name: 'sit',
+          signOff: { required: 1, roles: ['qa_lead', 'admin'] },
+          requireCriteria: false,
+          requireJourneys: [],
+        },
+        {
+          name: 'uat',
+          signOff: { required: 1, roles: ['stakeholder'] },
+          requireCriteria: true,
+          requireJourneys: ['checkout'],
+        },
+        { name: 'production', signOff: { required: 0, roles: [] }, requireCriteria: false, requireJourneys: [] },
       ],
     });
   });
 
   it('keeps requireCriteria through a save: on stays on, and a stage from a server without it stays off', () => {
     const fromServer: Stage[] = [
-      { name: 'uat', signOff: { required: 0, roles: [] }, requireCriteria: true },
+      { name: 'uat', signOff: { required: 0, roles: [] }, requireCriteria: true, requireJourneys: [] },
       { name: 'old', signOff: { required: 0, roles: [] } } as unknown as Stage,
     ];
     const sent = ladderInput(draftsOf(fromServer, key)).stages.map((s) => s.requireCriteria);
     expect(sent).toEqual([true, false]);
+  });
+
+  it('keeps requireJourneys through a save, and a stage from a server without it sends an empty list', () => {
+    const fromServer: Stage[] = [
+      {
+        name: 'sit',
+        signOff: { required: 0, roles: [] },
+        requireCriteria: false,
+        requireJourneys: ['checkout', 'refund'],
+      },
+      { name: 'old', signOff: { required: 0, roles: [] }, requireCriteria: false } as unknown as Stage,
+    ];
+    const sent = ladderInput(draftsOf(fromServer, key)).stages.map((s) => s.requireJourneys);
+    expect(sent).toEqual([['checkout', 'refund'], []]);
+  });
+
+  it('checks the required journeys: names, unique, at most 50', () => {
+    expect(ladderProblems([row('sit', 0, [], false, ['checkout', 'refund-2'])]).ok).toBe(true);
+    const bad = ladderProblems([row('sit', 0, [], false, ['Checkout', 'a b', 'refund', 'refund'])]);
+    expect(bad.ok).toBe(false);
+    expect(bad.stages[0]?.journeys).toEqual({ invalid: ['Checkout', 'a b'], duplicates: ['refund'], tooMany: false });
+    const fifty = Array.from({ length: 50 }, (_, i) => `j${i}`);
+    expect(ladderProblems([row('sit', 0, [], false, fifty)]).ok).toBe(true);
+    const many = ladderProblems([row('sit', 0, [], false, [...fifty, 'j50'])]);
+    expect(many.ok).toBe(false);
+    expect(many.stages[0]?.journeys?.tooMany).toBe(true);
   });
 
   it('refuses an empty ladder and more than 10 stages', () => {

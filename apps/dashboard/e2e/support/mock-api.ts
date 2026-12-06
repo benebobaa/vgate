@@ -28,6 +28,8 @@ import type {
   NotificationRule,
   Project,
   ProjectCriteria,
+  ReleaseJourneys,
+  JourneyRun,
   RunDetail,
   RunSummary,
   ReadToken,
@@ -68,6 +70,13 @@ import {
   releaseCriteriaFixture,
   type ReleaseCriteriaData,
 } from './criteria.ts';
+import {
+  journeyRunsFixture,
+  projectJourneys,
+  releaseJourneyFixture,
+  releaseJourneysAnswer,
+  type ReleaseJourneyData,
+} from './journeys.ts';
 import { checkPromotion, releaseOf } from './releases.ts';
 
 export const CSRF = 'csrf-test-token';
@@ -256,6 +265,14 @@ export class MockApi {
   criteriaAlwaysMet = false;
   /** A fixed answer for GET /criteria (a test builds one that contradicts itself); null derives it from the branch. */
   projectCriteriaOverride: ProjectCriteria | null = null;
+  /** The newest journey run of each journey, per branch (support/journeys.ts); a test edits it to build a case. */
+  journeyRuns: Record<string, JourneyRun[]> = journeyRunsFixture();
+  /** The journey runs the server holds for each release's stage (support/journeys.ts). */
+  releaseJourneys: ReleaseJourneyData = releaseJourneyFixture(this.releases);
+  /** A server that says every stage's journeys are met whatever the evidence holds: the page must not believe it. */
+  journeysAlwaysMet = false;
+  /** A fixed answer for a release's journeys (a test builds one that contradicts itself); null derives it. */
+  releaseJourneysOverride: ReleaseJourneys | null = null;
 
   static fresh(): MockApi {
     const api = new MockApi();
@@ -570,6 +587,16 @@ export class MockApi {
           return error(400, 'bad_request', 'service is not a service name.');
         return json(200, this.projectCriteriaOverride ?? projectCriteria(branch, only));
       }
+      if (rest === '/journeys' && method === 'GET') {
+        if (!role) return error(403, 'forbidden', 'Your role may not do this.');
+        const branch = url.searchParams.get('branch') ?? 'main';
+        const only = url.searchParams.get('journey') ?? undefined;
+        if (branch.length < 1 || branch.length > 255)
+          return error(400, 'bad_request', 'branch is 1 to 255 characters.');
+        if (only !== undefined && !/^[a-z0-9][a-z0-9-]{0,62}$/.test(only))
+          return error(400, 'bad_request', 'journey is not a journey name.');
+        return json(200, projectJourneys(this.journeyRuns, branch, only));
+      }
       if (rest === '/runs' && method === 'GET') return json(200, this.listRuns(url.searchParams));
       if (rest === '/facets' && method === 'GET') {
         const uniq = (values: Array<string | null | undefined>) =>
@@ -699,7 +726,7 @@ export class MockApi {
       // (docs/stages.md). Reads are open to members; the writes below name their roles as the contract does. An
       // instance admin who is no member of the project holds only project.view, project.update and the members
       // permissions there (INSTANCE_ADMIN_PERMISSIONS): the ladder, releases and criteria answer 403 to them.
-      const memberOnly = /^\/(stages|releases|criteria)(\/|$)/.test(rest);
+      const memberOnly = /^\/(stages|releases|criteria|journeys)(\/|$)/.test(rest);
       if (memberOnly && !role) return error(403, 'forbidden', 'Your role may not do this.');
       if (rest === '/stages' && method === 'GET') return json(200, this.stageLadder);
       if (rest === '/stages' && method === 'PUT') {
@@ -708,6 +735,7 @@ export class MockApi {
           name?: unknown;
           signOff?: Partial<Stage['signOff']>;
           requireCriteria?: unknown;
+          requireJourneys?: unknown;
         }> | null;
         if (!Array.isArray(stages) || stages.length < 1 || stages.length > 10)
           return error(400, 'bad_request', 'A ladder has 1 to 10 stages.');
@@ -729,10 +757,22 @@ export class MockApi {
             return error(400, 'bad_request', `Stage ${name}: name at least one role that may sign off.`);
           if (st.requireCriteria !== undefined && typeof st.requireCriteria !== 'boolean')
             return error(400, 'bad_request', `Stage ${name}: requireCriteria is true or false.`);
+          // requireJourneys: journey names, unique, at most 50; omitted means none (the contract's default []).
+          const journeys = st.requireJourneys === undefined ? [] : st.requireJourneys;
+          if (
+            !Array.isArray(journeys) ||
+            journeys.some((j) => typeof j !== 'string' || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(j))
+          )
+            return error(400, 'bad_request', `Stage ${name}: requireJourneys lists journey names.`);
+          if (new Set(journeys).size !== journeys.length)
+            return error(400, 'bad_request', `Stage ${name}: requireJourneys must not repeat a journey.`);
+          if (journeys.length > 50)
+            return error(400, 'bad_request', `Stage ${name}: requireJourneys lists at most 50 journeys.`);
           next.push({
             name,
             signOff: { required, roles: [...new Set(roles)] },
             requireCriteria: st.requireCriteria === true,
+            requireJourneys: journeys as string[],
           });
         }
         this.stageLadder = { stages: next, updatedAt: new Date().toISOString(), updatedBy: me.name };
@@ -744,7 +784,9 @@ export class MockApi {
         if (this.stageLadder.stages.length === 0) return noLadder();
         const items = [...this.releases]
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-          .map((r) => releaseOf(r, this.stageLadder.stages, this.releaseCriteria[r.version]));
+          .map((r) =>
+            releaseOf(r, this.stageLadder.stages, this.releaseCriteria[r.version], this.releaseJourneys[r.version]),
+          );
         const limit = this.releasePageSize ?? Number(url.searchParams.get('limit') ?? 50);
         const offset = Number(url.searchParams.get('cursor') ?? 0);
         return json(200, {
@@ -763,7 +805,12 @@ export class MockApi {
         const only = url.searchParams.get('stage') ?? undefined;
         if (only !== undefined && !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(only))
           return error(400, 'bad_request', 'stage is not a stage name.');
-        const ladder = releaseOf(rec, stages, this.releaseCriteria[rec.version]).ladder;
+        const ladder = releaseOf(
+          rec,
+          stages,
+          this.releaseCriteria[rec.version],
+          this.releaseJourneys[rec.version],
+        ).ladder;
         // A stage named but not on the ladder is a 400; one on the ladder that the release has not reached is just
         // the criteria of that stage (200), as the server answers.
         if (only !== undefined && !stages.some((x) => x.name === only))
@@ -772,13 +819,39 @@ export class MockApi {
         if (this.criteriaAlwaysMet) for (const st of answer.stages) st.met = true;
         return json(200, answer);
       }
+      const rjm = /^\/releases\/([^/]+)\/journeys$/.exec(rest);
+      if (rjm && method === 'GET') {
+        if (this.stageLadder.stages.length === 0) return noLadder();
+        const stages = this.stageLadder.stages;
+        const rec = this.releases.find((r) => r.version === decodeURIComponent(rjm[1] ?? ''));
+        if (!rec) return error(404, 'not_found', 'No such release.');
+        const only = url.searchParams.get('stage') ?? undefined;
+        if (only !== undefined && !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(only))
+          return error(400, 'bad_request', 'stage is not a stage name.');
+        if (only !== undefined && !stages.some((x) => x.name === only))
+          return error(400, 'bad_request', `${only} is not a stage of this project's ladder.`);
+        const ladder = releaseOf(
+          rec,
+          stages,
+          this.releaseCriteria[rec.version],
+          this.releaseJourneys[rec.version],
+        ).ladder;
+        if (this.releaseJourneysOverride) return json(200, this.releaseJourneysOverride);
+        const answer = releaseJourneysAnswer(rec, stages, ladder, this.releaseJourneys, only);
+        if (this.journeysAlwaysMet) for (const st of answer.stages) st.met = true;
+        return json(200, answer);
+      }
       const rm2 = /^\/releases\/([^/]+)(\/signoffs|\/promotions)?$/.exec(rest);
       if (rm2) {
         if (this.stageLadder.stages.length === 0) return noLadder();
         const stages = this.stageLadder.stages;
         const rec = this.releases.find((r) => r.version === decodeURIComponent(rm2[1] ?? ''));
         if (!rec) return error(404, 'not_found', 'No such release.');
-        if (!rm2[2] && method === 'GET') return json(200, releaseOf(rec, stages, this.releaseCriteria[rec.version]));
+        if (!rm2[2] && method === 'GET')
+          return json(
+            200,
+            releaseOf(rec, stages, this.releaseCriteria[rec.version], this.releaseJourneys[rec.version]),
+          );
         if (rm2[2] === '/signoffs' && method === 'POST') {
           const b = body();
           const stage = stages.find((x) => x.name === b.stage);
@@ -790,9 +863,12 @@ export class MockApi {
             return error(400, 'bad_request', 'A rejection needs a comment saying what must change.');
           if (!role || !stage.signOff.roles.includes(role as 'stakeholder' | 'qa_lead' | 'admin'))
             return error(403, 'forbidden', `Your role may not sign off at ${stage.name}.`);
-          const status = releaseOf(rec, stages, this.releaseCriteria[rec.version]).ladder.find(
-            (x) => x.stage === stage.name,
-          );
+          const status = releaseOf(
+            rec,
+            stages,
+            this.releaseCriteria[rec.version],
+            this.releaseJourneys[rec.version],
+          ).ladder.find((x) => x.stage === stage.name);
           if (status?.state !== 'promoted')
             return error(409, 'conflict', `The release has not reached ${stage.name} yet.`);
           const signOff: ReleaseSignOff = {
@@ -812,7 +888,13 @@ export class MockApi {
           if (typeof to !== 'string') return error(400, 'bad_request', 'to names a stage.');
           if (!(role === 'qa_lead' || role === 'admin'))
             return error(403, 'forbidden', 'Only a QA lead or an admin promotes a release.');
-          const check = checkPromotion(rec, stages, to, this.releaseCriteria[rec.version]);
+          const check = checkPromotion(
+            rec,
+            stages,
+            to,
+            this.releaseCriteria[rec.version],
+            this.releaseJourneys[rec.version],
+          );
           if (check.kind === 'unknown') return error(400, 'bad_request', `Unknown stage ${to}.`);
           if (check.kind === 'refused')
             return json(409, {
