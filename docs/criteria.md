@@ -94,7 +94,7 @@ test('[CHECKOUT-AC1] [CHECKOUT-AC4] a paid order shows in the history', async ({
 ```
 
 A Maestro flow does the same in its `name:`. UI and mobile services use the same ids. A criterion may be proven by
-several tests, and it is `passed` only when every collected test carrying it passed. The id grammar is the same as
+several tests, and it is `passed` only when at least one of them passed and none failed (a skipped one proves nothing). The id grammar is the same as
 the guard's scenario ids, so removing the last test that carries an id is also a `tests-weakened` finding.
 
 ## States
@@ -103,7 +103,7 @@ The gate gives each criterion of the service one state:
 
 | State      | When                                                                                                        |
 | ---------- | ----------------------------------------------------------------------------------------------------------- |
-| `passed`   | accepted, automated; at least one test carrying its id ran, and every test carrying it passed               |
+| `passed`   | accepted, automated; at least one test carrying its id passed and none failed (skipped ones prove nothing)  |
 | `failed`   | accepted, automated; a test carrying its id failed (after retries, the final result)                        |
 | `untested` | accepted, automated; no test carrying its id ran to a pass or fail (absent, skipped, `fixme`, filtered out) |
 | `manual`   | accepted, `verifiedBy: manual`: the gate does not prove it; a manual run must (below)                       |

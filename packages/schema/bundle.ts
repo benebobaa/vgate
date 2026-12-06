@@ -109,6 +109,11 @@ export interface BundleManifest {
    * accepted change). Absent: not measured, never zero.
    */
   cost?: { usd?: number; inputTokens?: number; outputTokens?: number; agent?: string };
+  /**
+   * `kind: manual` only: the manual acceptance criteria this person's run evidences (docs/criteria.md). Automated
+   * evidence about criteria travels as a `vgate.criteria/1` document instead.
+   */
+  criteria?: string[];
   startedAt: string;
   finishedAt: string;
   /** The vgate version that produced it. */
@@ -127,6 +132,8 @@ export const LIMITS = {
 } as const;
 
 const SHA256 = /^[0-9a-f]{64}$/;
+/** packages/schema/criteria.ts CRITERION_ID, repeated so this module stays a single file with no imports. */
+const CRITERION_ID = /^[A-Z][A-Z0-9]*(-[A-Z0-9]+)*-AC[1-9][0-9]{0,3}$/;
 /** `pr-123`, `mr-45`, `branch-<slug>-<8 hex>`: see changeIdOf. */
 export const CHANGE_ID = /^(pr-[1-9][0-9]{0,9}|mr-[1-9][0-9]{0,9}|branch-[a-z0-9][a-z0-9-]{0,80}-[0-9a-f]{8})$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -246,6 +253,16 @@ export function validateManifest(value: unknown): string[] {
       if (cost.usd === undefined && cost.inputTokens === undefined && cost.outputTokens === undefined)
         add('cost must name usd or tokens');
     }
+  }
+
+  const criteria = m.criteria;
+  if (criteria !== undefined) {
+    if (m.kind !== 'manual') add('criteria is only for manual bundles');
+    else if (!Array.isArray(criteria) || criteria.length === 0 || criteria.length > 200)
+      add('criteria must list 1 to 200 criterion ids');
+    else if (criteria.some((id) => typeof id !== 'string' || !CRITERION_ID.test(id)))
+      add('criteria must hold criterion ids (<STORY>-AC<n>)');
+    else if (new Set(criteria).size !== criteria.length) add('criteria must not repeat an id');
   }
 
   const seen = new Set<string>();
