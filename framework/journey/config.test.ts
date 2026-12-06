@@ -184,4 +184,39 @@ describe('journey.yaml', () => {
       /cannot also be shared/,
     );
   });
+
+  it('parses and validates allowWrites on shared environment members', () => {
+    const withAllow = structuredClone(GOOD);
+    (withAllow.environments.sit.members.orders as Record<string, unknown>).allowWrites = ['POST /orders'];
+    const root = project({ 'services/checkout/journey.yaml': stringify(withAllow) });
+    const j = readJourney(root, 'checkout');
+    assert.deepEqual(j.environments.sit.members.orders.allowWrites, ['POST /orders']);
+
+    const badAllow = structuredClone(GOOD);
+    (badAllow.environments.sit.members.orders as Record<string, unknown>).allowWrites = ['NOT A VALID ENTRY'];
+    assert.match(problems(badAllow), /environments\.sit\.members\.orders\.allowWrites/);
+  });
+
+  it('ignores leftover or outdated single-service state files so readJourney never throws or leaks them', () => {
+    const root = project({
+      'services/checkout/journey.yaml': stringify(GOOD),
+      // Stale single-service state missing `{payments.adminUrl}` and pointing `{app.url}` at an old port:
+      // loadService() would throw on the missing placeholder or rewrite baseUrl; readJourney must ignore it.
+      'reports/env/orders.json': JSON.stringify({
+        schema: 'vgate.env/1',
+        service: 'orders',
+        runId: 'stale',
+        project: 'vgate-orders-stale',
+        composeFile: '/tmp/stale/compose.yaml',
+        sealed: true,
+        appInside: true,
+        external: { app: { url: 'http://127.0.0.1:19999', port: '19999' } },
+        published: [],
+        addresses: {},
+        startedAt: '2026-12-07T00:00:00.000Z',
+      }),
+    });
+    const j = readJourney(root, 'checkout');
+    assert.equal(j.members[0].config?.env.baseUrl, '{app.url}');
+  });
 });

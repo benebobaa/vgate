@@ -27,16 +27,18 @@ import { Inbox } from './deps/email.ts';
 import { KafkaEvents } from './deps/kafka.ts';
 import { HttpStub, type StubRecord } from './deps/stubs.ts';
 import { Toxiproxy } from './deps/toxiproxy.ts';
+import { hasPlaceholders, resolveDeep } from './env/placeholders.ts';
 import { ApiClient, CallRecorder, type PathParams, type QueryParams, type TypedMethod } from './http/client.ts';
 import { loadContract, OpenApiContract } from './http/openapi.ts';
+import { guardWrite } from './http/write-guard.ts';
 import {
+  interpolateShared,
   LOCAL,
   readJourney,
   type JourneyConfig,
   type JourneyEnvironment,
   type JourneyMember,
 } from './journey/config.ts';
-import { interpolateShared } from './journey/config.ts';
 import { readJourneyState, type JourneyEnvState } from './journey/env.ts';
 import { readProject, runtimeRoot, type ProjectConfig } from './project.ts';
 
@@ -210,31 +212,72 @@ export function memberServiceConfig(
   const where = `journey ${ctx.journey.name} environments.${ctx.env.name}.members.${member.name}`;
   let baseUrl: string;
   let users: Record<string, SeededUser>;
+  let origin: string | undefined;
+  let auth: EnvironmentConfig['auth'];
+  let keycloak: EnvironmentConfig['keycloak'];
+  let allowWrites: string[] | undefined;
 
   if (ctx.sealed) {
-    const memberState = ctx.state?.members[member.name];
-    const url = memberState?.external.app?.url;
-    if (!url) throw new Error(`Journey state for ${ctx.journey.name} has no app.url for member "${member.name}"`);
+    const external = ctx.state?.members[member.name]?.external;
+    const url = external?.app?.url;
+    if (!external || !url) {
+      throw new Error(`Journey state for ${ctx.journey.name} has no app.url for member "${member.name}"`);
+    }
     baseUrl = url.replace(/\/$/, '');
-    users = member.config?.env.users ?? {};
+    // Resolve every raw local placeholder against THIS journey's state (never any single-service state file).
+    const rawLocal = member.config?.env;
+    users = rawLocal?.users
+      ? (resolveDeep(rawLocal.users, external, `${where}.users`) as Record<string, SeededUser>)
+      : {};
+    origin = rawLocal?.origin ? (resolveDeep(rawLocal.origin, external, `${where}.origin`) as string) : undefined;
+    auth = rawLocal?.auth
+      ? (resolveDeep(rawLocal.auth, external, `${where}.auth`) as EnvironmentConfig['auth'])
+      : undefined;
+    if (rawLocal?.keycloak) {
+      const resolvedKc = resolveDeep(rawLocal.keycloak, external, `${where}.keycloak`) as NonNullable<
+        EnvironmentConfig['keycloak']
+      >;
+      keycloak = { ...resolvedKc, url: resolvedKc.url.replace(/\/$/, '') };
+    }
   } else {
     const shared = ctx.env.members[member.name];
     if (!shared) throw new Error(`${where} is missing`);
     baseUrl = interpolateShared(shared.baseUrl, `${where}.baseUrl`, envVars).replace(/\/$/, '');
     users = interpolateShared(shared.users, `${where}.users`, envVars);
+    allowWrites = shared.allowWrites;
+    if (hasPlaceholders(baseUrl)) {
+      throw new Error(`${where}.baseUrl cannot use sealed placeholders on shared environment ${ctx.env.name}`);
+    }
+    if (hasPlaceholders(users)) {
+      throw new Error(`${where}.users cannot use sealed placeholders on shared environment ${ctx.env.name}`);
+    }
+    // Never carry placeholder-bearing values from the local config into a shared environment.
+    const rawOrigin = member.config?.env.origin;
+    if (rawOrigin !== undefined && !hasPlaceholders(rawOrigin)) {
+      origin = rawOrigin;
+    }
+    const rawAuth = member.config?.env.auth;
+    if (rawAuth !== undefined) {
+      if (hasPlaceholders(rawAuth)) {
+        throw new Error(
+          `${where}: member ${member.name}'s local auth config uses a sealed placeholder and cannot be used on shared environment ${ctx.env.name}`,
+        );
+      }
+      auth = rawAuth;
+    }
   }
 
   const baseEnv: EnvironmentConfig = {
     name: ctx.env.name,
     baseUrl,
     healthPath: member.environment.app.health,
-    origin: member.config?.env.origin,
-    auth: member.config?.env.auth,
-    keycloak: ctx.sealed ? member.config?.env.keycloak : undefined,
+    origin,
+    auth,
+    keycloak,
     users,
-    // Shared journey runs create run-unique test data through the services' APIs only (docs/journeys.md);
-    // sealed-only fixtures (db, stubs, faults, events, mail) are blocked separately.
-    disposable: true,
+    // Shared environments are never disposable: the write guard refuses every non-read-only call unless allowWrites lists it.
+    disposable: ctx.sealed,
+    ...(allowWrites ? { allowWrites } : {}),
   };
 
   if (member.config) {
@@ -250,6 +293,76 @@ export function memberServiceConfig(
     env: baseEnv,
     environment: member.environment,
   };
+}
+
+const JOURNEY_UNGUARDED = Symbol('unguarded journey request context');
+const REQUEST_VERBS: Record<string, string> = {
+  get: 'GET',
+  head: 'HEAD',
+  post: 'POST',
+  put: 'PUT',
+  patch: 'PATCH',
+  delete: 'DELETE',
+};
+
+/**
+ * Guards Playwright's `request` fixture on a shared journey environment: writes to a member's baseUrl are judged
+ * against that member's `allowWrites` and `schemathesis` read-only rules; writes to any other host are always refused.
+ */
+export function guardJourneyRequest(
+  request: APIRequestContext,
+  ctx: JourneyRuntimeContext,
+  memberConfigs: ServiceConfig[],
+): APIRequestContext {
+  if (ctx.sealed) return request;
+  const targets = memberConfigs.map((svc) => {
+    const base = new URL(svc.env.baseUrl);
+    return { svc, base, basePath: base.pathname.replace(/\/$/, '') };
+  });
+  const check = (method: string, rawUrl: string, headers?: Record<string, string>) => {
+    let target: URL;
+    try {
+      target = new URL(rawUrl);
+    } catch {
+      // Relative or invalid URL without a matching member baseUrl: refuse non-read-only writes fail-closed.
+      guardWrite({ name: ctx.env.name, disposable: false }, method, rawUrl, undefined, { headers });
+      return;
+    }
+    const matched = targets.find(
+      ({ base, basePath }) => target.origin === base.origin && `${target.pathname}/`.startsWith(`${basePath}/`),
+    );
+    if (matched) {
+      const path = target.pathname.slice(matched.basePath.length) || '/';
+      guardWrite(matched.svc.env, method, path, matched.svc.schemathesis, { headers });
+    } else {
+      guardWrite({ name: ctx.env.name, disposable: false }, method, target.href, undefined, { headers });
+    }
+  };
+  return new Proxy(request, {
+    get(target, prop) {
+      if (prop === JOURNEY_UNGUARDED) return target;
+      const value = Reflect.get(target, prop, target) as unknown;
+      if (typeof value !== 'function') return value;
+      const fn = value as (...args: unknown[]) => unknown;
+      if (typeof prop !== 'string' || (!Object.hasOwn(REQUEST_VERBS, prop) && prop !== 'fetch')) {
+        return fn.bind(target);
+      }
+      return async (
+        urlOrRequest: string | { url(): string; method(): string },
+        options?: { method?: string; headers?: Record<string, string> },
+      ) => {
+        const url = typeof urlOrRequest === 'string' ? urlOrRequest : urlOrRequest.url();
+        const method =
+          REQUEST_VERBS[prop] ?? options?.method ?? (typeof urlOrRequest === 'string' ? 'GET' : urlOrRequest.method());
+        check(method, url, options?.headers);
+        return await fn.call(target, urlOrRequest, options);
+      };
+    },
+  });
+}
+
+function unguardedJourneyRequest(request: APIRequestContext): APIRequestContext {
+  return (request as unknown as Record<symbol, APIRequestContext | undefined>)[JOURNEY_UNGUARDED] ?? request;
 }
 
 /** Resolves a member's Postgres connection config from the journey's sealed state (never from a stale service state). */
@@ -439,7 +552,7 @@ export function buildJourneyStubs(
 }
 
 /** Builds the guarded `members` object for one test, reusing per-worker contracts and lazy DB pools. */
-export function buildJourneyMembers<M extends Record<string, unknown>>(
+export function buildJourneyMembers<M extends Record<string, unknown> = Record<string, UntypedPaths>>(
   ctx: JourneyRuntimeContext,
   request: APIRequestContext,
   contracts: Map<string, OpenApiContract>,
@@ -594,11 +707,15 @@ export function createJourneyTest<M extends Record<string, unknown> = Record<str
       },
       { scope: 'worker' },
     ],
+    request: async ({ request, _journeyRuntime }, use) => {
+      const configs = _journeyRuntime.journey.members.map((m) => memberServiceConfig(_journeyRuntime, m));
+      await use(guardJourneyRequest(request, _journeyRuntime, configs));
+    },
     members: async ({ request, _journeyRuntime, _journeyMemberContracts, _journeyDbs }, use, testInfo) => {
       const title = testInfo.titlePath.slice(1).join(' > ');
       const { members, recorders } = buildJourneyMembers<M>(
         _journeyRuntime,
-        request,
+        unguardedJourneyRequest(request),
         _journeyMemberContracts,
         _journeyDbs,
         (memberName) => {

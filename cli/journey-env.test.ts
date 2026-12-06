@@ -19,7 +19,7 @@ const STATE: JourneyEnvState = {
   schema: 'vgate.journey-env/1',
   journey: 'checkout',
   runId: 'abc123',
-  project: 'vgate-j-checkout-abc123',
+  project: 'vgate-journey_checkout_abc123',
   composeFile: '/repo/reports/env/journey-checkout/compose.yaml',
   edgeApi: 'http://127.0.0.1:42001',
   edges: [{ from: 'orders', dependency: 'payments', to: 'payments', proxy: 'orders-payments' }],
@@ -52,7 +52,7 @@ describe('cli/journey-env', () => {
     assert.equal(res.command, 'up');
     assert.equal(res.ok, true);
     assert.equal(res.exitCode, EXIT.ok);
-    assert.match(res.summary, /sealed journey environment vgate-j-checkout-abc123 up/);
+    assert.match(res.summary, /sealed journey environment vgate-journey_checkout_abc123 up/);
     assert.deepEqual(res.next, ['vgate gate --journey checkout', 'vgate down --journey checkout']);
     const data = res.data as Record<string, unknown>;
     assert.equal(data.project, STATE.project);
@@ -114,7 +114,7 @@ describe('cli/journey-env', () => {
     assert.equal(up.command, 'status');
     assert.equal(up.ok, true);
     assert.equal(up.exitCode, EXIT.ok);
-    assert.match(up.summary, /UP \(vgate-j-checkout-abc123\)/);
+    assert.match(up.summary, /UP \(vgate-journey_checkout_abc123\)/);
     assert.deepEqual(up.next, []);
     const upData = up.data as Record<string, unknown>;
     assert.equal(upData.edgeApi, STATE.edgeApi);

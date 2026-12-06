@@ -77,9 +77,12 @@ shared:
 
 environments:
   local: {} # sealed: every placeholder resolves per run
-  sit: # a shared environment: no stubs, no faults, no database writes from the tests
+  sit: # a shared environment: no stubs, no faults, no database writes from the tests; write-guarded (`disposable: false`)
     members:
-      orders: { baseUrl: https://orders.sit.example.test, users: { clerk: { token: '${SIT_ORDERS_KEY}' } } }
+      orders:
+        baseUrl: https://orders.sit.example.test
+        users: { clerk: { token: '${SIT_ORDERS_KEY}' } }
+        allowWrites: ['POST /orders'] # only these non-read-only operations may run against SIT
       payments: { baseUrl: https://payments.sit.example.test, versionPath: /version }
       ledger: { baseUrl: https://ledger.sit.example.test }
 ```
@@ -118,7 +121,10 @@ Journey tests are Playwright tests in `<journey>/tests/`, built from `createJour
 
 A test that needs a sealed-only fixture carries the tag `@sealed`. On a shared environment those tests are not run,
 and the verdict lists them as not run, never as passed. A sealed-only fixture asked for on a shared environment
-throws. Test data on a shared environment is made run-unique (`unique()`) and created through the services' APIs only.
+throws. Shared environments are non-disposable (`disposable: false`), so the write guard (docs/after-deploy.md)
+refuses every non-read-only request before it leaves the machine unless `environments.<env>.members.<name>.allowWrites`
+lists the operation (`METHOD /path/template` or `/path/template`); writes to other hosts are always refused. Test data
+on a shared environment is made run-unique (`unique()`) and created only through those allowed API operations.
 
 ## The journey gate
 

@@ -19,7 +19,8 @@ export default defineConfig({
   outputDir: join(reportsDir, 'test-results', suite),
   ...(journey ? {} : { globalSetup: './framework/global-setup.ts' }),
   // On a shared environment, @sealed journey tests are never run; VGATE_LIST_SEALED=1 lifts the filter for `--list`.
-  ...(journey && testEnv !== 'local' && !listSealed ? { grepInvert: /@sealed/ } : {}),
+  // Case-insensitive so it matches Playwright CLI's `--grep @sealed` identically.
+  ...(journey && testEnv !== 'local' && !listSealed ? { grepInvert: /@sealed/i } : {}),
   // A gate that retries hides flakiness; a focused test hides everything else.
   retries: 0,
   forbidOnly: true,

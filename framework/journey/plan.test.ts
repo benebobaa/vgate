@@ -5,12 +5,13 @@ import { dirname, join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { stringify } from 'yaml';
 import { parseEnvironment } from '../env/declare.ts';
-import { EDGE_IMAGE, plan } from '../env/generate.ts';
+import { EDGE_IMAGE, plan, projectName } from '../env/generate.ts';
 import { readJourney } from './config.ts';
 import {
   journeyLabels,
   journeyPortKeys,
   journeyProjectName,
+  journeyProjectPrefix,
   parseToxiproxyMetrics,
   planJourney,
   startupWaves,
@@ -141,8 +142,8 @@ describe('planJourney (unit, no Docker)', () => {
       projectRoot: root,
     });
 
-    assert.equal(planned.project, 'vgate-j-checkout-r1');
-    assert.equal(journeyProjectName('Checkout', 'R1'), 'vgate-j-checkout-r1');
+    assert.equal(planned.project, 'vgate-journey_checkout_r1');
+    assert.equal(journeyProjectName('Checkout', 'R1'), 'vgate-journey_checkout_r1');
     const compose = planned.compose as {
       name: string;
       networks: Record<string, { internal?: boolean; labels?: Record<string, string> }>;
@@ -161,7 +162,7 @@ describe('planJourney (unit, no Docker)', () => {
       >;
     };
 
-    assert.equal(compose.name, 'vgate-j-checkout-r1');
+    assert.equal(compose.name, 'vgate-journey_checkout_r1');
     assert.equal(compose.networks.sealed.internal, true);
     assert.deepEqual(compose.networks.sealed.labels, labels);
     assert.deepEqual(compose.networks.edge.labels, labels);
@@ -345,24 +346,71 @@ describe('planJourney (unit, no Docker)', () => {
     assert.ok(p.edgeConfig.some((e) => e.name === 'pub-app' && e.upstream === 'app:8080'));
     assert.equal(p.project, 'vgate-orders-r1');
   });
+
+  it('uses a compose project name that cannot collide with any service name or sibling journey prefix', () => {
+    assert.notEqual(journeyProjectName('checkout', 'r1'), projectName('j-checkout', 'r1'));
+    assert.notEqual(journeyProjectName('checkout', 'r1'), projectName('journey-checkout', 'r1'));
+    assert.ok(journeyProjectName('checkout', 'r1').startsWith('vgate-'));
+    assert.ok(journeyProjectName('checkout', 'r1').startsWith(journeyProjectPrefix('checkout')));
+    assert.equal(journeyProjectName('a-b', 'r1').startsWith(journeyProjectPrefix('a')), false);
+  });
+
+  it('refuses compose service and edge proxy name collisions (member a + dep b-c vs member a-b + dep c)', () => {
+    const svc = (name: string, deps: Record<string, unknown>) =>
+      stringify({
+        name,
+        spec: 'openapi.yaml',
+        environment: { app: { image: `shop/${name}:dev`, port: 8080, health: '/health', env: {} }, dependencies: deps },
+        environments: { local: { disposable: true, baseUrl: '{app.url}', users: {} } },
+      });
+    const root = makeProject({
+      'services/a/openapi.yaml': 'openapi: 3.1.0\n',
+      'services/a/service.yaml': svc('a', { 'b-c': { kind: 'redis' } }),
+      'services/a-b/openapi.yaml': 'openapi: 3.1.0\n',
+      'services/a-b/service.yaml': svc('a-b', { c: { kind: 'redis' } }),
+      'services/collide/journey.yaml': stringify({
+        name: 'collide',
+        title: 'Colliding dep names',
+        members: { a: { service: 'a' }, 'a-b': { service: 'a-b' } },
+        environments: { local: {} },
+      }),
+    });
+    const journey = readJourney(root, 'collide');
+    assert.throws(
+      () =>
+        planJourney({
+          journey,
+          runId: 'r1',
+          hostPort: allocPorts(journeyPortKeys(journey)),
+          subnet: '10.88.5.0/24',
+          envDir: '/tmp/collide',
+          projectRoot: root,
+        }),
+      /compose service name "a-b-c" collides between member "a" dependency "b-c" and member "a-b" dependency "c"/,
+    );
+  });
 });
 
 describe('parseToxiproxyMetrics & startupWaves', () => {
-  it('sums both directions per tracked proxy and reports 0 for silent proxies', () => {
+  it('sums received_bytes_total over both directions (catching cut connections) and ignores sent_bytes_total', () => {
     const sample = [
-      '# HELP toxiproxy_proxy_sent_bytes_total Total bytes sent',
-      '# TYPE toxiproxy_proxy_sent_bytes_total counter',
-      'toxiproxy_proxy_sent_bytes_total{direction="upstream",listener="0.0.0.0:30000",proxy="orders-payments",upstream="payments-app:8092"} 120',
-      'toxiproxy_proxy_sent_bytes_total{direction="downstream",listener="0.0.0.0:30000",proxy="orders-payments",upstream="payments-app:8092"} 380',
+      '# HELP toxiproxy_proxy_received_bytes_total Total bytes received',
+      '# TYPE toxiproxy_proxy_received_bytes_total counter',
       'toxiproxy_proxy_received_bytes_total{direction="upstream",listener="0.0.0.0:30000",proxy="orders-payments",upstream="payments-app:8092"} 120',
-      'toxiproxy_proxy_sent_bytes_total{direction="upstream",listener="0.0.0.0:20001",proxy="orders-app",upstream="orders-app:8091"} 1e+03',
-      'toxiproxy_proxy_sent_bytes_total{direction="upstream",listener="0.0.0.0:20000",proxy="pub-orders-db-main",upstream="orders-db:5432"} 9999',
+      'toxiproxy_proxy_received_bytes_total{direction="downstream",listener="0.0.0.0:30000",proxy="orders-payments",upstream="payments-app:8092"} 380',
+      // Sent bytes are ignored (avoids double-counting and handles cut connections where sent is missing).
+      'toxiproxy_proxy_sent_bytes_total{direction="upstream",listener="0.0.0.0:30000",proxy="orders-payments",upstream="payments-app:8092"} 120',
+      'toxiproxy_proxy_received_bytes_total{direction="upstream",listener="0.0.0.0:20001",proxy="orders-app",upstream="orders-app:8091"} 1e+03',
+      // Cut connection: received has bytes, sent has none.
+      'toxiproxy_proxy_received_bytes_total{direction="upstream",listener="0.0.0.0:30001",proxy="cut-edge",upstream="x:80"} 64',
+      'toxiproxy_proxy_received_bytes_total{direction="upstream",listener="0.0.0.0:20000",proxy="pub-orders-db-main",upstream="orders-db:5432"} 9999',
     ].join('\n');
-    const bytes = parseToxiproxyMetrics(sample, ['orders-payments', 'orders-app', 'payments-app']);
+    const bytes = parseToxiproxyMetrics(sample, ['orders-payments', 'orders-app', 'payments-app', 'cut-edge']);
     assert.deepEqual(bytes, {
       'orders-payments': 500,
       'orders-app': 1000,
       'payments-app': 0,
+      'cut-edge': 64,
     });
   });
 
