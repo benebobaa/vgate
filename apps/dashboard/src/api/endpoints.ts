@@ -6,11 +6,13 @@ import type {
   AgentStopRequest,
   CiIdentity,
   CiIdentityInput,
+  ProjectCriteria,
   Promotion,
   ReadToken,
   ReadTokenCreated,
   ReadTokenInput,
   Release,
+  ReleaseCriteria,
   ReleasePage,
   ReleaseSignOff,
   ReleaseSignOffInput,
@@ -179,6 +181,11 @@ export const api = {
       method: 'POST',
       json: { to },
     }),
+  // acceptance criteria (docs/criteria.md)
+  criteria: (slug: string, query: { branch?: string; service?: string } = {}) =>
+    request<ProjectCriteria>(`/projects/${seg(slug)}/criteria`, { query }),
+  releaseCriteria: (slug: string, version: string, query: { stage?: string } = {}) =>
+    request<ReleaseCriteria>(`/projects/${seg(slug)}/releases/${seg(version)}/criteria`, { query }),
   ciIdentities: (slug: string) => request<CiIdentity[]>(`/projects/${seg(slug)}/ci-identities`),
   createCiIdentity: (slug: string, body: CiIdentityInput) =>
     request<CiIdentity>(`/projects/${seg(slug)}/ci-identities`, { method: 'POST', json: body }),
@@ -222,6 +229,9 @@ export const keys = {
   stages: (slug: string) => ['project', slug, 'stages'] as const,
   releases: (slug: string) => ['project', slug, 'releases'] as const,
   release: (slug: string, version: string) => ['project', slug, 'release', version] as const,
+  criteria: (slug: string, branch: string, service: string) => ['project', slug, 'criteria', branch, service] as const,
+  releaseCriteria: (slug: string, version: string, stage: string) =>
+    ['project', slug, 'release', version, 'criteria', stage] as const,
   ciIdentities: (slug: string) => ['project', slug, 'ci-identities'] as const,
   readTokens: (slug: string) => ['project', slug, 'read-tokens'] as const,
 };

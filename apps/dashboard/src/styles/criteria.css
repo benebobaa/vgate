@@ -1,0 +1,531 @@
+/* ---------------------------------------------------------------- acceptance criteria (docs/criteria.md) */
+
+/*
+ * A criterion's state is a word and an icon first; the left border and the hatching only echo it. Manual criteria are
+ * hatched like every manual thing in vgate: never drawn as solid as a signed, automatic proof.
+ */
+
+.badge--manual {
+  color: var(--manual);
+  background: repeating-linear-gradient(-45deg, var(--manual-hatch) 0 3px, transparent 3px 8px), var(--manual-soft);
+  border-color: var(--manual);
+  border-style: dashed;
+}
+
+.locale-scope {
+  display: contents;
+}
+
+/* filters */
+
+.crit-filters {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.crit-filters__branch {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.crit-filters__branch .field {
+  flex: 1 1 260px;
+  max-width: 420px;
+}
+
+.crit-filters__branch .btn {
+  margin-top: 26px;
+}
+
+.crit-filters__grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.crit-filters__search {
+  grid-column: 1 / -1;
+}
+
+.crit-count {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-sm);
+}
+
+.crit-headline .kpi--alert .kpi__label {
+  color: var(--failed);
+}
+
+/* stories and criteria */
+
+.crit-story {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.crit-story__title {
+  font-size: var(--text-md);
+  overflow-wrap: anywhere;
+}
+
+.crit-story__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+  font-size: var(--text-sm);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.crit-ticket__label {
+  color: var(--text-3);
+}
+
+.crit-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.crit {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--line);
+  border-left: 5px solid var(--crit-tone, var(--neutral-line));
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.crit--passed {
+  --crit-tone: var(--passed-line);
+}
+
+.crit--failed {
+  --crit-tone: var(--failed);
+}
+
+.crit--untested {
+  --crit-tone: var(--attention);
+}
+
+.crit--manual {
+  --crit-tone: var(--manual);
+  background: repeating-linear-gradient(-45deg, var(--manual-hatch) 0 2px, transparent 2px 12px), var(--surface);
+}
+
+.crit--draft {
+  border-left-style: dashed;
+}
+
+.crit--retired {
+  border-left-style: dotted;
+}
+
+.crit__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.crit__id {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* Given / When / Then: text with its own line breaks, and a long unbroken word wraps instead of scrolling. */
+.crit__gwt {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.crit__gwt > div {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+  gap: var(--space-3);
+}
+
+.crit__gwt dt {
+  font-size: var(--text-xs);
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-2);
+  padding-top: 2px;
+}
+
+.crit__gwt dd {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.crit__reason {
+  font-size: var(--text-sm);
+  color: var(--text-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.crit__label {
+  font-size: var(--text-xs);
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-2);
+}
+
+.crit__tests,
+.crit__manual {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.crit__list,
+.crit__evidence {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.crit__list > li,
+.crit__evidence > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+  min-width: 0;
+}
+
+.crit__test-title {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.crit__missing {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--attention);
+}
+
+.crit-empty {
+  padding: var(--space-3) var(--space-4);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-md);
+  color: var(--text-2);
+}
+
+.crit-summary {
+  font-size: var(--text-sm);
+  color: var(--text-2);
+}
+
+.crit-facts {
+  padding: 0;
+}
+
+.crit-facts dd {
+  overflow-wrap: anywhere;
+}
+
+/* a release's criteria */
+
+.crit-stage {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  min-width: 0;
+}
+
+.crit-stage__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.crit-stage__name {
+  overflow-wrap: anywhere;
+}
+
+.crit-service {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+.crit-service__name {
+  font-size: var(--text-md);
+}
+
+.crit-stage-pick {
+  max-width: 320px;
+}
+
+.crit-url {
+  overflow-wrap: anywhere;
+}
+
+/* stage settings, manual upload */
+
+.stage-row__criteria {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.stage-row__criteria-read {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.crit-pick__list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: var(--space-2);
+  max-height: 260px;
+  overflow: auto;
+  padding: 2px;
+}
+
+.crit-pick {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+@media (max-width: 900px) {
+  .crit-filters__grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .crit-filters__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .crit-filters__branch .btn {
+    margin-top: 0;
+  }
+
+  .crit__gwt > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+
+  .crit {
+    padding: var(--space-3);
+  }
+}
+
+/* ---------------------------------------------------------------- the printed report */
+
+/*
+ * The report is paper: its own light palette whatever the person's theme, so what is on screen is what is printed.
+ */
+.paper {
+  --bg: #ffffff;
+  --surface: #ffffff;
+  --surface-2: #f7f8fa;
+  --line: #d9dde5;
+  --line-strong: #b9bfcb;
+  --text: #161a22;
+  --text-2: #3b4350;
+  --text-3: #596273;
+  --accent: #2f45c0;
+  --accent-hover: #26399f;
+  --text-inverse: #ffffff;
+  --surface-hover: #eef0f4;
+  --focus: #2f45c0;
+  --passed: #16703f;
+  --passed-soft: #e5f4ea;
+  --passed-line: #a8d5b8;
+  --failed: #b42318;
+  --failed-soft: #fdecea;
+  --failed-line: #f2b8b2;
+  --attention: #8f5000;
+  --attention-soft: #fdf2df;
+  --attention-line: #ecc98a;
+  --neutral: #535c6b;
+  --neutral-soft: #eef0f4;
+  --neutral-line: #d3d8e0;
+  --manual: #5a4a9c;
+  --manual-soft: #f1eefa;
+  --manual-hatch: rgba(90, 74, 156, 0.14);
+  color-scheme: light;
+  display: block;
+  padding: var(--space-5) max(var(--space-4), calc((100% - 900px) / 2)) var(--space-7);
+  background: #ffffff;
+  color: var(--text);
+  min-height: 100vh;
+}
+
+.paper__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+
+.paper__tools {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.segmented__btn--on,
+.segmented__btn[aria-current='true'] {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow:
+    0 0 0 1px var(--line),
+    0 1px 2px rgba(22, 26, 34, 0.06);
+}
+
+.segmented a.segmented__btn:hover {
+  text-decoration: none;
+}
+
+.paper__sheet {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.paper__head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-bottom: var(--space-4);
+  border-bottom: 2px solid var(--text);
+}
+
+.paper__meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: var(--space-2) var(--space-4);
+  font-size: var(--text-sm);
+}
+
+.paper__meta dt {
+  font-size: var(--text-xs);
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-2);
+}
+
+.paper__meta dd {
+  overflow-wrap: anywhere;
+}
+
+.paper__builds {
+  grid-column: 1 / -1;
+}
+
+.paper__how,
+.paper__foot {
+  font-size: var(--text-sm);
+  color: var(--text-2);
+}
+
+.paper__stages {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-weight: 600;
+}
+
+.paper .crit,
+.paper .crit-stage {
+  box-shadow: none;
+}
+
+@media print {
+  @page {
+    margin: 14mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .paper {
+    padding: 0;
+    min-height: 0;
+  }
+
+  .paper__sheet {
+    gap: 12pt;
+  }
+
+  .paper h2 {
+    break-after: avoid;
+  }
+
+  .crit,
+  .crit-service,
+  .paper__head {
+    break-inside: avoid;
+  }
+
+  .crit-stage {
+    border: 0;
+    padding: 0;
+    break-before: auto;
+  }
+
+  .crit-stage + .crit-stage {
+    break-before: page;
+  }
+
+  .crit-list {
+    gap: 8pt;
+  }
+
+  .crit-url,
+  .paper a {
+    color: var(--text);
+    text-decoration: none;
+  }
+
+  .crit--manual {
+    background: #ffffff;
+  }
+
+  .crit__list > li,
+  .crit__evidence > li {
+    break-inside: avoid;
+  }
+}

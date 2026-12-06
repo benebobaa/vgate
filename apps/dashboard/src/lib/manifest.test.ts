@@ -128,6 +128,25 @@ describe('buildManualManifest', () => {
     expect('test' in (m.artifacts[0] ?? {})).toBe(false);
   });
 
+  it('names the manual criteria it evidences, and omits the field when there are none', () => {
+    const m = buildManualManifest({ ...form, criteria: ['CHECKOUT-AC2', 'PAYMENT-AC2'] }, [file('a.png', 'image/png')]);
+    expect(m.criteria).toEqual(['CHECKOUT-AC2', 'PAYMENT-AC2']);
+    expect(validateManifest(m)).toEqual([]);
+    for (const none of [undefined, []]) {
+      const bare = buildManualManifest({ ...form, criteria: none }, [file('a.png', 'image/png')]);
+      expect('criteria' in bare).toBe(false);
+    }
+  });
+
+  it('refuses a criterion id the schema refuses, and a repeated one', () => {
+    expect(() => buildManualManifest({ ...form, criteria: ['checkout-ac2'] }, [file('a.png')])).toThrow(
+      /criterion ids/,
+    );
+    expect(() => buildManualManifest({ ...form, criteria: ['CHECKOUT-AC2', 'CHECKOUT-AC2'] }, [file('a.png')])).toThrow(
+      /repeat/,
+    );
+  });
+
   it('refuses what the schema refuses, with its reasons', () => {
     expect(() => buildManualManifest({ ...form, stage: 'UAT!' }, [file('a.png')])).toThrow(ManifestError);
     expect(() => buildManualManifest(form, [file('a.png', '', 'not-a-sha')])).toThrow(/sha256/);
