@@ -15,6 +15,7 @@ import {
   rmSync,
   statSync,
   writeFileSync,
+  type WriteStream,
 } from 'node:fs';
 import { join, relative } from 'node:path';
 import { loadService, type ServiceConfig } from '../framework/config.ts';
@@ -222,7 +223,7 @@ export function selectSteps(names: string[] | undefined): Step[] {
   return STEPS.filter((step) => names.includes(step));
 }
 
-function fresh(file: string, since: number): boolean {
+export function fresh(file: string, since: number): boolean {
   return existsSync(file) && statSync(file).mtimeMs >= since;
 }
 
@@ -397,8 +398,30 @@ function expectations(root: string, svc: ServiceConfig): Record<string, string> 
  * Screenshots, videos and traces are the evidence of one run: an earlier run's (a test since renamed or removed) must
  * not be pushed beside this verdict. Only a run that runs the tests clears them; a run of other steps leaves them.
  */
-export function clearTestResults(reportsDir: string, steps: readonly Step[]): void {
+export function clearTestResults(reportsDir: string, steps: readonly string[]): void {
   if (steps.includes('test')) rmSync(join(reportsDir, 'test-results'), { recursive: true, force: true });
+}
+
+/** Runs one Taskfile step in the vgate runtime, stripping the judge's secrets from the child environment. */
+export function runTaskStep(
+  project: ProjectConfig,
+  runtime: Runtime,
+  taskName: string,
+  taskArgs: string[],
+  extraEnv: Record<string, string>,
+  options: { live: boolean; log: WriteStream; childBaseEnv?: NodeJS.ProcessEnv },
+): Promise<Streamed> {
+  const task = join(runtime.root, 'node_modules', '.bin', 'task');
+  return runStreamed(task, ['--taskfile', join(runtime.root, 'Taskfile.yml'), taskName, ...taskArgs], {
+    cwd: runtime.root,
+    env: {
+      ...(options.childBaseEnv ?? withoutJudgeSecrets(process.env)),
+      ...stepEnv(project, runtime),
+      ...extraEnv,
+    },
+    live: options.live,
+    log: options.log,
+  });
 }
 
 function notReady(summary: string, data: unknown, next: string[]): Result {
@@ -557,7 +580,6 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
       `${CLI} doctor --fix`,
     ]);
   }
-  const task = join(runtime.root, 'node_modules', '.bin', 'task');
   if (steps.some((step) => NEEDS_STACK.includes(step)) && (await stackUp(svc)) === false) {
     return notReady(
       `The ${service} stack is DOWN at ${svc.env.baseUrl}${svc.env.healthPath ?? ''}: nothing was verified`,
@@ -621,23 +643,19 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
       }
       run = { code, output: step.output, durationMs: step.durationMs };
     } else {
-      run = await runStreamed(
-        task,
-        ['--taskfile', join(runtime.root, 'Taskfile.yml'), name, `SERVICE=${service}`, `TEST_ENV=${env}`],
+      run = await runTaskStep(
+        project,
+        runtime,
+        name,
+        [`SERVICE=${service}`, `TEST_ENV=${env}`],
         {
-          cwd: runtime.root,
-          env: {
-            ...childBaseEnv,
-            ...stepEnv(project, runtime),
-            SERVICE: service,
-            TEST_ENV: env,
-            RUN_ID: runId,
-            VGATE_RUN_STARTED: startedAt.toISOString(),
-            VGATE_TESTS_RAN: steps.includes('test') ? '1' : '0',
-          },
-          live: options.live,
-          log,
+          SERVICE: service,
+          TEST_ENV: env,
+          RUN_ID: runId,
+          VGATE_RUN_STARTED: startedAt.toISOString(),
+          VGATE_TESTS_RAN: steps.includes('test') ? '1' : '0',
         },
+        { live: options.live, log, childBaseEnv },
       );
     }
     await new Promise<void>((done) => log.end(done));

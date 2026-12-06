@@ -14,6 +14,7 @@ import {
   countExpects,
   flattenSchema,
   guard,
+  journeyRule,
   knownFailuresRule,
   machineryRule,
   planRule,
@@ -728,5 +729,193 @@ describe('configRule: resource budgets (docs/resources.md)', () => {
   it('flags removing the whole block', () => {
     assert.equal(loosened(undefined).length, 1);
     assert.equal(loosened(null).length, 1, 'budgets: ~ removes it too');
+  });
+});
+
+describe('journeyRule and journey tests guard', () => {
+  const baseJourney = {
+    name: 'checkout',
+    title: 'Customer pays for cart',
+    members: { orders: { service: 'orders' }, payments: { service: 'payments' } },
+    wiring: { 'orders.payments': 'payments' },
+    shared: [['orders.events', 'payments.events']],
+    environments: {
+      local: {},
+      sit: {
+        members: {
+          orders: { baseUrl: 'https://orders.sit.example.test' },
+          payments: { baseUrl: 'https://payments.sit.example.test' },
+        },
+      },
+    },
+  };
+
+  it('evaluates journeyRule table: members/wiring/shared/deleted/invalid -> finding; new/title/environments/reformatted -> info or clean', () => {
+    const baseText = stringify(baseJourney);
+    const rule = (head: string | undefined, base: string | undefined = baseText) =>
+      journeyRule('services/checkout/journey.yaml', base, head);
+
+    // New journey.yaml -> info
+    const added = journeyRule('services/checkout/journey.yaml', undefined, baseText);
+    assert.deepEqual(added.findings, []);
+    assert.deepEqual(infos(added), ['new journey.yaml (no base version)']);
+
+    // Title or environments-only change -> info
+    const titleOnly = rule(stringify({ ...baseJourney, title: 'Updated title' }));
+    assert.deepEqual(titleOnly.findings, []);
+    assert.deepEqual(infos(titleOnly), ['title changed']);
+
+    const envOnly = rule(
+      stringify({
+        ...baseJourney,
+        environments: {
+          ...baseJourney.environments,
+          uat: {
+            members: {
+              orders: { baseUrl: 'https://orders.uat.example.test' },
+              payments: { baseUrl: 'https://payments.uat.example.test' },
+            },
+          },
+        },
+      }),
+    );
+    assert.deepEqual(envOnly.findings, []);
+    assert.deepEqual(infos(envOnly), ['environments changed']);
+
+    // Reordered keys / YAML comment only (same parsed values) -> no findings
+    const reformatted = `# comment\nname: checkout\ntitle: Customer pays for cart\nmembers:\n  payments:\n    service: payments\n  orders:\n    service: orders\nwiring:\n  orders.payments: payments\nshared:\n  - [orders.events, payments.events]\nenvironments:\n  sit:\n    members:\n      payments: { baseUrl: https://payments.sit.example.test }\n      orders: { baseUrl: https://orders.sit.example.test }\n  local: {}\n`;
+    assert.deepEqual(rule(reformatted).findings, []);
+
+    // Changes to members, wiring, shared -> findings
+    assert.deepEqual(
+      details(
+        rule(
+          stringify({
+            ...baseJourney,
+            members: { ...baseJourney.members, ledger: { service: 'ledger' } },
+          }),
+        ),
+      ),
+      ['members changed'],
+    );
+    assert.deepEqual(details(rule(stringify({ ...baseJourney, wiring: {} }))), ['wiring changed']);
+    assert.deepEqual(details(rule(stringify({ ...baseJourney, shared: [] }))), ['shared changed']);
+
+    // Deleted journey.yaml -> finding
+    assert.deepEqual(details(rule(undefined)), ['journey.yaml was deleted']);
+
+    // Head file that fails to parse -> finding
+    const badYaml = rule('members: [unclosed');
+    assert.equal(badYaml.findings.length, 1);
+    assert.equal(badYaml.findings[0].rule, 'journey-changed');
+    assert.match(badYaml.findings[0].detail, /failed to parse/);
+  });
+
+  it('end-to-end guard catches journey.yaml wiring changes and removed assertions in journey tests', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vgate-guard-journey-'));
+    temps.push(dir);
+    const write = (rel: string, content: string) => {
+      mkdirSync(dirname(join(dir, rel)), { recursive: true });
+      writeFileSync(join(dir, rel), content);
+    };
+    const runGit = (...args: string[]) => {
+      const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+    };
+
+    write('vgate.yaml', 'servicesDir: services\n');
+    write('services/checkout/journey.yaml', stringify(baseJourney));
+    write(
+      'services/checkout/tests/checkout.spec.ts',
+      `import { test, expect } from '@playwright/test';\ntest('pays', () => { expect(1).toBe(1); expect(2).toBe(2); });\n`,
+    );
+    runGit('init', '-b', 'main');
+    runGit('config', 'user.email', 'test@example.test');
+    runGit('config', 'user.name', 'Test');
+    runGit('add', '.');
+    runGit('commit', '-m', 'base');
+
+    // 1. Clean working tree -> auto (both repo-level and --service checkout)
+    assert.equal(guard(dir, { base: 'main' }).exitCode, EXIT.ok);
+    assert.equal(guard(dir, { service: 'checkout', base: 'main' }).exitCode, EXIT.ok);
+
+    // 2. Remove an assertion in the journey's test -> caught by tests-weakened
+    write(
+      'services/checkout/tests/checkout.spec.ts',
+      `import { test, expect } from '@playwright/test';\ntest('pays', () => { expect(1).toBe(1); });\n`,
+    );
+    const repoWeak = guard(dir, { base: 'main' });
+    assert.equal(repoWeak.exitCode, EXIT.failed);
+    const repoWeakReport = repoWeak.data as GuardReport;
+    assert.ok(
+      repoWeakReport.findings.some(
+        (f) => f.rule === 'tests-weakened' && f.file === 'services/checkout/tests/checkout.spec.ts',
+      ),
+    );
+    const svcWeak = guard(dir, { service: 'checkout', base: 'main' });
+    assert.equal(svcWeak.exitCode, EXIT.failed);
+    const svcWeakReport = svcWeak.data as GuardReport;
+    assert.ok(
+      svcWeakReport.findings.some(
+        (f) => f.rule === 'tests-weakened' && f.file === 'services/checkout/tests/checkout.spec.ts',
+      ),
+    );
+
+    // 3. Restore test, change wiring in journey.yaml -> caught by journey-changed (once)
+    write(
+      'services/checkout/tests/checkout.spec.ts',
+      `import { test, expect } from '@playwright/test';\ntest('pays', () => { expect(1).toBe(1); expect(2).toBe(2); });\n`,
+    );
+    write('services/checkout/journey.yaml', stringify({ ...baseJourney, wiring: {} }));
+    const wiringRes = guard(dir, { base: 'main' });
+    assert.equal(wiringRes.exitCode, EXIT.failed);
+    const wiringReport = wiringRes.data as GuardReport;
+    assert.deepEqual(
+      wiringReport.findings.map((f) => [f.rule, f.file, f.detail]),
+      [['journey-changed', 'services/checkout/journey.yaml', 'wiring changed']],
+    );
+
+    // 4. Untracked new journey.yaml -> info (auto)
+    write('services/checkout/journey.yaml', stringify(baseJourney));
+    write('services/refund/journey.yaml', stringify({ ...baseJourney, name: 'refund' }));
+    const newJourneyRes = guard(dir, { base: 'main' });
+    assert.equal(newJourneyRes.exitCode, EXIT.ok);
+    const newJourneyReport = newJourneyRes.data as GuardReport;
+    assert.ok(
+      newJourneyReport.info.some((i) => i.rule === 'journey-changed' && i.file === 'services/refund/journey.yaml'),
+    );
+    rmSync(join(dir, 'services/refund'), { recursive: true, force: true });
+
+    // 5. An external member's spec, committed, then loosened without touching journey.yaml -> journey-changed
+    const withExternal = {
+      ...baseJourney,
+      members: {
+        ...baseJourney.members,
+        fraud: {
+          image: `registry.example.test/fraud@sha256:${'a'.repeat(64)}`,
+          port: 8080,
+          spec: 'specs/fraud.openapi.yaml',
+        },
+      },
+    };
+    write('services/checkout/journey.yaml', stringify(withExternal));
+    write(
+      'services/checkout/specs/fraud.openapi.yaml',
+      'openapi: 3.1.0\ninfo: { title: fraud, version: "1" }\npaths: {}\n',
+    );
+    runGit('add', '.');
+    runGit('commit', '-m', 'external member');
+    write(
+      'services/checkout/specs/fraud.openapi.yaml',
+      'openapi: 3.1.0\ninfo: { title: fraud, version: "2" }\npaths: {}\n',
+    );
+    for (const options of [{ base: 'HEAD' }, { service: 'checkout', base: 'HEAD' }]) {
+      const specRes = guard(dir, options);
+      assert.equal(specRes.exitCode, EXIT.failed);
+      assert.deepEqual(
+        (specRes.data as GuardReport).findings.map((f) => [f.rule, f.file, f.detail]),
+        [['journey-changed', 'services/checkout/specs/fraud.openapi.yaml', 'an external member contract changed']],
+      );
+    }
   });
 });

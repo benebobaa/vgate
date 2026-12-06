@@ -20,6 +20,7 @@ import { readProject } from '../framework/project.ts';
 import { signEvidence } from '../packages/verification/signing.ts';
 import { changeIdOf, type BundleManifest } from '../packages/schema/bundle.ts';
 import { CRITERIA_SCHEMA, type CriteriaDocument } from '../packages/schema/criteria.ts';
+import { manifestJourney, type JourneyVerdictBlock } from '../packages/schema/journey.ts';
 import { startFakeServer, type FakeServer } from './fake-vgate-server.ts';
 import { EXIT, UsageError } from './output.ts';
 import {
@@ -1726,5 +1727,313 @@ describe('push: acceptance criteria binding (vgate.criteria/1)', () => {
     );
     const missingDoc = await sendRaw('gate', [{ path: 'verdict.json', schema: 'vgate.verdict/1', body: boundVerdict }]);
     assert.equal(missingDoc.status, 422);
+  });
+});
+
+describe('push: cross-service journey bundles', () => {
+  const J_DIGEST = `sha256:${'d'.repeat(64)}`;
+  const J_DIGEST_ALT = `sha256:${'e'.repeat(64)}`;
+
+  function journeyBlock(overrides: Partial<JourneyVerdictBlock> = {}): JourneyVerdictBlock {
+    return {
+      name: 'checkout',
+      env: 'local',
+      sealed: true,
+      members: [
+        { name: 'orders', service: 'orders', image: 'vgate/orders-app:1a2b3c', digest: null },
+        { name: 'payments', service: 'payments', image: 'vgate/payments-app:4d5e6f', digest: null },
+      ],
+      edges: [{ from: 'orders', dependency: 'payments', to: 'payments', contract: 'compatible', bytes: 18234 }],
+      notRun: [],
+      ...overrides,
+    };
+  }
+
+  function journeyVerdictDoc(block: JourneyVerdictBlock, overrides: Record<string, unknown> = {}) {
+    return {
+      schema: 'vgate.verdict/1',
+      service: block.name,
+      environment: block.env,
+      verdict: 'pass',
+      complete: true,
+      startedAt: '2026-12-07T08:00:00.000Z',
+      durationMs: 12_000,
+      expectations: {},
+      commit: { sha: COMMIT, dirty: false, fingerprint: 'f'.repeat(64) },
+      steps: [
+        { name: 'wiring', status: 'pass', exitCode: 0, durationMs: 20, log: 'reports/gate/wiring.log' },
+        { name: 'test', status: 'pass', exitCode: 0, durationMs: 10_000, log: 'reports/gate/test.log' },
+      ],
+      tests: { total: 4, failed: 0, skipped: 0, knownFailures: [], failures: [] },
+      journey: block,
+      sandbox: { kind: block.sealed ? 'declared' : 'script', sealed: block.sealed, outbound: [] },
+      evidence: {},
+      ...overrides,
+    };
+  }
+
+  function makeJourneyCriteriaDoc(): CriteriaDocument {
+    return {
+      schema: CRITERIA_SCHEMA,
+      service: 'checkout',
+      commit: COMMIT,
+      startedAt: '2026-12-07T08:00:00.000Z',
+      summary: { accepted: 1, passed: 1, failed: 0, untested: 0, manual: 0, draft: 0, retired: 0 },
+      stories: [
+        {
+          story: 'CHECKOUT',
+          title: 'Checkout',
+          ticket: null,
+          url: null,
+          file: 'services/checkout/criteria/CHECKOUT.yaml',
+          criteria: [
+            {
+              id: 'CHECKOUT-AC1',
+              status: 'accepted',
+              verifiedBy: 'auto',
+              reason: null,
+              given: 'a cart',
+              when: 'customer pays',
+              then: 'payment captured',
+              priority: null,
+              state: 'passed',
+              tests: [{ title: '[CHECKOUT-AC1] pays', file: 'checkout.spec.ts', outcome: 'passed' }],
+            },
+          ],
+        },
+      ],
+      unknown: [],
+    };
+  }
+
+  it('pushes a journey verdict as kind journey with manifest.journey, title journey <name>/<env>, and bound criteria.json', async () => {
+    const configDir = tmp('vgate-jpush-cfg-');
+    server.tokens.set('tok-journey-1', 'shop');
+    const enrolled = await enroll({
+      server: server.url,
+      token: 'tok-journey-1',
+      name: 'j-runner',
+      configDir,
+      printEnv: false,
+      force: false,
+    });
+    assert.equal(enrolled.ok, true);
+
+    const root = tmp('vgate-jpush-');
+    writeFileSync(join(root, 'vgate.yaml'), 'version: 0.3.0\nservicesDir: services\n');
+    const reports = join(root, 'reports');
+    const put = (rel: string, content: string) => {
+      mkdirSync(dirname(join(reports, rel)), { recursive: true });
+      writeFileSync(join(reports, rel), content);
+    };
+
+    const crit = makeJourneyCriteriaDoc();
+    const critJson = `${JSON.stringify(crit, null, 2)}\n`;
+    put('coverage/criteria.json', critJson);
+    const block = journeyBlock();
+    const doc = journeyVerdictDoc(block, {
+      criteria: { sha256: sha(critJson), summary: crit.summary },
+    });
+    put('verdict.json', `${JSON.stringify(doc, null, 2)}\n`);
+    put('junit/playwright-journey.xml', '<testsuites tests="4"/>');
+    put('gate/test.log', '4 tests passed');
+
+    // --journey and --service together is a UsageError
+    await assert.rejects(
+      () =>
+        push(readProject(root), {
+          journey: 'checkout',
+          service: 'orders',
+          dryRun: true,
+          configDir,
+          retry: FAST,
+        }),
+      UsageError,
+    );
+
+    const res = await push(readProject(root), {
+      server: server.url,
+      journey: 'checkout',
+      stage: 'pr',
+      dryRun: false,
+      configDir,
+      retry: FAST,
+      env: {},
+    });
+    assert.equal(res.ok, true, res.summary);
+    assert.equal(res.exitCode, EXIT.ok);
+    const pushed = (res.data as { bundles: PushedBundle[] }).bundles;
+    assert.equal(pushed.length, 1);
+    assert.equal(pushed[0].kind, 'journey');
+    assert.equal(pushed[0].title, 'journey checkout/local');
+    assert.equal(pushed[0].outcome, 'passed');
+
+    const stored = server.bundles.get(pushed[0].id);
+    assert.ok(stored);
+    assert.equal(stored.state, 'complete');
+    assert.equal(stored.manifest.service, 'checkout');
+    assert.deepEqual(stored.manifest.journey, manifestJourney(block));
+    assert.deepEqual(
+      stored.manifest.documents.map((d) => d.schema),
+      ['vgate.verdict/1', CRITERIA_SCHEMA],
+    );
+  });
+
+  it('pushes a partial shared-env journey with outcome attention', async () => {
+    const configDir = tmp('vgate-jpush-partial-cfg-');
+    server.tokens.set('tok-journey-partial', 'shop');
+    await enroll({
+      server: server.url,
+      token: 'tok-journey-partial',
+      name: 'j-runner',
+      configDir,
+      printEnv: false,
+      force: false,
+    });
+
+    const root = tmp('vgate-jpush-partial-');
+    writeFileSync(join(root, 'vgate.yaml'), 'version: 0.3.0\nservicesDir: services\n');
+    const reports = join(root, 'reports');
+    mkdirSync(reports, { recursive: true });
+    const block = journeyBlock({
+      env: 'sit',
+      sealed: false,
+      members: [
+        { name: 'orders', service: 'orders', image: null, digest: J_DIGEST },
+        { name: 'payments', service: 'payments', image: null, digest: null },
+      ],
+      edges: [{ from: 'orders', dependency: 'payments', to: 'payments', contract: 'compatible', bytes: null }],
+      notRun: ['cut connection @sealed'],
+    });
+    writeFileSync(
+      join(reports, 'verdict.json'),
+      JSON.stringify(journeyVerdictDoc(block, { complete: false }), null, 2),
+    );
+
+    const res = await push(readProject(root), {
+      server: server.url,
+      stage: 'sit',
+      dryRun: false,
+      configDir,
+      retry: FAST,
+      env: {},
+    });
+    assert.equal(res.ok, true, res.summary);
+    const pushed = (res.data as { bundles: PushedBundle[] }).bundles;
+    assert.equal(pushed[0].kind, 'journey');
+    assert.equal(pushed[0].title, 'journey checkout/sit');
+    assert.equal(pushed[0].outcome, 'attention');
+  });
+
+  it('refuses to push when validateJourneyBlock fails or manifest/verdict disagree (client and fake server 422)', async () => {
+    const configDir = tmp('vgate-jpush-bad-cfg-');
+    server.tokens.set('tok-journey-bad', 'shop');
+    await enroll({
+      server: server.url,
+      token: 'tok-journey-bad',
+      name: 'j-runner',
+      configDir,
+      printEnv: false,
+      force: false,
+    });
+    const loaded = loadCredentials({ server: server.url, configDir, env: {} });
+    assert.ok(loaded);
+    const creds = loaded.credentials;
+
+    // 1. Invalid journey block in verdict.json (sealed run with notRun non-empty) -> refused before sending
+    const root = tmp('vgate-jpush-bad-');
+    writeFileSync(join(root, 'vgate.yaml'), 'version: 0.3.0\nservicesDir: services\n');
+    const reports = join(root, 'reports');
+    mkdirSync(reports, { recursive: true });
+    const badBlock = journeyBlock({ notRun: ['skipped @sealed'] });
+    writeFileSync(join(reports, 'verdict.json'), JSON.stringify(journeyVerdictDoc(badBlock), null, 2));
+
+    const badRes = await push(readProject(root), {
+      server: server.url,
+      stage: 'pr',
+      dryRun: false,
+      configDir,
+      retry: FAST,
+      env: {},
+    });
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.exitCode, EXIT.failed);
+    const badBundles = (badRes.data as { bundles: PushedBundle[] }).bundles;
+    assert.match(badBundles[0].error ?? '', /invalid journey block/);
+
+    // 2. Client upload() refuses mutated manifest with journeyMismatch
+    const goodRoot = tmp('vgate-jpush-mismatch-');
+    writeFileSync(join(goodRoot, 'vgate.yaml'), 'version: 0.3.0\nservicesDir: services\n');
+    const goodReports = join(goodRoot, 'reports');
+    mkdirSync(goodReports, { recursive: true });
+    const goodBlock = journeyBlock({
+      env: 'sit',
+      sealed: false,
+      members: [
+        { name: 'orders', service: 'orders', image: null, digest: J_DIGEST },
+        { name: 'payments', service: 'payments', image: null, digest: J_DIGEST },
+      ],
+      edges: [{ from: 'orders', dependency: 'payments', to: 'payments', contract: 'compatible', bytes: null }],
+    });
+    const goodBody = Buffer.from(JSON.stringify(journeyVerdictDoc(goodBlock), null, 2), 'utf8');
+    writeFileSync(join(goodReports, 'verdict.json'), goodBody);
+    const { candidates } = collect(goodReports);
+    const prep = await prepare(goodReports, candidates[0], {
+      project: 'shop',
+      stage: 'sit',
+      ci: { provider: 'local' },
+    });
+    prep.manifest.journey!.members[0] = { ...prep.manifest.journey!.members[0], digest: J_DIGEST_ALT };
+    await assert.rejects(() => upload(goodReports, prep, creds, FAST, {}), /members do not match/);
+
+    // 3. Fake server returns 422 when manifest.journey disagrees with verdict.json (journeyMismatch)
+    const tamperedManifest: BundleManifest = {
+      ...prep.manifest,
+      id: bundleId('shop', 'sit', 'journey', sha(goodBody)),
+    };
+    const signed = signEvidence(tamperedManifest, {
+      algorithm: 'ed25519',
+      key: creds.privateKeyPem,
+      keyId: creds.keyId,
+    });
+    const postBody = Buffer.from(JSON.stringify(signed), 'utf8');
+    const post = await httpRequest(`${server.url}/api/v1/bundles`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...signedRequestHeaders('POST', '/api/v1/bundles', creds, new Date(), sha(postBody)),
+      },
+      body: postBody,
+    });
+    assert.equal(post.status, 201);
+    const put = await httpRequest(`${server.url}/api/v1/bundles/${tamperedManifest.id}/blobs/${sha(goodBody)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/octet-stream', 'content-length': String(goodBody.length) },
+      body: goodBody,
+    });
+    assert.equal(put.status, 204);
+    const complete = await httpRequest(`${server.url}/api/v1/bundles/${tamperedManifest.id}/complete`, {
+      method: 'POST',
+    });
+    assert.equal(complete.status, 422);
+    assert.match(complete.body, /members do not match/);
+
+    // 4. Fake server returns 422 when kind is journey without manifest.journey
+    const { journey: _omit, ...noJourneyManifest } = tamperedManifest;
+    const noJourneySigned = signEvidence(
+      { ...noJourneyManifest, id: '11111111-1111-5111-8111-111111111111' },
+      { algorithm: 'ed25519', key: creds.privateKeyPem, keyId: creds.keyId },
+    );
+    const noJourneyBody = Buffer.from(JSON.stringify(noJourneySigned), 'utf8');
+    const missingJourneyRes = await httpRequest(`${server.url}/api/v1/bundles`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...signedRequestHeaders('POST', '/api/v1/bundles', creds, new Date(), sha(noJourneyBody)),
+      },
+      body: noJourneyBody,
+    });
+    assert.equal(missingJourneyRes.status, 422);
+    assert.match(missingJourneyRes.body, /journey bundle needs journey/);
   });
 });
