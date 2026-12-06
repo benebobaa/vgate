@@ -39,7 +39,7 @@ describe('TestRail API v2 client', () => {
 
   it('fetches 2 pages of cases + sections, verifies Basic auth, maps steps_separated and refs', async () => {
     const user = 'qa-bot@shop.example';
-    const apiKey = 'tr-secret-key-987654321';
+    const apiKey = 'fake-testrail-key';
     const expectedAuth = `Basic ${Buffer.from(`${user}:${apiKey}`).toString('base64')}`;
     const seenUrls: string[] = [];
     const seenAuths: Array<string | undefined> = [];
