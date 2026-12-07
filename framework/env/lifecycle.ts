@@ -23,7 +23,7 @@ import { basename, join, relative, resolve, sep } from 'node:path';
 import { stringify } from 'yaml';
 import { kindOf } from './catalog/index.ts';
 import type { EnvironmentDecl } from './declare.ts';
-import { plan, type Plan, type PlannedDependency, type PlannedMigration } from './generate.ts';
+import { plan, writeKindFiles, type Plan, type PlannedDependency, type PlannedMigration } from './generate.ts';
 import { withoutJudgeSecrets } from '../../packages/verification/secrets.ts';
 import type { Values } from './placeholders.ts';
 
@@ -208,6 +208,7 @@ export async function envUp(options: EnvOptions): Promise<EnvState> {
     writeFileSync(composeFile, stringify(planned.compose));
     writeFileSync(join(dir, 'edge.json'), JSON.stringify(planned.edgeConfig, null, 2));
     writeFileSync(join(dir, 'Corefile'), planned.corefile);
+    writeKindFiles(dir, planned.files);
     const state: EnvState = {
       schema: 'vgate.env/1',
       service: options.service,

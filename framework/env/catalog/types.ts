@@ -22,6 +22,8 @@ export interface KindContext {
   external: Endpoint;
   /** How the app reaches the dependency inside the environment. */
   internal: Endpoint;
+  /** The run's environment directory (absolute): files from `files` are written under `<envDir>/<name>/`. */
+  envDir?: string;
 }
 
 export type HealthCheck =
@@ -54,6 +56,15 @@ export interface DependencyKind {
   pathOptions?: string[];
   /** Files mounted read-only into the container: absolute host path -> container path. */
   mounts?(ctx: KindContext): Record<string, string>;
+  /**
+   * Files vgate writes under `<envDir>/<name>/` before the environment starts (relative path -> contents), for a kind
+   * that needs generated configuration or vgate's own code inside its container. Mount them with `mounts`, from
+   * `${ctx.envDir}/${ctx.name}/<path>`: the environment directory is visible to the Docker daemon wherever the
+   * environment's other files are (a cache directory outside the project may not be). Default: none.
+   */
+  files?(ctx: KindContext): Record<string, string>;
+  /** The image's platform when it is not published for the host's (e.g. `linux/amd64`, run under emulation). */
+  platform?: string;
   health: HealthCheck;
   /** Seconds to wait for health; default 60. */
   healthTimeout?: number;

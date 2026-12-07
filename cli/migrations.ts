@@ -32,7 +32,7 @@ import { writeSignedOrPlainJson } from '../packages/verification/signing.ts';
 import { loadService, type ServiceConfig } from '../framework/config.ts';
 import { runLabels, runMigration, statePath, type EnvState } from '../framework/env/lifecycle.ts';
 import { kindOf } from '../framework/env/catalog/index.ts';
-import { plan, type Plan } from '../framework/env/generate.ts';
+import { plan, writeKindFiles, type Plan } from '../framework/env/generate.ts';
 import {
   addedMigrations,
   applyOrder,
@@ -275,6 +275,7 @@ export async function planEnvironment(
   writeFileSync(composeFile, stringify(final.compose));
   writeFileSync(join(dir, 'edge.json'), JSON.stringify(final.edgeConfig, null, 2));
   writeFileSync(join(dir, 'Corefile'), final.corefile);
+  writeKindFiles(dir, final.files);
   return { project: final.project, composeFile, planned: final, tool: tool.service };
 }
 

@@ -15,6 +15,11 @@ import { loadService, reportsDir } from '../config.ts';
 import { OpenApiContract } from '../http/openapi.ts';
 import { ofKind } from './config.ts';
 import type { StubRecord } from './stubs.ts';
+import { mqCoverage } from './ibmmq.ts';
+import type { DependencyConfig } from './config.ts';
+import { filesCoverage } from './sftp.ts';
+import { iso8583Coverage } from '../iso8583/stub.ts';
+import { soapCoverage } from '../soap/soap-stub.ts';
 
 export interface ProviderRow {
   dependency: string;
@@ -42,6 +47,27 @@ export function providerCoverage(contracts: Record<string, OpenApiContract>, rec
   );
 }
 
+/** The rows of the legacy kinds (docs/legacy.md): each kind's module knows its contract's documented answers. */
+export function legacyCoverage(deps: Record<string, DependencyConfig>, records: StubRecord[]): ProviderRow[] {
+  return Object.entries(deps).flatMap(([name, dep]) => {
+    const own = records.filter((r) => r.dependency === name);
+    switch (dep.kind) {
+      case 'soap-stub':
+        return soapCoverage(name, dep, own);
+      case 'iso8583-stub':
+        return iso8583Coverage(name, dep, own);
+      case 'ibmmq':
+        return mqCoverage(name, dep, own);
+      case 'sftp':
+        return filesCoverage(name, dep, own);
+      default:
+        return [];
+    }
+  });
+}
+
+const LEGACY_KINDS: readonly string[] = ['soap-stub', 'iso8583-stub', 'ibmmq', 'sftp'];
+
 if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.dirname, 'coverage.ts')) {
   const args = parseArgs(process.argv.slice(2), ['strict']);
   const svc = loadService(str(args.service));
@@ -51,7 +77,8 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.dirname,
   );
   const observed = resolve(reportsDir, 'observed');
   // No stubbed provider: nothing to cover, whatever the tests observed (a UI service observes no API calls at all).
-  if (!existsSync(observed) && Object.keys(stubs).length > 0)
+  const legacy = Object.values(svc.env.dependencies ?? {}).some((dep) => LEGACY_KINDS.includes(dep.kind));
+  if (!existsSync(observed) && (Object.keys(stubs).length > 0 || legacy))
     fail('No observed calls in reports/observed: run the tests first.');
   const records = (existsSync(observed) ? readdirSync(observed) : [])
     .filter((file) => file.endsWith('.stubs.ndjson'))
@@ -61,7 +88,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.dirname,
         .filter(Boolean)
         .map((line) => JSON.parse(line) as StubRecord),
     );
-  const rows = providerCoverage(contracts, records);
+  const rows = [...providerCoverage(contracts, records), ...legacyCoverage(svc.env.dependencies ?? {}, records)];
   const gaps = rows.filter((row) => !row.stubbed);
   mkdirSync(resolve(reportsDir, 'coverage'), { recursive: true });
   writeFileSync(

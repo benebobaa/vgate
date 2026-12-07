@@ -33,6 +33,7 @@ import {
   type Outbound,
 } from '../env/lifecycle.ts';
 import type { Values } from '../env/placeholders.ts';
+import { writeKindFiles } from '../env/generate.ts';
 import { frameworkFetch } from '../http/write-guard.ts';
 import type { JourneyConfig } from './config.ts';
 import {
@@ -289,6 +290,7 @@ export async function journeyUp(options: JourneyEnvOptions): Promise<JourneyEnvS
     writeFileSync(composeFile, stringify(planned.compose));
     writeFileSync(join(dir, 'edge.json'), JSON.stringify(planned.edgeConfig, null, 2));
     writeFileSync(join(dir, 'Corefile'), planned.corefile);
+    writeKindFiles(dir, planned.files);
 
     const membersState: Record<string, JourneyMemberState> = Object.fromEntries(
       Object.entries(planned.members).map(([name, m]) => [

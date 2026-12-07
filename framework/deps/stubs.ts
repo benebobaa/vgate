@@ -38,7 +38,8 @@ export interface RecordedCall {
 export interface StubRecord {
   dependency: string;
   operation: string;
-  status: number;
+  /** An HTTP status; the legacy kinds record a word instead (`fault:UnknownCustomer`, an ISO 8583 response code). */
+  status: number | string;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>

@@ -10,6 +10,8 @@
  *     edge: Toxiproxy, the only container with published ports, on 127.0.0.1 and ports chosen per run
  *   tests on the host ──► 127.0.0.1:<port> ──► edge ──► app or dependency
  */
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type { DependencyKind, Endpoint, KindContext } from './catalog/index.ts';
 import { kindOf } from './catalog/index.ts';
 import type { AppDecl, DependencyDecl, EnvironmentDecl } from './declare.ts';
@@ -130,6 +132,8 @@ export interface MultiPlan {
   compose: Record<string, unknown>;
   edgeConfig: Array<{ name: string; listen: string; upstream: string; enabled: boolean }>;
   corefile: string;
+  /** Files the catalog's kinds asked for: path relative to the environment directory -> contents. */
+  files: Record<string, string>;
   published: Array<{ key: string; hostPort: number; edgePort: number; upstream: string }>;
   edgeApi: string;
   apps: PlannedApp[];
@@ -144,6 +148,8 @@ export interface Plan {
   compose: Record<string, unknown>;
   edgeConfig: Array<{ name: string; listen: string; upstream: string; enabled: boolean }>;
   corefile: string;
+  /** Files the catalog's kinds asked for: path relative to the environment directory -> contents. */
+  files: Record<string, string>;
   /** host port -> what it reaches; every port the run publishes. */
   published: Array<{ key: string; hostPort: number; edgePort: number; upstream: string }>;
   /** Values for placeholders from the tests' side (service.yaml's environments block). */
@@ -247,6 +253,7 @@ export function planEnvironment(input: MultiPlanInput): MultiPlan {
   const dependencies: PlannedDependency[] = [];
   const units = new Map<string, PlannedUnit>();
   const services: Record<string, Record<string, unknown>> = {};
+  const files: Record<string, string> = {};
   const labelled = input.labels && Object.keys(input.labels).length > 0 ? { labels: input.labels } : {};
 
   for (const unit of input.dependencies) {
@@ -278,7 +285,18 @@ export function planEnvironment(input: MultiPlanInput): MultiPlan {
       });
       internalEndpoint = { host: 'edge', ports: { ...kind.ports, [first]: edgePort } };
     }
-    const ctx: KindContext = { name, options: dep.options, external: externalEndpoint, internal: internalEndpoint };
+    const ctx: KindContext = {
+      name,
+      options: dep.options,
+      external: externalEndpoint,
+      internal: internalEndpoint,
+      envDir: input.envDir,
+    };
+    for (const [rel, contents] of Object.entries(kind.files?.(ctx) ?? {})) {
+      if (rel.startsWith('/') || rel.split('/').includes('..'))
+        throw new Error(`catalog kind ${kind.kind}: file ${rel} must be a relative path inside its own directory`);
+      files[`${name}/${rel}`] = contents;
+    }
     const internalExports = kind.exports(internalEndpoint, ctx);
     const externalExports = { ...kind.exports(externalEndpoint, ctx), ...(dep.faults ? { proxy: faultProxy } : {}) };
     const plannedDep: PlannedDependency = { name, kind, ctx, hostPorts };
@@ -288,6 +306,7 @@ export function planEnvironment(input: MultiPlanInput): MultiPlan {
     const mounts = kind.mounts?.(ctx) ?? {};
     services[name] = {
       image: dep.image ?? kind.defaultImage,
+      ...(kind.platform ? { platform: kind.platform } : {}),
       ...(kind.environment ? { environment: kind.environment(ctx) } : {}),
       ...(kind.command ? { command: kind.command(ctx) } : {}),
       ...(Object.keys(mounts).length > 0
@@ -418,6 +437,7 @@ export function planEnvironment(input: MultiPlanInput): MultiPlan {
     }),
     edgeConfig,
     corefile: COREFILE,
+    files,
     published,
     edgeApi,
     apps,
@@ -475,6 +495,7 @@ export function plan(input: PlanInput): Plan {
     compose: multi.compose,
     edgeConfig: multi.edgeConfig,
     corefile: multi.corefile,
+    files: multi.files,
     published: multi.published,
     external: app.external,
     appEnv: app.appEnv,
@@ -485,4 +506,13 @@ export function plan(input: PlanInput): Plan {
     sealed: multi.sealed,
     migrations: multi.migrations,
   };
+}
+
+/** Writes the files the catalog's kinds asked for into the environment directory, before `docker compose up`. */
+export function writeKindFiles(envDir: string, files: Record<string, string>): void {
+  for (const [rel, contents] of Object.entries(files)) {
+    const path = join(envDir, rel);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, contents);
+  }
 }

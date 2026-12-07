@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:c="urn:example:common"
+  targetNamespace="urn:example:transfer" xmlns="urn:example:transfer" elementFormDefault="qualified">
+  <xs:import namespace="urn:example:common" schemaLocation="common/amount.xsd"/>
+  <xs:element name="Transfer">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="id" type="xs:string"/>
+        <xs:element name="amount" type="c:Amount"/>
+      </xs:sequence>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>
