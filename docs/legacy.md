@@ -273,34 +273,70 @@ as for HTTP providers.
 
 ## Drift and record
 
-`sandbox:` on a dependency (today only `http-stub`, docs/learning-loop.md) works on the new kinds:
+`sandbox:` on a dependency (before M6 only `http-stub`, docs/learning-loop.md) works on the new kinds:
 
-| Kind           | `sandbox:`                                          | What drift checks                                    |
-| -------------- | --------------------------------------------------- | ---------------------------------------------------- |
-| `soap-stub`    | `url`, `headers`, `requests: [{ operation, body }]` | every answer or fault against the WSDL and its XSDs  |
-| `iso8583-stub` | `host`, `port`, `messages: [{ mti, fields }]`       | every answer against the specification               |
-| `sftp`         | `url`, `folder`, `files: <glob>`                    | the newest matching file against the folder's format |
+| Kind           | `sandbox:`                                                                                         | What drift checks                                              |
+| -------------- | -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `soap-stub`    | `url`, `headers?`, `redact?`, `requests: [{ name?, operation, body, fault? }]`                     | every answer or documented fault against the WSDL and its XSDs |
+| `iso8583-stub` | `host`, `port`, `timeoutMs?`, `redact?`, `messages: [{ name?, mti, fields, pad?, responseCode? }]` | every answer against the specification                         |
+| `sftp`         | `name?`, `url`, `hostKey`, `folder`, `files: <glob>`, `redact?`                                    | the newest matching file against the folder's format           |
 
-`vgate record --env <env> --service <svc> --dependency <dep>` sends the same sandbox requests, holds each answer to
-the contract like drift, and writes it to `deps/recordings/<dep>/<name>.json` (an exchange, after redaction). A
-recording is example data, never a contract: `stub({ …, recording: 'charge-ok' })` (on `stubs`, `soap` and `iso8583`) answers with the recorded body,
-checked against the **current** contract when the stub is created, so a stale recording fails the test that uses it
-instead of lying. An answer the contract does not document is not saved; it is listed in
-`reports/record/<dep>.md` as a proposed contract change for a human.
+- **SOAP:** a response or a fault must carry its SOAP version's media type (`text/xml` for 1.1,
+  `application/soap+xml` for 1.2); a fault its HTTP status (500; 400 for a 1.2 `Sender` fault); a documented fault
+  exactly its documented detail element; a response no undocumented SOAP header. A fault the request did not name
+  (`fault:`) is **refused** (not compared, exit 3), never a pass.
+- **ISO 8583:** an answer whose response code refuses the request (`30`, `90`, `91`, `92`, `94`, `96` and their 1993 forms) is refused
+  unless the message names that code (`responseCode:`).
+- **SFTP:** `hostKey` is required even on loopback (without it: a usage error, exit 2); a folder with no matching
+  file is refused.
+- Exit codes as for HTTP drift: 0 every answer matches, 1 drift, 3 something was not compared.
 
-Redaction runs before anything is written: authentication headers (`Authorization`, `Cookie`, `Set-Cookie`, any
-header named in `sandbox.headers`) are always dropped; ISO 8583 `sensitive` fields are masked; `redact:` on the
-sandbox names more fields (JSONPath, local-name path or field number); and a recording that still contains a value
-of a sandbox secret, or a string shaped like a known credential, is refused.
+`vgate record --env <env> --service <svc> --dependency <dep>` sends the same sandbox requests (each must have a
+`name`, `[a-z0-9][a-z0-9-]{0,62}`, unique per dependency), holds each answer to the contract like drift, and writes
+it to `deps/recordings/<dep>/<name>.json` (`schema: vgate.recording/1`: the request and the answer, after
+redaction). A recording is example data, never a contract: `stub({ …, recording: 'charge-ok' })` (on `stubs`,
+`soap` and `iso8583`) answers with the recorded answer, checked against the **current** contract when the stub is
+created, so a stale recording fails the test that uses it instead of lying; giving a body, status, fault or answer
+together with `recording` is refused, and ISO 8583 echo fields still come from the live request. An answer the
+contract does not document is not saved; it is listed in `reports/record/<dep>.md` as a proposed contract change
+for a human (exit 1). If any recording of a dependency fails, none of that dependency's recordings is written.
+
+Redaction runs before anything is written:
+
+- Authentication headers (`Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`, any header named in
+  `sandbox.headers`) are always dropped; only `content-type` is kept from an HTTP answer's headers.
+- ISO 8583 `sensitive` fields are replaced by values that still validate: a PAN keeps its first 6 and last 4
+  digits with zeros between (made Luhn-invalid), any other sensitive field becomes a same-length value of its type.
+- `redact:` on the sandbox names more fields (JSONPath, local-name path, field number, CSV column or fixed-width
+  field), replaced by a value of the same length and character set.
+- The redacted recording is checked against the contract again, then scanned: a recording that still contains a
+  sandbox secret (also JSON- or XML-escaped, percent-encoded or base64), a known credential shape (AWS, GitHub,
+  Slack, a PEM private key, a JWT) or a Luhn-valid card number is refused.
+
+Every line drift and record print or write (stdout, `reports/drift.json`, `reports/record/<dep>.md`) is masked the
+same way: sandbox secrets, credential shapes and card numbers (`first 6 + *** + last 4`), including values a
+validator quotes in its message.
 
 ## Guard: `provider-contract-changed`
 
-Any change to a file a service's dependencies name as a provider's contract — an OpenAPI file of an `http-stub`, a
-Kafka topic or MQ queue schema, a WSDL and the XSDs it imports, an ISO 8583 specification, a file format — needs a
-human. Unlike the service's own contract, a provider's copy cannot be judged additive: a provider "adding" a status
-or a response code is exactly what makes a new stub legal. This also closes a gap older than M6: vendored HTTP
-provider contracts and Kafka schemas were not guarded. Recordings are example data and judged `auto` (listed as
-info); a stub that uses one is still checked against the contract.
+Any change to a file a service's dependencies name as a provider's contract needs a human: an OpenAPI file of an
+`http-stub`, a Kafka topic or MQ queue schema (with an XSD's imports), a WSDL and every file it pulls in
+(`wsdl:import`, `xs:import`/`include`/`redefine`, recursively), an ISO 8583 specification on the test side **and**
+the simulator's own `spec` in `environment.dependencies`, a file format and its XML schema. Unlike the service's own
+contract, a provider's copy cannot be judged additive: a provider "adding" a status or a response code is exactly
+what makes a new stub legal. This also closes a gap older than M6: vendored HTTP provider contracts and Kafka
+schemas were not guarded.
+
+- A contract added, removed or changed (bytes, line endings normalised) is a finding per file; a dependency whose
+  contract path changed is a finding even when the new file is byte-identical.
+- A file the base or head cannot read or parse, a URL import, an import that leaves its folder, and a service.yaml
+  that fails to parse are findings, never skipped.
+- A simulator and an `iso8583-stub` that point at each other (`{<sim>.adminUrl}`) but read different
+  specifications is a finding.
+- A provider contract outside the service's own directory is a finding: CI runs the guard per affected service, so
+  a shared contract would escape it. Vendor it under the service.
+- Recordings (`deps/recordings/**`) are example data, listed as info; a stub that uses one is still checked against
+  the contract.
 
 ## Reference: `example-remit`
 
