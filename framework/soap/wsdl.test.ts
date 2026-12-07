@@ -519,6 +519,7 @@ describe('WsdlContract.load: fail-closed validation and edge cases', () => {
       service: 'ScreeningService',
       port: 'ScreeningSoap12Port',
       proxy: undefined,
+      recordings: '/svc/deps/recordings/kyc',
     });
     assert.throws(
       () =>

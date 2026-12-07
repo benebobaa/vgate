@@ -22,6 +22,8 @@ export interface HttpStubDependency {
   contract: string;
   /** The toxiproxy proxy between the service and the stub, for latency and outage faults. */
   proxy?: string;
+  /** Absolute directory holding recorded sandbox answers (`<serviceDir>/deps/recordings/<dependency>`). */
+  recordings?: string;
 }
 
 export interface KafkaDependency {
@@ -89,6 +91,7 @@ export function parseDependencies(
           adminUrl: text(value, 'adminUrl', at).replace(/\/$/, ''),
           contract: resolve(dir, text(value, 'contract', at)),
           proxy: typeof value.proxy === 'string' && value.proxy !== '' ? value.proxy : undefined,
+          recordings: resolve(dir, 'deps/recordings', name),
         };
         break;
       case 'kafka': {
@@ -115,7 +118,7 @@ export function parseDependencies(
       default: {
         // The catalog's kinds (framework/deps/catalog-config.ts) and the legacy ones (SOAP, ISO 8583, IBM MQ, SFTP:
         // framework/deps/legacy-config.ts, docs/legacy.md).
-        const extra = parseCatalogDependency(kind, value, at) ?? parseLegacyDependency(kind, value, at, dir);
+        const extra = parseCatalogDependency(kind, value, at) ?? parseLegacyDependency(kind, value, at, dir, name);
         if (extra) {
           out[name] = extra;
           break;

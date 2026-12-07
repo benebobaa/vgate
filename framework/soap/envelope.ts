@@ -44,6 +44,8 @@ export interface ParsedSoapFault {
   reason: string;
   detail?: Element;
   detailXml?: string;
+  /** Every element child of `<detail>` / `<soap:Detail>`, in document order (empty when detail is absent or empty). */
+  detailElements: Element[];
 }
 
 export type ParsedSoapEnvelope =
@@ -212,6 +214,7 @@ function parseFaultElement(version: SoapVersion, faultEl: Element): ParsedSoapFa
       reason: textOf(reasonEl),
       detail,
       detailXml: detail ? extractStandaloneElement(detail) : undefined,
+      detailElements: detailChildren,
     };
   }
 
@@ -230,6 +233,7 @@ function parseFaultElement(version: SoapVersion, faultEl: Element): ParsedSoapFa
     reason: textOf(textEl),
     detail,
     detailXml: detail ? extractStandaloneElement(detail) : undefined,
+    detailElements: detailChildren,
   };
 }
 

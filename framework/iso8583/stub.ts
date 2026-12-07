@@ -5,20 +5,34 @@
  */
 import type { ProviderRow } from '../deps/coverage.ts';
 import type { Iso8583StubDependency } from '../deps/legacy-config.ts';
+import { loadRecording } from '../deps/recordings.ts';
 import { StubViolation, type StubRecord } from '../deps/stubs.ts';
 import { frameworkFetch } from '../http/write-guard.ts';
 import type { JournalEntry, JournalError } from '../sim/server.ts';
 import {
+  allowedFieldsFor,
   iso8583StubViolations,
   mask,
   padFixedNumericFields,
   requestViolations,
   type Iso8583StubRequest,
 } from './rules.ts';
-import { FIELD_KEY_PATTERN, type Iso8583Message, type Iso8583Spec } from './spec.ts';
+import { FIELD_KEY_PATTERN, validateFieldValue, type Iso8583Message, type Iso8583Spec } from './spec.ts';
 import { loadSpec } from './spec-yaml.ts';
 
 export { iso8583StubViolations, StubViolation, type Iso8583StubRequest };
+
+export interface Iso8583RecordingStubRequest {
+  mti: string;
+  match: Record<number, string>;
+  /** Name of a recorded ISO 8583 sandbox exchange in `<service>/deps/recordings/<dep>/<name>.json`. */
+  recording: string;
+  delayMs?: number;
+  answer?: never;
+  noAnswer?: never;
+}
+
+export type Iso8583StubInput = Iso8583StubRequest | Iso8583RecordingStubRequest;
 
 export interface Iso8583CallsFilter {
   mti?: string;
@@ -105,23 +119,80 @@ export class Iso8583Stub {
    * Registers a stub on the simulator; refuses anything the host specification does not document.
    * Shorter fixed-length `n` values in `answer.fields` are explicitly left-padded with zeros before validation and
    * POST (matching `encode(..., { pad: true })`); nothing else is ever padded.
+   * When `recording` is given, answers with the recorded fields (echo fields still come from the live request) and
+   * validates them against the current specification.
    */
-  async stub(stubSpec: Iso8583StubRequest): Promise<Iso8583StubHandle> {
-    const normalized: Iso8583StubRequest =
-      isRecord(stubSpec.answer) && isRecord(stubSpec.answer.fields)
-        ? {
-            ...stubSpec,
-            answer: {
-              ...stubSpec.answer,
-              fields: padFixedNumericFields(this.spec, stubSpec.answer.fields),
-            },
-          }
-        : stubSpec;
+  async stub(stubSpec: Iso8583StubInput): Promise<Iso8583StubHandle> {
+    let normalized: Iso8583StubRequest;
+    let recordingName: string | undefined;
+    const extraViolations: string[] = [];
 
-    const violations = iso8583StubViolations(this.spec, normalized);
+    if ('recording' in stubSpec && stubSpec.recording !== undefined) {
+      const raw = stubSpec as { answer?: unknown; noAnswer?: unknown };
+      if (raw.answer !== undefined || raw.noAnswer !== undefined) {
+        throw new Error(
+          `Stub of ${this.name} ${stubSpec.mti}: cannot specify answer or noAnswer together with recording "${stubSpec.recording}"`,
+        );
+      }
+      recordingName = stubSpec.recording;
+      const recorded = loadRecording(this.dependency.recordings, this.name, 'iso8583-stub', recordingName);
+      if (recorded.request.mti !== stubSpec.mti) {
+        throw new StubViolation(
+          `Recording "${recordingName}" for ${this.name} is for MTI ${recorded.request.mti}, not ${stubSpec.mti}; re-record with \`vgate record\``,
+        );
+      }
+      const reqDef = this.spec.messages[stubSpec.mti];
+      if (reqDef?.answer !== undefined && recorded.answer.mti !== reqDef.answer) {
+        extraViolations.push(
+          `recorded answer MTI "${recorded.answer.mti}" does not match expected answer MTI "${reqDef.answer}"`,
+        );
+      }
+      const echoSet = new Set(this.spec.echo);
+      const ansAllowed = reqDef?.answer ? allowedFieldsFor(this.spec, reqDef.answer) : new Set<number>();
+      const fields: Record<number, string> = {};
+      for (const [key, value] of Object.entries(recorded.answer.fields)) {
+        if (!FIELD_KEY_PATTERN.test(key)) {
+          (fields as Record<string, unknown>)[key] = value;
+          continue;
+        }
+        const num = Number(key);
+        if (echoSet.has(num) && ansAllowed.has(num)) {
+          // Validate the recorded echo field against the current spec, then omit it so the simulator echoes the live request.
+          const def = this.spec.fields[num];
+          if (def) {
+            const err = validateFieldValue(num, def, value, { pad: false });
+            if (err) extraViolations.push(err);
+          }
+          continue;
+        }
+        fields[num] = value;
+      }
+      normalized = {
+        mti: stubSpec.mti,
+        match: stubSpec.match,
+        answer: { fields },
+        ...(stubSpec.delayMs !== undefined ? { delayMs: stubSpec.delayMs } : {}),
+      };
+    } else {
+      normalized =
+        isRecord(stubSpec.answer) && isRecord(stubSpec.answer.fields)
+          ? {
+              ...stubSpec,
+              answer: {
+                ...stubSpec.answer,
+                fields: padFixedNumericFields(this.spec, stubSpec.answer.fields),
+              },
+            }
+          : stubSpec;
+    }
+
+    const violations = [...extraViolations, ...iso8583StubViolations(this.spec, normalized)];
     if (violations.length > 0) {
       throw new StubViolation(
-        `Stub of ${this.name} ${normalized.mti} refused: the host specification (${this.dependency.spec}) does not allow it:\n  ${violations.join('\n  ')}`,
+        recordingName !== undefined
+          ? `Recording "${recordingName}" for ${this.name} ${normalized.mti} no longer matches the host specification ` +
+              `(${this.dependency.spec}); re-record with \`vgate record\`:\n  ${violations.join('\n  ')}`
+          : `Stub of ${this.name} ${normalized.mti} refused: the host specification (${this.dependency.spec}) does not allow it:\n  ${violations.join('\n  ')}`,
       );
     }
 
