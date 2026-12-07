@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Invented pacs.008-shaped credit transfer schema for vgate IBM MQ self-tests (fictional clearing house). -->
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           targetNamespace="urn:vgate:example:clearing:credit-transfer:v1"
+           xmlns:tns="urn:vgate:example:clearing:credit-transfer:v1"
+           elementFormDefault="qualified">
+
+  <xs:element name="Document" type="tns:DocumentType"/>
+
+  <xs:complexType name="DocumentType">
+    <xs:sequence>
+      <xs:element name="CreditTransfer" type="tns:CreditTransferType"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="CreditTransferType">
+    <xs:sequence>
+      <xs:element name="GrpHdr" type="tns:GroupHeaderType"/>
+      <xs:element name="TxInf" type="tns:TransactionInfoType"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="GroupHeaderType">
+    <xs:sequence>
+      <xs:element name="MsgId" type="tns:IdType"/>
+      <xs:element name="CreDtTm" type="xs:dateTime"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="TransactionInfoType">
+    <xs:sequence>
+      <xs:element name="EndToEndId" type="tns:IdType"/>
+      <xs:element name="IntrBkSttlmAmt" type="tns:AmountType"/>
+      <xs:element name="DbtrNm" type="tns:NameType"/>
+      <xs:element name="CdtrNm" type="tns:NameType"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="AmountType">
+    <xs:simpleContent>
+      <xs:extension base="xs:decimal">
+        <xs:attribute name="Ccy" use="required">
+          <xs:simpleType>
+            <xs:restriction base="xs:string">
+              <xs:pattern value="[A-Z]{3}"/>
+            </xs:restriction>
+          </xs:simpleType>
+        </xs:attribute>
+      </xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+
+  <xs:simpleType name="IdType">
+    <xs:restriction base="xs:string">
+      <xs:minLength value="1"/>
+      <xs:maxLength value="35"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="NameType">
+    <xs:restriction base="xs:string">
+      <xs:minLength value="1"/>
+      <xs:maxLength value="70"/>
+    </xs:restriction>
+  </xs:simpleType>
+</xs:schema>

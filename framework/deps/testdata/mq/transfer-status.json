@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Fictional clearing transfer status report",
+  "type": "object",
+  "required": ["transferId", "status", "amountMinor", "currency"],
+  "properties": {
+    "transferId": { "type": "string", "minLength": 1 },
+    "status": { "type": "string", "enum": ["SETTLED", "REJECTED"] },
+    "amountMinor": { "type": "integer", "minimum": 1 },
+    "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+    "reason": { "type": "string", "minLength": 1 }
+  }
+}
