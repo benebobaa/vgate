@@ -105,6 +105,26 @@ jobs:
 
   # Mobile services gate on real devices: an Android emulator needs KVM (Linux), an iOS simulator needs macOS, so
   # example-mobile is gated in one job per platform (docs/mobile.md "CI"). Each uploads its own reports artifact.
+  # M6's legacy kinds against their real images: WireMock for SOAP, the ISO 8583 simulator in its pinned Node image,
+  # IBM MQ and OpenSSH (docs/legacy.md). IBM's developer licence is accepted here by the operator's decision of
+  # 2026-12-07 for vgate's own CI; vgate never accepts it for a user.
+  legacy-containers:
+    name: legacy kinds in real containers
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable pnpm && pnpm install --frozen-lockfile
+      - env:
+          VGATE_DOCKER_TESTS: '1'
+          VGATE_IBMMQ_ACCEPT_LICENSE: '1'
+        run: >-
+          pnpm exec tsx --test framework/soap/soap-stub.test.ts framework/sim/sim.test.ts framework/deps/ibmmq.test.ts
+          framework/deps/sftp-docker.test.ts
+
   gate-mobile-android:
     name: gate example-mobile (android)
     runs-on: ubuntu-latest
