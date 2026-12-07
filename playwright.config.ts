@@ -1,19 +1,26 @@
 import { defineConfig } from '@playwright/test';
 import { join } from 'node:path';
 import { loadService, reportsDir } from './framework/config.ts';
+import { project } from './framework/project.ts';
 
 // The runtime's config, for any project: the tests are the project's (VGATE_PROJECT), the evidence goes to the
 // project's reports directory, and everything else (global setup, retries, reporters) is the judge's.
-const svc = loadService();
+const journey = process.env.JOURNEY;
+const testEnv = process.env.TEST_ENV ?? 'local';
+const listSealed = process.env.VGATE_LIST_SEALED === '1';
+const svc = journey ? undefined : loadService();
 // `task test` runs the api and faults suites as separate invocations; each keeps its own HTML and JUnit report.
-const suite = process.env.PW_SUITE ?? 'all';
+const suite = process.env.PW_SUITE ?? (journey ? 'journey' : 'all');
 
 export default defineConfig({
-  testDir: `${svc.dir}/tests`,
+  testDir: journey ? join(project.servicesDir, journey, 'tests') : `${svc!.dir}/tests`,
   // One output directory per suite: Playwright empties its outputDir when a run starts, so the faults invocation would
   // otherwise delete the api suite's screenshots, videos and traces (the evidence `vgate push` sends).
   outputDir: join(reportsDir, 'test-results', suite),
-  globalSetup: './framework/global-setup.ts',
+  ...(journey ? {} : { globalSetup: './framework/global-setup.ts' }),
+  // On a shared environment, @sealed journey tests are never run; VGATE_LIST_SEALED=1 lifts the filter for `--list`.
+  // Case-insensitive so it matches Playwright CLI's `--grep @sealed` identically.
+  ...(journey && testEnv !== 'local' && !listSealed ? { grepInvert: /@sealed/i } : {}),
   // A gate that retries hides flakiness; a focused test hides everything else.
   retries: 0,
   forbidOnly: true,
@@ -38,18 +45,22 @@ export default defineConfig({
       'allure-playwright',
       {
         resultsDir: join(reportsDir, 'allure-results'),
-        environmentInfo: { service: svc.name, environment: svc.env.name, baseUrl: svc.env.baseUrl },
+        environmentInfo: journey
+          ? { journey, environment: testEnv }
+          : { service: svc!.name, environment: svc!.env.name, baseUrl: svc!.env.baseUrl },
       },
     ],
   ],
   // A screenshot of every browser test, passed or failed: it is the evidence a stakeholder looks at (vgate push sends it
   // to the dashboard), instead of screenshots someone takes by hand. API tests have no page and take none.
   use: { trace: 'retain-on-failure', screenshot: 'on' },
-  projects: [
-    { name: 'api', testIgnore: '**/faults/**' },
-    // Dependency faults pause shared containers, so they must never run beside other tests. A plain
-    // `playwright test` orders them after `api` (and skips them when `api` fails); `task test` runs them as a
-    // separate invocation with --no-deps, so a failing api suite never hides a fault result.
-    { name: 'faults', testMatch: '**/faults/**/*.spec.ts', dependencies: ['api'], fullyParallel: false },
-  ],
+  projects: journey
+    ? [{ name: 'journey' }]
+    : [
+        { name: 'api', testIgnore: '**/faults/**' },
+        // Dependency faults pause shared containers, so they must never run beside other tests. A plain
+        // `playwright test` orders them after `api` (and skips them when `api` fails); `task test` runs them as a
+        // separate invocation with --no-deps, so a failing api suite never hides a fault result.
+        { name: 'faults', testMatch: '**/faults/**/*.spec.ts', dependencies: ['api'], fullyParallel: false },
+      ],
 });

@@ -31,6 +31,7 @@ import { useI18n } from '../../i18n/index.tsx';
 import { shortSha } from '../../lib/format.ts';
 import { normalizeState, shortDigest, signOffAccess } from '../../lib/stages.ts';
 import { ReleaseCriteriaSection } from '../criteria/ReleaseCriteria.tsx';
+import { ReleaseJourneysSection } from '../journeys/ReleaseJourneys.tsx';
 import { ActorName, LadderStrip, StageStateBadge } from './parts.tsx';
 
 type Decision = 'approve' | 'reject';
@@ -481,6 +482,7 @@ export function ReleaseDetail() {
         ))}
       </div>
       <ReleaseCriteriaSection key={data.version} slug={slug} version={data.version} />
+      <ReleaseJourneysSection key={`journeys-${data.version}`} slug={slug} version={data.version} release={data} />
       <ConfirmDialog
         open={promoting !== null}
         onClose={closePromote}

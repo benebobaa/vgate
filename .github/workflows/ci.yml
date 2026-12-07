@@ -40,9 +40,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # example needs nothing; example-orders and example-migrations start sealed environments in Docker; example-web
-        # drives a real browser (doctor --fix installs Chromium).
-        service: [example, example-orders, example-migrations, example-web]
+        # example needs nothing; example-orders, example-payments, example-ledger and example-migrations start sealed
+        # environments in Docker; example-web drives a real browser (doctor --fix installs Chromium).
+        service: [example, example-orders, example-payments, example-ledger, example-migrations, example-web]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -66,6 +66,40 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: reports-${{ matrix.service }}
+          path: reports/
+          retention-days: 14
+
+  # The cross-service journey: example-orders, example-payments and example-ledger started together in one sealed
+  # environment, wired to each other (docs/journeys.md). The seeded bugs it must catch are proven by
+  # services/example-checkout/prove-bugs.sh (several gate runs: not part of CI).
+  journey:
+    name: journey (example-checkout)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable pnpm && pnpm install --frozen-lockfile
+      - name: uv (Schemathesis runs through uvx)
+        run: pipx install uv
+      - run: pnpm vgate doctor --service example-orders --fix
+      - run: pnpm vgate doctor --service example-payments --fix
+      - run: pnpm vgate doctor --service example-ledger --fix
+      - run: pnpm vgate gate --journey example-checkout
+      - name: Verdict
+        if: always()
+        run: |
+          if [ -f reports/verdict.json ]; then
+            jq -r '"**\(.service)** (journey): \(.verdict) - \(.tests.total) tests, \(.tests.failed) failed"' reports/verdict.json >>"$GITHUB_STEP_SUMMARY"
+          fi
+      - if: always()
+        run: pnpm vgate down --journey example-checkout
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reports-example-checkout
           path: reports/
           retention-days: 14
 

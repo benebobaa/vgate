@@ -1,0 +1,228 @@
+diff --git a/services/example-payments/openapi.yaml b/services/example-payments/openapi.yaml
+--- a/services/example-payments/openapi.yaml
++++ b/services/example-payments/openapi.yaml
+@@ -135,27 +135,27 @@
+     ChargeRequest:
+       type: object
+       additionalProperties: false
+-      required: [amount, currency, customer, reference]
++      required: [amountCents, currency, customer, reference]
+       properties:
+-        amount: { type: integer, minimum: 1 }
++        amountCents: { type: integer, minimum: 1, description: Amount in cents }
+         currency: { type: string, enum: [IDR, USD] }
+         customer: { type: string, minLength: 1 }
+         reference: { type: string, minLength: 1, description: The caller's idempotency reference }
+     Charge:
+       type: object
+-      required: [id, status, amount, currency]
++      required: [id, status, amountCents, currency]
+       properties:
+         id: { type: string, pattern: '^ch_[A-Za-z0-9._-]+$' }
+         status: { type: string, enum: [succeeded] }
+-        amount: { type: integer }
++        amountCents: { type: integer }
+         currency: { type: string, enum: [IDR, USD] }
+     ChargeDetail:
+       type: object
+-      required: [id, status, amount, currency, customer, reference, acquirerRef, capturedAt]
++      required: [id, status, amountCents, currency, customer, reference, acquirerRef, capturedAt]
+       properties:
+         id: { type: string, pattern: '^ch_[A-Za-z0-9._-]+$' }
+         status: { type: string, enum: [succeeded] }
+-        amount: { type: integer, minimum: 1 }
++        amountCents: { type: integer, minimum: 1 }
+         currency: { type: string, enum: [IDR, USD] }
+         customer: { type: string, minLength: 1 }
+         reference: { type: string, minLength: 1 }
+diff --git a/services/example-payments/app/server.ts b/services/example-payments/app/server.ts
+--- a/services/example-payments/app/server.ts
++++ b/services/example-payments/app/server.ts
+@@ -30,7 +30,7 @@
+ type DeclineCode = 'card_declined' | 'insufficient_funds' | 'expired_card';
+ 
+ interface ChargeInput {
+-  amount: number;
++  amountCents: number;
+   currency: Currency;
+   customer: string;
+   reference: string;
+@@ -50,7 +50,7 @@
+ interface Charge {
+   id: string;
+   status: 'succeeded';
+-  amount: number;
++  amountCents: number;
+   currency: Currency;
+ }
+ 
+@@ -97,23 +97,25 @@
+   if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
+     throw new Reject(400, 'invalid_request', 'the body must be an object');
+   const input = raw as Record<string, unknown>;
+-  const unknown = Object.keys(input).filter((key) => !['amount', 'currency', 'customer', 'reference'].includes(key));
++  const unknown = Object.keys(input).filter(
++    (key) => !['amountCents', 'currency', 'customer', 'reference'].includes(key),
++  );
+   if (unknown.length > 0) throw new Reject(400, 'invalid_request', `unknown field ${unknown[0]}`);
+-  const { amount, currency, customer, reference } = input;
+-  if (typeof amount !== 'number' || !Number.isInteger(amount) || amount < 1)
+-    throw new Reject(400, 'invalid_request', 'amount must be an integer >= 1');
++  const { amountCents, currency, customer, reference } = input;
++  if (typeof amountCents !== 'number' || !Number.isInteger(amountCents) || amountCents < 1)
++    throw new Reject(400, 'invalid_request', 'amountCents must be an integer >= 1');
+   if (currency !== 'IDR' && currency !== 'USD') throw new Reject(400, 'invalid_request', 'currency must be IDR or USD');
+   if (typeof customer !== 'string' || customer.length < 1)
+     throw new Reject(400, 'invalid_request', 'customer must be a non-empty string');
+   if (typeof reference !== 'string' || reference.length < 1)
+     throw new Reject(400, 'invalid_request', 'reference must be a non-empty string');
+-  return { amount, currency, customer, reference };
++  return { amountCents, currency, customer, reference };
+ }
+ 
+ const toCharge = (row: PaymentRow): Charge => ({
+   id: row.id,
+   status: 'succeeded',
+-  amount: Number(row.amount),
++  amountCents: Number(row.amount),
+   currency: row.currency,
+ });
+ 
+@@ -126,7 +128,9 @@
+ });
+ 
+ function matchesInput(row: PaymentRow, input: ChargeInput): boolean {
+-  return Number(row.amount) === input.amount && row.currency === input.currency && row.customer_id === input.customer;
++  return (
++    Number(row.amount) === input.amountCents && row.currency === input.currency && row.customer_id === input.customer
++  );
+ }
+ 
+ async function captureAtAcquirer(input: ChargeInput): Promise<{ acquirerRef: string }> {
+@@ -136,7 +140,7 @@
+       method: 'POST',
+       headers: { 'Content-Type': 'application/json' },
+       body: JSON.stringify({
+-        amount: input.amount,
++        amount: input.amountCents,
+         currency: input.currency,
+         customer: input.customer,
+         reference: input.reference,
+@@ -186,7 +190,7 @@
+     const inserted = await db.query<PaymentRow>(
+       `INSERT INTO payments (id, reference, customer_id, amount, currency, status, acquirer_ref)
+        VALUES ($1, $2, $3, $4, $5, 'succeeded', $6) RETURNING *`,
+-      [chargeId, input.reference, input.customer, input.amount, input.currency, acquirerRef],
++      [chargeId, input.reference, input.customer, input.amountCents, input.currency, acquirerRef],
+     );
+     row = inserted.rows[0];
+   } catch (error) {
+diff --git a/services/example-payments/support/fixtures.ts b/services/example-payments/support/fixtures.ts
+--- a/services/example-payments/support/fixtures.ts
++++ b/services/example-payments/support/fixtures.ts
+@@ -19,9 +19,9 @@
+   capturedAt: string;
+ }
+ 
+-export function newCharge(unique: (prefix: string) => string, amount = 125_000): ChargeRequest {
++export function newCharge(unique: (prefix: string) => string, amountCents = 12_500_000): ChargeRequest {
+   return {
+-    amount,
++    amountCents,
+     currency: 'IDR',
+     customer: unique('cus'),
+     reference: unique('ref'),
+@@ -33,7 +33,7 @@
+     operation: 'POST /acquirer/captures',
+     match: { '$.customer': input.customer },
+     status: 201,
+-    body: { id: acquirerRef, status: 'captured', amount: input.amount, currency: input.currency },
++    body: { id: acquirerRef, status: 'captured', amount: input.amountCents, currency: input.currency },
+   });
+ }
+ 
+diff --git a/services/example-payments/tests/payments.spec.ts b/services/example-payments/tests/payments.spec.ts
+--- a/services/example-payments/tests/payments.spec.ts
++++ b/services/example-payments/tests/payments.spec.ts
+@@ -31,18 +31,23 @@
+     const capture = await acquirerCaptures(stubs.acquirer, input, acquirerRef);
+ 
+     const charge = (await api.as('orders').post('/charges', { body: input })).expectSuccess(201);
+-    expect(charge).toMatchObject({ status: 'succeeded', amount: input.amount, currency: input.currency });
++    expect(charge).toMatchObject({ status: 'succeeded', amountCents: input.amountCents, currency: input.currency });
+     expect(charge.id).toMatch(/^ch_[A-Za-z0-9._-]+$/);
+ 
+     const sent = await capture.calls();
+     expect(sent).toHaveLength(1);
+-    expect(sent[0].body).toEqual(input);
++    expect(sent[0].body).toEqual({
++      amount: input.amountCents,
++      currency: input.currency,
++      customer: input.customer,
++      reference: input.reference,
++    });
+ 
+     const row = await db.one('SELECT * FROM payments WHERE reference = $1', [input.reference]);
+     expect(row).toMatchObject({
+       id: charge.id,
+       customer_id: input.customer,
+-      amount: String(input.amount),
++      amount: String(input.amountCents),
+       currency: input.currency,
+       status: 'succeeded',
+       acquirer_ref: acquirerRef,
+@@ -54,7 +59,7 @@
+       chargeId: charge.id,
+       reference: input.reference,
+       customerId: input.customer,
+-      amount: input.amount,
++      amount: input.amountCents,
+       currency: input.currency,
+       acquirerRef,
+     });
+@@ -90,7 +95,7 @@
+     const capture = await acquirerCaptures(stubs.acquirer, input, `acq_${unique('a')}`);
+     (await api.as('orders').post('/charges', { body: input })).expectSuccess(201);
+ 
+-    const res = await api.as('orders').post('/charges', { body: { ...input, amount: input.amount + 1 } });
++    const res = await api.as('orders').post('/charges', { body: { ...input, amountCents: input.amountCents + 1 } });
+     expect(res.expectError(400)).toMatchObject({ code: 'invalid_request' });
+     expect(await capture.calls()).toHaveLength(1);
+     expect(await storedPayments(db, input.customer)).toBe(1);
+@@ -133,7 +138,7 @@
+ 
+     await decline.remove();
+     await acquirerCaptures(stubs.acquirer, input, `acq_${unique('a')}`);
+-    expect((await call()).expectSuccess(201)).toMatchObject({ status: 'succeeded', amount: input.amount });
++    expect((await call()).expectSuccess(201)).toMatchObject({ status: 'succeeded', amountCents: input.amountCents });
+   });
+ 
+   test('[CHG-500] an acquirer 500 returns 500 internal_error and keeps nothing', async ({
+@@ -177,12 +182,12 @@
+   });
+ 
+   const invalid: Array<[string, (c: string, r: string) => Record<string, unknown>]> = [
+-    ['amount 0', (c, r) => ({ amount: 0, currency: 'IDR', customer: c, reference: r })],
+-    ['fractional amount', (c, r) => ({ amount: 12.5, currency: 'IDR', customer: c, reference: r })],
+-    ['unknown currency', (c, r) => ({ amount: 100, currency: 'EUR', customer: c, reference: r })],
+-    ['empty customer', (_c, r) => ({ amount: 100, currency: 'IDR', customer: '', reference: r })],
+-    ['empty reference', (c) => ({ amount: 100, currency: 'IDR', customer: c, reference: '' })],
+-    ['unknown field', (c, r) => ({ amount: 100, currency: 'IDR', customer: c, reference: r, extra: true })],
++    ['amountCents 0', (c, r) => ({ amountCents: 0, currency: 'IDR', customer: c, reference: r })],
++    ['fractional amountCents', (c, r) => ({ amountCents: 12.5, currency: 'IDR', customer: c, reference: r })],
++    ['unknown currency', (c, r) => ({ amountCents: 100, currency: 'EUR', customer: c, reference: r })],
++    ['empty customer', (_c, r) => ({ amountCents: 100, currency: 'IDR', customer: '', reference: r })],
++    ['empty reference', (c) => ({ amountCents: 100, currency: 'IDR', customer: c, reference: '' })],
++    ['unknown field', (c, r) => ({ amountCents: 100, currency: 'IDR', customer: c, reference: r, extra: true })],
+   ];
+   for (const [what, body] of invalid) {
+     test(`[CHG-400] refuses ${what} without calling the acquirer`, async ({ api, stubs, unique }) => {
+@@ -243,7 +248,7 @@
+     expect(detail).toMatchObject({
+       id: charge.id,
+       status: 'succeeded',
+-      amount: input.amount,
++      amountCents: input.amountCents,
+       currency: input.currency,
+       customer: input.customer,
+       reference: input.reference,

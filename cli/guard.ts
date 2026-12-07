@@ -8,7 +8,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, posix, relative } from 'node:path';
 import { parse } from 'yaml';
 import { OpenApiContract, type DocumentedPair } from '../framework/http/openapi.ts';
 import { readProject } from '../framework/project.ts';
@@ -40,6 +40,7 @@ export type Rule =
   | 'tests-weakened'
   | 'incident-dropped'
   | 'criteria-changed'
+  | 'journey-changed'
   | 'visual-changed'
   | 'guardrails-loosened'
   | 'quarantine-added'
@@ -570,6 +571,83 @@ export function configRule(file: string, base: string | undefined, head: string 
   const [budgetsBefore, budgetsAfter] = [budgetsOf(before), budgetsOf(after)];
   if (budgetsBefore !== undefined || budgetsAfter !== undefined)
     for (const detail of budgetsLoosened(budgetsBefore, budgetsAfter)) find(detail);
+  return result;
+}
+
+/**
+ * Cross-service `journey.yaml` changes (docs/journeys.md): any change to `members`, `wiring` or `shared` (compared by
+ * parsed values, not text), a deleted `journey.yaml`, or a head file that fails to parse needs a human. A new
+ * `journey.yaml`, or a `title` or `environments`-only change, is info.
+ */
+export function journeyRule(file: string, base: string | undefined, head: string | undefined): RuleOutcome {
+  const result = outcome();
+  const find = (detail: string) => result.findings.push({ rule: 'journey-changed', file, detail });
+  const note = (detail: string) => result.info.push({ rule: 'journey-changed', file, detail });
+  if (base === undefined && head === undefined) return result;
+  if (head === undefined) {
+    find('journey.yaml was deleted');
+    return result;
+  }
+  let after: unknown;
+  try {
+    after = yaml(head);
+  } catch (error) {
+    find(`journey.yaml failed to parse: ${(error as Error).message}`);
+    return result;
+  }
+  if (!isObject(after)) {
+    find('journey.yaml must parse as a YAML map');
+    return result;
+  }
+  if (base === undefined) {
+    note('new journey.yaml (no base version)');
+    return result;
+  }
+  let before: unknown;
+  try {
+    before = yaml(base);
+  } catch (error) {
+    find(`base journey.yaml failed to parse: ${(error as Error).message}`);
+    return result;
+  }
+  if (!isObject(before)) {
+    find('base journey.yaml did not parse as a YAML map');
+    return result;
+  }
+
+  if (stable(before.name) !== stable(after.name)) find('name changed');
+  if (stable(before.members ?? {}) !== stable(after.members ?? {})) find('members changed');
+  if (stable(before.wiring ?? {}) !== stable(after.wiring ?? {})) find('wiring changed');
+  if (stable(before.shared ?? []) !== stable(after.shared ?? [])) find('shared changed');
+
+  if (stable(before.title) !== stable(after.title)) note('title changed');
+  // Where a shared environment's members are reached, and where their release digest is read, decides what a stage
+  // gate counts: pointing either somewhere else needs a human. Other environment settings (users) are info.
+  const sharedEnvs = (doc: Json) =>
+    Object.fromEntries(
+      Object.entries(isObject(doc.environments) ? doc.environments : {})
+        .filter(([name]) => name !== 'local')
+        .map(([name, env]) => [
+          name,
+          Object.fromEntries(
+            Object.entries(isObject(env) && isObject(env.members) ? env.members : {}).map(([member, m]) => [
+              member,
+              isObject(m) ? { baseUrl: m.baseUrl, versionPath: m.versionPath } : m,
+            ]),
+          ),
+        ]),
+    );
+  const [beforeShared, afterShared] = [sharedEnvs(before), sharedEnvs(after)];
+  for (const name of [...new Set([...Object.keys(beforeShared), ...Object.keys(afterShared)])].sort()) {
+    if (afterShared[name] === undefined) continue;
+    if (beforeShared[name] === undefined) {
+      find(`environment ${name} added: where its members are reached and their digests read needs a human`);
+      continue;
+    }
+    if (stable(beforeShared[name]) !== stable(afterShared[name]))
+      find(`environment ${name}: a member's baseUrl or versionPath changed`);
+  }
+  if (stable(before.environments ?? {}) !== stable(after.environments ?? {})) note('environments changed');
   return result;
 }
 
@@ -1150,30 +1228,33 @@ export function guard(root: string, options: { service?: string; base: string | 
   const both = (path: string) => [repo.baseFile(path), repo.headFile(path)] as const;
   const serviceName = options.service ?? REPO_GUARD_SERVICE;
   const outcomes: RuleOutcome[] = [];
+  const sources = (files: string[], read: (path: string) => string | undefined, only = SOURCE) =>
+    new Map(
+      files
+        .filter((path) => only.test(path))
+        .flatMap((path) => {
+          const text = read(path);
+          return text === undefined ? [] : [[path, text] as const];
+        }),
+    );
+  const journeyFileRe = new RegExp(`^${servicesDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/[^/]+/journey\\.yaml$`);
 
   if (serviceName !== REPO_GUARD_SERVICE) {
     const svc = `${servicesDir}/${serviceName}`;
     const [baseService, headService] = both(`${svc}/service.yaml`);
-    // A service the change deletes is judged against its base (every expectation of it removed). One that exists in
-    // neither is a wrong call: guarding nothing must never read as `auto`.
-    if (baseService === undefined && headService === undefined)
-      throw new UsageError(`Unknown service "${serviceName}": no ${svc}/service.yaml at ${options.base} or here`);
-    const contractPath = (text: string | undefined) => {
-      const spec = at(yaml(text), 'spec');
-      return `${svc}/${typeof spec === 'string' ? spec : 'openapi.yaml'}`;
-    };
-    const baseContractPath = contractPath(baseService);
-    const headContractPath = contractPath(headService);
-
-    const sources = (files: string[], read: (path: string) => string | undefined, only = SOURCE) =>
-      new Map(
-        files
-          .filter((path) => only.test(path))
-          .flatMap((path) => {
-            const text = read(path);
-            return text === undefined ? [] : [[path, text] as const];
-          }),
+    const [baseJourney, headJourney] = both(`${svc}/journey.yaml`);
+    // A service or journey the change deletes is judged against its base (every expectation of it removed). One that
+    // exists in neither is a wrong call: guarding nothing must never read as `auto`.
+    if (
+      baseService === undefined &&
+      headService === undefined &&
+      baseJourney === undefined &&
+      headJourney === undefined
+    )
+      throw new UsageError(
+        `Unknown service "${serviceName}": no ${svc}/service.yaml or ${svc}/journey.yaml at ${options.base} or here`,
       );
+
     const baseTests = sources(
       TEST_DIRS(svc).flatMap((dir) => repo.baseFiles(dir)),
       (path) => repo.baseFile(path),
@@ -1182,60 +1263,136 @@ export function guard(root: string, options: { service?: string; base: string | 
       TEST_DIRS(svc).flatMap((dir) => repo.headFiles(dir)),
       (path) => repo.headFile(path),
     );
-    // Every YAML file under mobile.flows recursively (case-insensitive *.yaml/*.yml, including config.yaml/config.yml and subflows).
-    const flowSources = (
-      serviceText: string | undefined,
-      list: (dir: string) => string[],
-      read: (path: string) => string | undefined,
-    ): Map<string, string> => {
-      const mobile = rawMobile(serviceText);
-      if (!mobile) return new Map();
-      const dir = `${svc}/${(typeof mobile.flows === 'string' ? mobile.flows : 'flows').replace(/\/+$/, '')}`;
-      const files = list(dir).filter((path) => /\.ya?ml$/i.test(path));
-      return new Map(
-        files.flatMap((path) => {
-          const text = read(path);
-          return text === undefined ? [] : [[path, text] as const];
-        }),
+
+    if (baseService !== undefined || headService !== undefined) {
+      const contractPath = (text: string | undefined) => {
+        const spec = at(yaml(text), 'spec');
+        return `${svc}/${typeof spec === 'string' ? spec : 'openapi.yaml'}`;
+      };
+      const baseContractPath = contractPath(baseService);
+      const headContractPath = contractPath(headService);
+      // Every YAML file under mobile.flows recursively (case-insensitive *.yaml/*.yml, including config.yaml/config.yml and subflows).
+      const flowSources = (
+        serviceText: string | undefined,
+        list: (dir: string) => string[],
+        read: (path: string) => string | undefined,
+      ): Map<string, string> => {
+        const mobile = rawMobile(serviceText);
+        if (!mobile) return new Map();
+        const dir = `${svc}/${(typeof mobile.flows === 'string' ? mobile.flows : 'flows').replace(/\/+$/, '')}`;
+        const files = list(dir).filter((path) => /\.ya?ml$/i.test(path));
+        return new Map(
+          files.flatMap((path) => {
+            const text = read(path);
+            return text === undefined ? [] : [[path, text] as const];
+          }),
+        );
+      };
+
+      outcomes.push(
+        contractRule(
+          headContractPath,
+          repo.baseFile(baseContractPath),
+          repo.headFile(headContractPath),
+          baseService,
+          headService,
+        ),
+        planRule(`${svc}/inventory.yaml`, ...both(`${svc}/inventory.yaml`)),
+        configRule(`${svc}/service.yaml`, baseService, headService),
+        knownFailuresRule(`${svc}/known-failures.yaml`, ...both(`${svc}/known-failures.yaml`)),
+        incidentsRule(
+          sources(repo.baseFiles(`${svc}/incidents`), (path) => repo.baseFile(path), INCIDENT_FILE),
+          sources(repo.headFiles(`${svc}/incidents`), (path) => repo.headFile(path), INCIDENT_FILE),
+        ),
+        uiConfigRule(`${svc}/service.yaml`, baseService, headService),
+        mobileConfigRule(`${svc}/service.yaml`, baseService, headService),
+        mobileFlowsRule(
+          flowSources(
+            baseService,
+            (dir) => repo.baseFiles(dir),
+            (path) => repo.baseFile(path),
+          ),
+          flowSources(
+            headService,
+            (dir) => repo.headFiles(dir),
+            (path) => repo.headFile(path),
+          ),
+        ),
       );
-    };
+    }
 
     outcomes.push(
-      contractRule(
-        headContractPath,
-        repo.baseFile(baseContractPath),
-        repo.headFile(headContractPath),
-        baseService,
-        headService,
-      ),
-      planRule(`${svc}/inventory.yaml`, ...both(`${svc}/inventory.yaml`)),
-      configRule(`${svc}/service.yaml`, baseService, headService),
-      knownFailuresRule(`${svc}/known-failures.yaml`, ...both(`${svc}/known-failures.yaml`)),
-      incidentsRule(
-        sources(repo.baseFiles(`${svc}/incidents`), (path) => repo.baseFile(path), INCIDENT_FILE),
-        sources(repo.headFiles(`${svc}/incidents`), (path) => repo.headFile(path), INCIDENT_FILE),
-      ),
       criteriaRule(
         sources(repo.baseFiles(`${svc}/criteria`), (path) => repo.baseFile(path), CRITERIA_FILE),
         sources(repo.headFiles(`${svc}/criteria`), (path) => repo.headFile(path), CRITERIA_FILE),
       ),
       testsRule(baseTests, headTests),
-      uiConfigRule(`${svc}/service.yaml`, baseService, headService),
-      mobileConfigRule(`${svc}/service.yaml`, baseService, headService),
-      mobileFlowsRule(
-        flowSources(
-          baseService,
-          (dir) => repo.baseFiles(dir),
-          (path) => repo.baseFile(path),
-        ),
-        flowSources(
-          headService,
-          (dir) => repo.headFiles(dir),
-          (path) => repo.headFile(path),
-        ),
-      ),
       visualRule(repo.baseBlobs(`${svc}/tests`, isBaseline), repo.headBlobs(`${svc}/tests`, isBaseline)),
     );
+  } else {
+    // Repo-level guard also scans every journey's tests and criteria so a weakened journey test cannot slip past.
+    const journeyDirs = new Set<string>();
+    for (const file of [...repo.baseFiles(servicesDir), ...repo.headFiles(servicesDir)]) {
+      if (journeyFileRe.test(file)) journeyDirs.add(file.slice(0, -'/journey.yaml'.length));
+    }
+    for (const dir of [...journeyDirs].sort()) {
+      const baseTests = sources(
+        TEST_DIRS(dir).flatMap((d) => repo.baseFiles(d)),
+        (path) => repo.baseFile(path),
+      );
+      const headTests = sources(
+        TEST_DIRS(dir).flatMap((d) => repo.headFiles(d)),
+        (path) => repo.headFile(path),
+      );
+      outcomes.push(
+        criteriaRule(
+          sources(repo.baseFiles(`${dir}/criteria`), (path) => repo.baseFile(path), CRITERIA_FILE),
+          sources(repo.headFiles(`${dir}/criteria`), (path) => repo.headFile(path), CRITERIA_FILE),
+        ),
+        testsRule(baseTests, headTests),
+        visualRule(repo.baseBlobs(`${dir}/tests`, isBaseline), repo.headBlobs(`${dir}/tests`, isBaseline)),
+      );
+    }
+  }
+
+  const changed = repo.changed();
+  // A service guard judges only its own directory; the repository guard judges every journey.
+  const journeyFiles =
+    serviceName === REPO_GUARD_SERVICE
+      ? [...new Set([...repo.baseFiles(servicesDir), ...repo.headFiles(servicesDir)])].filter((p) =>
+          journeyFileRe.test(p),
+        )
+      : [`${servicesDir}/${serviceName}/journey.yaml`];
+  for (const path of journeyFiles.sort()) {
+    const texts = both(path);
+    if (texts[0] === undefined && texts[1] === undefined) continue;
+    if (changed.includes(path)) outcomes.push(journeyRule(path, ...texts));
+    // An external member's contract lives in the journey directory: loosening that copy would hide a breaking wiring
+    // edge, so an edit to it is read by a person like the members themselves.
+    const dir = path.slice(0, -'/journey.yaml'.length);
+    const specs = new Set(
+      texts.flatMap((text) => {
+        let parsed: unknown;
+        try {
+          parsed = yaml(text);
+        } catch {
+          return [];
+        }
+        const members = isObject(parsed) && isObject(parsed.members) ? Object.values(parsed.members) : [];
+        return members.flatMap((m) =>
+          isObject(m) && typeof m.spec === 'string' ? [posix.normalize(`${dir}/${m.spec}`)] : [],
+        );
+      }),
+    );
+    const specOutcome = outcome();
+    for (const spec of [...specs].sort())
+      if (changed.includes(spec))
+        specOutcome.findings.push({
+          rule: 'journey-changed',
+          file: spec,
+          detail: 'an external member contract changed',
+        });
+    outcomes.push(specOutcome);
   }
 
   const parseFormalSpecs = (vgateText: string | undefined): FormalSpecConfig[] => {
@@ -1246,7 +1403,7 @@ export function guard(root: string, options: { service?: string; base: string | 
   const [baseFormal, headFormal] = [parseFormalSpecs(baseVgate), parseFormalSpecs(headVgate)];
   const formalOutcome = formalGuardRule('vgate.yaml', baseFormal, headFormal);
   // The models themselves are judge files too: an edit to one is read by a person, like vgate.yaml.
-  const formalModels = formalModelRule(repo.changed(), baseFormal, headFormal);
+  const formalModels = formalModelRule(changed, baseFormal, headFormal);
 
   outcomes.push(
     guardrailsConfigRule(GUARDRAILS_FILE, ...both(GUARDRAILS_FILE)),
@@ -1254,7 +1411,7 @@ export function guard(root: string, options: { service?: string; base: string | 
     quarantineGuardRule(QUARANTINE_FILE, ...both(QUARANTINE_FILE)),
     formalOutcome,
     formalModels,
-    machineryRule(repo.changed(), servicesDir),
+    machineryRule(changed, servicesDir),
   );
   const findings = outcomes.flatMap((o) => o.findings);
   const info = outcomes.flatMap((o) => o.info);

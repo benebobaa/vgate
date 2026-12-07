@@ -1060,7 +1060,7 @@ export interface paths {
                         "application/json": components["schemas"]["ClaimedJob"];
                     };
                 };
-                /** @description nothing to do (or stopped */
+                /** @description nothing to do (or stopped, disabled, over the daily cap with in-flight reservations, or excluded by separation of powers) */
                 204: {
                     headers: {
                         [name: string]: unknown;
@@ -1123,7 +1123,7 @@ export interface paths {
                     };
                     content: {
                         "application/json": {
-                            /** @description false once the job's dollar or time budget or the day's cap is spent */
+                            /** @description false once the job's dollar or time budget or the day's cap is spent, or the job may not go on (cancelled, lease expired, agent work disabled or stopped) */
                             continue: boolean;
                             reason?: string;
                             leaseSeconds: number;
@@ -2334,7 +2334,7 @@ export interface paths {
                         status?: "open" | "resolved";
                         /** @description the test that guards it now, e.g. [INC-3] ... */
                         regressionTest?: string | null;
-                        /** @description the change that introduced it */
+                        /** @description the change that introduced it, when known */
                         changeId?: string | null;
                     };
                 };
@@ -3230,6 +3230,112 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/projects/{slug}/journeys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Each cross-service journey's newest completed run on a branch (docs/journeys.md)
+         * @description For every journey (or the one named), the newest completed run of kind `journey` whose commit branch is `branch`
+         *     (default `main`), with its members, its wiring edges, its verdict and the tests a shared environment did not
+         *     run. A journey with no run on the branch is not listed. Verdicts are the CLI's, never recomputed. Members and
+         *     read tokens.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    branch?: string;
+                    journey?: components["schemas"]["JourneyName"];
+                };
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description the journeys */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProjectJourneys"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/releases/{version}/journeys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+                version: components["parameters"]["ReleaseVersion"];
+            };
+            cookie?: never;
+        };
+        /**
+         * A release's journeys per stage, from the journey runs of its commit on its digests
+         * @description For each requested stage (`stage`, or every stage the release has reached): every journey the stage requires
+         *     (`requireJourneys`) and every other journey that ran there, each with the newest completed journey run of the
+         *     release commit at that stage that counts for the release (a run counts when every member that is a service of
+         *     the release names exactly the release's digest for it, and every other member carries a digest), or `run: null`
+         *     when none does. `met` is the `requireJourneys` rule (docs/journeys.md) whether or not the stage requires any
+         *     journey. Members and read tokens.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    stage?: components["schemas"]["StageName"];
+                };
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                    version: components["parameters"]["ReleaseVersion"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description the release's journeys */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ReleaseJourneys"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/projects/{slug}/ci-identities": {
         parameters: {
             query?: never;
@@ -3637,7 +3743,7 @@ export interface components {
             revokedAt?: string | null;
         };
         /** @enum {string} */
-        BundleKind: "gate" | "guard" | "decision" | "resources" | "mutation" | "migrations" | "smoke" | "canary" | "verification" | "reproduction" | "manual" | "other";
+        BundleKind: "gate" | "guard" | "decision" | "resources" | "mutation" | "migrations" | "smoke" | "canary" | "verification" | "reproduction" | "manual" | "journey" | "other";
         /** @enum {string} */
         Outcome: "passed" | "failed" | "attention" | "neutral";
         /** @enum {string} */
@@ -3687,6 +3793,8 @@ export interface components {
             cost?: components["schemas"]["Cost"];
             /** @description kind manual only (422 otherwise): the manual criteria this run evidences (docs/criteria.md) */
             criteria?: components["schemas"]["CriterionId"][];
+            /** @description required for kind journey, refused (422) on any other kind (docs/journeys.md) */
+            journey?: components["schemas"]["ManifestJourney"];
             /** Format: date-time */
             startedAt: string;
             /** Format: date-time */
@@ -3990,7 +4098,7 @@ export interface components {
             nextCursor: string | null;
         };
         ChangeDetail: components["schemas"]["ChangeSummary"] & {
-            /** @description every run of the change */
+            /** @description every run of the change, oldest first */
             timeline: components["schemas"]["RunSummary"][];
             incidents?: components["schemas"]["Incident"][];
             /** @description the change's current head and how each expected decision group stands on it (the shared rule of decisions.ts); null when the change has no decision yet */
@@ -4011,10 +4119,10 @@ export interface components {
                     state: "clear" | "waiting" | "blocked" | "missing";
                     /**
                      * Format: uuid
-                     * @description the group's latest decision on the head
+                     * @description the group's latest decision on the head, when there is one
                      */
                     runId?: string | null;
-                    /** @description one plain sentence */
+                    /** @description one plain sentence, e.g. "rejected by Rina; sign off the new run" */
                     reason?: string;
                 }[];
                 /** @description true when only missing groups block and the head's latest decision can take an acknowledgeMissing approval */
@@ -4044,7 +4152,7 @@ export interface components {
             escapedDefects: number;
             /** @description KPI 5: compute and token cost per accepted change */
             cost: {
-                /** @description summed costUsd of the window's changes */
+                /** @description summed costUsd of the window's changes, whatever their state */
                 totalUsd: number;
                 /** @description over accepted changes that reported a cost */
                 perAcceptedChangeUsd: number | null;
@@ -4078,7 +4186,7 @@ export interface components {
              * @description http(s) only: the ticket or postmortem
              */
             link?: string;
-            /** @description the change that introduced it */
+            /** @description the change that introduced it, when known */
             changeId?: string;
             service?: string;
         };
@@ -4152,7 +4260,7 @@ export interface components {
             headSha: string;
             /** @description the merge base to compare against (must differ from headSha, else 400); the runner computes it when absent */
             baseSha?: string;
-            /** @description what to look at hardest */
+            /** @description what to look at hardest, written by a person (untrusted data for the agent) */
             focus?: string;
         };
         ReproduceBugInput: {
@@ -4224,7 +4332,7 @@ export interface components {
             leaseUntil?: string | null;
             spentUsd?: number | null;
             result?: components["schemas"]["JobResult"] | null;
-            /** @description why it failed or was stopped (a lease expired */
+            /** @description why it failed or was stopped (a lease expired, the budget ran out, cancelled) */
             error?: string | null;
         };
         JobPage: {
@@ -4247,7 +4355,7 @@ export interface components {
         };
         ClaimedJob: components["schemas"]["Job"] & {
             leaseSeconds: number;
-            /** @description the project's repository URL */
+            /** @description the project's repository URL, for the runner's checkout */
             repo: string | null;
         };
         AgentPolicyInput: {
@@ -4279,7 +4387,7 @@ export interface components {
                 attention: number;
                 neutral: number;
             };
-            /** @description share of runs that are manual */
+            /** @description share of runs that are manual, 0-1 */
             manualShare: number;
             /** @description passed / (passed + failed + attention) */
             passRate: number | null;
@@ -4392,6 +4500,80 @@ export interface components {
             version: string;
             stages: components["schemas"]["StageCriteria"][];
         };
+        JourneyName: string;
+        ManifestJourney: {
+            name: components["schemas"]["JourneyName"];
+            /** @description local (sealed) or a stage environment */
+            env: string;
+            members: {
+                name: components["schemas"]["JourneyName"];
+                /** @description the project's service; null for a member from outside the project */
+                service: string | null;
+                /** @description null for a local build of a sealed run */
+                digest: components["schemas"]["BuildDigest"] | null;
+            }[];
+        };
+        /** @enum {string} */
+        JourneyContractState: "compatible" | "breaking" | "unknown";
+        JourneyMember: {
+            name: components["schemas"]["JourneyName"];
+            service: string | null;
+            /** @description the image run (sealed runs); null on a shared environment */
+            image: string | null;
+            digest: components["schemas"]["BuildDigest"] | null;
+        };
+        JourneyEdge: {
+            from: components["schemas"]["JourneyName"];
+            /** @description the consumer's dependency the edge replaces */
+            dependency: string;
+            to: components["schemas"]["JourneyName"];
+            contract: components["schemas"]["JourneyContractState"];
+            /** @description traffic the edge carried during the run; null on a shared environment */
+            bytes: number | null;
+        };
+        JourneyRun: {
+            journey: components["schemas"]["JourneyName"];
+            /** Format: uuid */
+            runId: string;
+            commitSha: string | null;
+            env: string;
+            sealed: boolean;
+            verdict: string;
+            outcome: components["schemas"]["Outcome"];
+            /** @description a member without a digest on a shared environment, or steps left out */
+            partial: boolean;
+            /** Format: date-time */
+            at: string;
+            members: components["schemas"]["JourneyMember"][];
+            edges: components["schemas"]["JourneyEdge"][];
+            /** @description tests tagged @sealed that a shared environment skipped */
+            notRun: string[];
+        };
+        ProjectJourneys: {
+            branch: string;
+            journeys: components["schemas"]["JourneyRun"][];
+        };
+        StageJourney: {
+            journey: components["schemas"]["JourneyName"];
+            /** @description named in the stage's requireJourneys */
+            required: boolean;
+            run: components["schemas"]["JourneyRun"] | null;
+            /** @description why this journey does not count for the stage */
+            reasons: string[];
+        };
+        StageJourneys: {
+            stage: components["schemas"]["StageName"];
+            /** @description the stage's requireJourneys */
+            required: components["schemas"]["JourneyName"][];
+            met: boolean;
+            journeys: components["schemas"]["StageJourney"][];
+            /** @description why `met` is false */
+            reasons: string[];
+        };
+        ReleaseJourneys: {
+            version: string;
+            stages: components["schemas"]["StageJourneys"][];
+        };
         /** @enum {string} */
         SignOffRole: "stakeholder" | "qa_lead" | "admin";
         SignOffPolicy: {
@@ -4405,12 +4587,16 @@ export interface components {
             signOff: components["schemas"]["SignOffPolicy"];
             /** @description leaving this stage needs every accepted criterion proven here (docs/criteria.md) */
             requireCriteria: boolean;
+            /** @description leaving this stage needs each named journey passed here on the release (docs/journeys.md) */
+            requireJourneys: components["schemas"]["JourneyName"][];
         };
         StageInput: {
             name: components["schemas"]["StageName"];
             signOff?: components["schemas"]["SignOffPolicy"];
             /** @default false */
             requireCriteria: boolean;
+            /** @default [] */
+            requireJourneys: components["schemas"]["JourneyName"][];
         };
         StageLadderInput: {
             /** @description ladder order; names unique */
@@ -4434,7 +4620,7 @@ export interface components {
             version: components["schemas"]["ReleaseVersionString"];
             commitSha: string;
             changeId?: string;
-            /** @description one per service */
+            /** @description one per service, services unique */
             builds: components["schemas"]["BuildRef"][];
         };
         Actor: {
@@ -4498,7 +4684,7 @@ export interface components {
             /** Format: date-time */
             createdAt: string;
             createdBy: components["schemas"]["Actor"];
-            /** @description one entry per stage of the ladder as it is now */
+            /** @description one entry per stage of the ladder as it is now, in order */
             ladder: components["schemas"]["ReleaseStageStatus"][];
         };
         ReleasePage: {
@@ -4533,11 +4719,11 @@ export interface components {
         };
         /** @description matched exactly; an omitted claim is not checked */
         CiClaims: {
-            /** @description GitHub `repository` */
+            /** @description GitHub `repository`, GitLab `project_path` */
             repository: string;
             /** @description `ref` */
             ref?: string;
-            /** @description GitHub `job_workflow_ref` */
+            /** @description GitHub `job_workflow_ref`, GitLab `ci_config_ref_uri` */
             workflowRef?: string;
             /** @description `environment` */
             environment?: string;
@@ -4578,7 +4764,7 @@ export interface components {
             project: string;
             /** @description the CI job's OIDC ID token (a JWT) */
             idToken: string;
-            /** @description base64 DER SPKI of a fresh Ed25519 key */
+            /** @description base64 DER SPKI of a fresh Ed25519 key, as runner enrolment */
             publicKey: string;
         };
         TokenExchangeResult: {
@@ -4587,7 +4773,7 @@ export interface components {
              * @description the ephemeral runner's id
              */
             runnerId: string;
-            /** @description sent as X-Vgate-Runner and as the evidence envelope's keyId on signed requests */
+            /** @description sent as X-Vgate-Runner and as the evidence envelope's keyId on signed requests, as for an enrolled runner */
             keyId: string;
             /** Format: date-time */
             expiresAt: string;

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "payments.captured",
+  "description": "Published by example-payments once a charge is captured through the card acquirer. Key: the charge id.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["chargeId", "reference", "customerId", "amount", "currency", "acquirerRef", "capturedAt"],
+  "properties": {
+    "chargeId": { "type": "string", "pattern": "^ch_[A-Za-z0-9._-]+$" },
+    "reference": { "type": "string", "minLength": 1 },
+    "customerId": { "type": "string", "minLength": 1 },
+    "amount": { "type": "integer", "minimum": 1 },
+    "currency": { "type": "string", "enum": ["IDR", "USD"] },
+    "acquirerRef": { "type": "string", "pattern": "^acq_[A-Za-z0-9._-]+$" },
+    "capturedAt": { "type": "string", "format": "date-time", "pattern": "Z$" }
+  }
+}

@@ -1,0 +1,51 @@
+diff --git a/services/example-payments/deps/events/payments.captured.schema.json b/services/example-payments/deps/events/payments.captured.schema.json
+--- a/services/example-payments/deps/events/payments.captured.schema.json
++++ b/services/example-payments/deps/events/payments.captured.schema.json
+@@ -4,9 +4,9 @@
+   "description": "Published by example-payments once a charge is captured through the card acquirer. Key: the charge id.",
+   "type": "object",
+   "additionalProperties": false,
+-  "required": ["chargeId", "reference", "customerId", "amount", "currency", "acquirerRef", "capturedAt"],
++  "required": ["paymentId", "reference", "customerId", "amount", "currency", "acquirerRef", "capturedAt"],
+   "properties": {
+-    "chargeId": { "type": "string", "pattern": "^ch_[A-Za-z0-9._-]+$" },
++    "paymentId": { "type": "string", "pattern": "^ch_[A-Za-z0-9._-]+$" },
+     "reference": { "type": "string", "minLength": 1 },
+     "customerId": { "type": "string", "minLength": 1 },
+     "amount": { "type": "integer", "minimum": 1 },
+diff --git a/services/example-payments/app/server.ts b/services/example-payments/app/server.ts
+--- a/services/example-payments/app/server.ts
++++ b/services/example-payments/app/server.ts
+@@ -208,7 +208,7 @@
+         topic: TOPIC,
+         key: row.id,
+         value: JSON.stringify({
+-          chargeId: row.id,
++          paymentId: row.id,
+           reference: row.reference,
+           customerId: row.customer_id,
+           amount: Number(row.amount),
+diff --git a/services/example-payments/support/fixtures.ts b/services/example-payments/support/fixtures.ts
+--- a/services/example-payments/support/fixtures.ts
++++ b/services/example-payments/support/fixtures.ts
+@@ -10,7 +10,7 @@
+ 
+ /** The event described by deps/events/payments.captured.schema.json. */
+ export interface PaymentCaptured {
+-  chargeId: string;
++  paymentId: string;
+   reference: string;
+   customerId: string;
+   amount: number;
+diff --git a/services/example-payments/tests/payments.spec.ts b/services/example-payments/tests/payments.spec.ts
+--- a/services/example-payments/tests/payments.spec.ts
++++ b/services/example-payments/tests/payments.spec.ts
+@@ -51,7 +51,7 @@
+     const event = await events.expect<PaymentCaptured>(TOPIC, (e) => e.customerId === input.customer);
+     expect(event.key).toBe(charge.id);
+     expect(event.value).toMatchObject({
+-      chargeId: charge.id,
++      paymentId: charge.id,
+       reference: input.reference,
+       customerId: input.customer,
+       amount: input.amount,

@@ -192,6 +192,7 @@ test.describe('settings: stage ladder', () => {
       name: 'uat',
       signOff: { required: 2, roles: ['stakeholder', 'qa_lead'] },
       requireCriteria: false,
+      requireJourneys: [],
     });
     expect(api.stageLadder.updatedBy).toBe('Rina Wijaya');
     expect(api.csrfMisses).toEqual([]);
@@ -224,6 +225,7 @@ test.describe('settings: stage ladder', () => {
       name: 'canary',
       signOff: { required: 2, roles: ['qa_lead'] },
       requireCriteria: false,
+      requireJourneys: [],
     });
   });
 
@@ -271,7 +273,7 @@ test.describe('settings: stage ladder', () => {
     await page.getByRole('button', { name: 'Save the ladder' }).click();
     await expect(page.getByText('Stage ladder saved.')).toBeVisible();
     expect(api.stageLadder.stages).toEqual([
-      { name: 'sit', signOff: { required: 0, roles: [] }, requireCriteria: false },
+      { name: 'sit', signOff: { required: 0, roles: [] }, requireCriteria: false, requireJourneys: [] },
     ]);
   });
 

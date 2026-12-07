@@ -1,0 +1,162 @@
+# Test plan of example-payments: the fictional shop's payment service (Postgres, Kafka payments.captured,
+# a stubbed card acquirer and toxiproxy faults).
+service: example-payments
+contract: openapi.yaml
+backend: { repo: ., commit: none }
+
+sources:
+  - openapi.yaml
+  - README.md
+  - deps/acquirer.openapi.yaml
+  - deps/events/payments.captured.schema.json
+
+personas:
+  orders: { kind: seeded, role: service }
+  anonymous: { kind: none, state: no X-Api-Key }
+
+dependencies:
+  acquirer: { kind: http-stub, contract: deps/acquirer.openapi.yaml, isolation: every stub matches $.customer }
+  events: { kind: kafka, topics: [payments.captured], isolation: events are found by their customerId }
+  proxies: { kind: toxiproxy, proxies: [acquirer], tests: tests/faults }
+
+conventions:
+  rules:
+    - rule: every response carries a UUID X-Request-Id, a JSON body where there is one, UTC datetimes
+      sources: [README.md]
+      checkedBy: framework client on every call (service.yaml rules)
+    - rule: every stubbed acquirer answer is documented in deps/acquirer.openapi.yaml; every request conforms to it
+      sources: [deps/acquirer.openapi.yaml]
+      checkedBy: framework/deps/stubs.ts on every stub and every calls()
+    - rule: every payments.captured event conforms to deps/events/payments.captured.schema.json
+      sources: [deps/events/payments.captured.schema.json]
+      checkedBy: framework/deps/kafka.ts on every event a test reads
+
+operations:
+  - id: health
+    operation: GET /health
+    area: HLT
+    permission: null
+    responses: { '200': [] }
+    scenarios:
+      - id: HLT-200
+        title: answers UP without a key
+        as: anonymous
+        expect: { status: 200 }
+        sources: [openapi.yaml health]
+
+  - id: createCharge
+    operation: POST /charges
+    area: CHG
+    permission: orders
+    request: ChargeRequest
+    responses: { '201': [], '400': [], '401': [], '402': [], '500': [], '503': [] }
+    scenarios:
+      - id: CHG-201
+        title: captures through the acquirer, stores the payment and publishes payments.captured once
+        as: orders
+        expect:
+          status: 201
+          downstream: [one POST /acquirer/captures]
+          state: [one payments row, one payments.captured event keyed by charge id]
+        sources: [openapi.yaml createCharge, deps/events/payments.captured.schema.json]
+      - id: CHG-201-IDEMPOTENT
+        title: a repeat with the same reference and body returns the same charge without charging again
+        as: orders
+        expect: { status: 201, downstream: [one capture], state: [one row, one event] }
+        sources: [README.md]
+      - id: CHG-400-CONFLICT
+        title: the same reference with a different body returns 400 and never charges again
+        as: orders
+        expect: { status: 400, downstream: [one capture] }
+        sources: [openapi.yaml createCharge]
+      - id: CHG-402
+        title: a declined acquirer response returns 402 with the decline code and keeps nothing
+        as: orders
+        expect: { status: 402, state: [no row, no event] }
+        sources: [deps/acquirer.openapi.yaml 402]
+      - id: CHG-402-RETRY
+        title: after a decline the same reference can be retried and succeed
+        as: orders
+        expect: { status: 201 }
+        sources: [README.md]
+      - id: CHG-500
+        title: an acquirer 500 returns 500 internal_error and keeps nothing
+        as: orders
+        expect: { status: 500, state: [no row, no event] }
+        sources: [deps/acquirer.openapi.yaml 500]
+      - id: CHG-503
+        title: an acquirer 503 returns 503 unavailable and keeps nothing
+        as: orders
+        expect: { status: 503, state: [no row, no event] }
+        sources: [deps/acquirer.openapi.yaml 503]
+      - id: CHG-503-TIMEOUT
+        title: an acquirer slower than 1.2s returns 503 unavailable and keeps nothing
+        as: orders
+        fault: toxiproxy acquirer latency 2s
+        expect: { status: 503, state: [no row, no event] }
+        sources: [README.md]
+      - id: CHG-503-DOWN
+        title: an unreachable acquirer returns 503 unavailable and keeps nothing
+        as: orders
+        fault: toxiproxy acquirer down
+        expect: { status: 503, state: [no row, no event] }
+        sources: [README.md]
+      - id: CHG-400
+        title: refuses malformed ChargeRequest bodies and non-JSON Content-Type without calling the acquirer
+        as: orders
+        expect: { status: 400, downstream: [no capture] }
+        sources: [openapi.yaml ChargeRequest]
+      - id: CHG-401
+        title: refuses calls without an X-Api-Key or with an unknown key
+        as: anonymous
+        expect: { status: 401, headers: [WWW-Authenticate ApiKey] }
+        sources: [openapi.yaml Unauthorized]
+      - id: ACQ-CONTRACT
+        title: a stub the acquirer contract does not document is refused
+        as: null
+        expect: { framework: StubViolation for an undocumented status and an invalid Decline body }
+        sources: [deps/acquirer.openapi.yaml]
+
+  - id: listCharges
+    operation: GET /charges
+    area: LST
+    permission: orders
+    responses: { '200': [], '400': [], '401': [] }
+    scenarios:
+      - id: LST-200
+        title: lists captured charges filtered by reference or customer
+        as: orders
+        expect: { status: 200 }
+        sources: [openapi.yaml listCharges]
+      - id: LST-400
+        title: returns 400 for an invalid reference or customer filter
+        as: orders
+        expect: { status: 400 }
+        sources: [openapi.yaml listCharges]
+      - id: LST-401
+        title: refuses a call without a key
+        as: anonymous
+        expect: { status: 401 }
+        sources: [openapi.yaml Unauthorized]
+
+  - id: getCharge
+    operation: GET /charges/{chargeId}
+    area: GET
+    permission: orders
+    responses: { '200': [], '401': [], '404': [] }
+    scenarios:
+      - id: GET-200
+        title: returns the captured charge detail including acquirerRef and capturedAt
+        as: orders
+        expect: { status: 200 }
+        sources: [openapi.yaml getCharge]
+      - id: GET-404
+        title: returns 404 for an unknown id or a malformed charge id
+        as: orders
+        expect: { status: 404 }
+        sources: [openapi.yaml getCharge]
+      - id: GET-401
+        title: refuses a call without a key
+        as: anonymous
+        expect: { status: 401 }
+        sources: [openapi.yaml Unauthorized]

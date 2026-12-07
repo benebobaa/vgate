@@ -1341,9 +1341,14 @@ export function jobsFixture(): Job[] {
 // ------------------------------------------------------------------------------------------------- stages (docs/stages.md)
 
 export const STAGES: Stage[] = [
-  { name: 'sit', signOff: { required: 1, roles: ['qa_lead', 'admin'] }, requireCriteria: false },
-  { name: 'uat', signOff: { required: 1, roles: ['stakeholder'] }, requireCriteria: false },
-  { name: 'production', signOff: { required: 2, roles: ['qa_lead', 'admin'] }, requireCriteria: false },
+  { name: 'sit', signOff: { required: 1, roles: ['qa_lead', 'admin'] }, requireCriteria: false, requireJourneys: [] },
+  { name: 'uat', signOff: { required: 1, roles: ['stakeholder'] }, requireCriteria: false, requireJourneys: [] },
+  {
+    name: 'production',
+    signOff: { required: 2, roles: ['qa_lead', 'admin'] },
+    requireCriteria: false,
+    requireJourneys: [],
+  },
 ];
 
 export const STAGE_LADDER: StageLadder = { stages: STAGES, updatedAt: days(30), updatedBy: 'Rina Wijaya' };

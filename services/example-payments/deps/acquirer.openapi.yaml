@@ -1,0 +1,72 @@
+# The third-party card acquirer's contract, vendored like a service's own: the stubs of the tests may only answer what
+# it documents, and what example-payments sends it is held to its request schema. (A fictional acquirer for the example.)
+openapi: 3.1.0
+info:
+  title: Card Acquirer API
+  version: '2026-01-01'
+paths:
+  /acquirer/captures:
+    post:
+      operationId: captureCard
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaptureRequest'
+      responses:
+        '201':
+          description: The card charge was captured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Capture'
+        '402':
+          description: The card was declined
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcquirerDecline'
+        '500':
+          description: The acquirer failed internally
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcquirerError'
+        '503':
+          description: The acquirer is temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcquirerError'
+components:
+  schemas:
+    CaptureRequest:
+      type: object
+      additionalProperties: false
+      required: [amount, currency, customer, reference]
+      properties:
+        amount: { type: integer, minimum: 1 }
+        currency: { type: string, enum: [IDR, USD] }
+        customer: { type: string, minLength: 1 }
+        reference: { type: string, minLength: 1 }
+    Capture:
+      type: object
+      required: [id, status, amount, currency]
+      properties:
+        id: { type: string, pattern: '^acq_[A-Za-z0-9._-]+$' }
+        status: { type: string, enum: [captured] }
+        amount: { type: integer, minimum: 1 }
+        currency: { type: string, enum: [IDR, USD] }
+    AcquirerDecline:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, enum: [card_declined, insufficient_funds, expired_card] }
+        message: { type: string }
+    AcquirerError:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, enum: [internal_error, unavailable] }
+        message: { type: string }

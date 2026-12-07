@@ -10,12 +10,15 @@
  *   A person counts once. The sign-off is met when enough distinct allowed people approve and nobody rejects.
  * - A stage that sets `requireCriteria` also needs every accepted acceptance criterion proven at it (criteria.ts): a
  *   failing criterion blocks, missing evidence (no gate run, no criteria, no approved manual run) waits.
+ * - A stage that sets `requireJourneys` also needs each named journey passed at it on the release's own digests
+ *   (journeys.ts): a failed journey blocks, missing evidence (no run that counts, a partial run) waits.
  * - A release may enter stage k when stage k-1 is promoted and, at k-1, no service failed or was rejected (blocked),
  *   nothing is pending or missing (waiting), else it is eligible. A stage after one not promoted is not reached.
  */
 import type { Release, ReleaseServiceStatus, ReleaseSignOff, ReleaseStageStatus, Stage } from '../../src/api/types.ts';
 import { criteriaRule, type ReleaseCriteriaData } from './criteria.ts';
 import type { ReleaseRecord } from './fixtures.ts';
+import { journeyRule, type ReleaseJourneyData } from './journeys.ts';
 
 /** Each person's latest sign-off at a stage, oldest first. */
 export function latestSignOffs(rec: ReleaseRecord, stage: string): ReleaseSignOff[] {
@@ -42,6 +45,7 @@ export function leaving(
   rec: ReleaseRecord,
   policy: Stage,
   criteria?: ReleaseCriteriaData[string],
+  journeys?: ReleaseJourneyData[string],
 ): { state: 'blocked' | 'waiting' | 'clear'; reasons: string[] } {
   const services = servicesAt(rec, policy.name);
   const signOffs = latestSignOffs(rec, policy.name).filter((s) => policy.signOff.roles.includes(s.role));
@@ -59,6 +63,11 @@ export function leaving(
     blocked.push(...rule.blocked);
     waiting.push(...rule.waiting);
   }
+  if (policy.requireJourneys.length > 0) {
+    const rule = journeyRule(policy.name, policy.requireJourneys, rec, journeys?.[policy.name]);
+    blocked.push(...rule.blocked);
+    waiting.push(...rule.waiting);
+  }
   if (approvers < policy.signOff.required)
     waiting.push(
       `${policy.name} needs ${policy.signOff.required} sign-off(s) from distinct people; ${approvers} so far`,
@@ -73,6 +82,7 @@ export function releaseOf(
   rec: ReleaseRecord,
   stages: readonly Stage[],
   criteria?: ReleaseCriteriaData[string],
+  journeys?: ReleaseJourneyData[string],
 ): Release {
   const promoted: boolean[] = [];
   const status: ReleaseStageStatus[] = stages.map((policy, k) => {
@@ -106,7 +116,7 @@ export function releaseOf(
         promotedBy: null,
         reasons: [`The release is not on ${prev?.name ?? 'the stage before'} yet`],
       };
-    const before = leaving(rec, prev, criteria);
+    const before = leaving(rec, prev, criteria, journeys);
     return {
       ...own,
       state: before.state === 'clear' ? ('eligible' as const) : before.state,
@@ -142,10 +152,11 @@ export function checkPromotion(
   stages: readonly Stage[],
   to: string,
   criteria?: ReleaseCriteriaData[string],
+  journeys?: ReleaseJourneyData[string],
 ): PromotionCheck {
   const index = stages.findIndex((s) => s.name === to);
   if (index < 0) return { kind: 'unknown' };
-  const ladder = releaseOf(rec, stages, criteria).ladder;
+  const ladder = releaseOf(rec, stages, criteria, journeys).ladder;
   const reached = ladder.reduce((at, s, i) => (s.state === 'promoted' ? i : at), 0);
   if (index <= reached) return { kind: 'already', stage: to };
   if (index !== reached + 1)

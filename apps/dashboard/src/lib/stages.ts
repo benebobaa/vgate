@@ -15,6 +15,7 @@ import type {
   StageLadderInput,
   StageState,
 } from '../api/types.ts';
+import { journeyListChecks } from './journeys.ts';
 import type { Tone } from './outcome.ts';
 
 /** The bundle `stage` pattern (StageName in the contract). */
@@ -118,6 +119,8 @@ export interface StageDraft {
   roles: SignOffRole[];
   /** Leaving this stage needs every accepted acceptance criterion proven here (docs/criteria.md). */
   requireCriteria: boolean;
+  /** Leaving this stage needs each of these journeys passed here on the release's builds (docs/journeys.md). */
+  requireJourneys: string[];
 }
 
 export function draftsOf(stages: readonly Stage[], newKey: () => string): StageDraft[] {
@@ -128,6 +131,8 @@ export function draftsOf(stages: readonly Stage[], newKey: () => string): StageD
     roles: SIGN_OFF_ROLES.filter((r) => s.signOff.roles.includes(r)),
     // Carried through the edit: saving a ladder never switches a stage's criteria policy on or off by accident.
     requireCriteria: s.requireCriteria === true,
+    // Carried through the edit too: saving a ladder never drops the journeys a stage requires.
+    requireJourneys: Array.isArray(s.requireJourneys) ? [...s.requireJourneys] : [],
   }));
 }
 
@@ -144,13 +149,24 @@ export function moveStage<T>(rows: readonly T[], index: number, delta: -1 | 1): 
 export type LadderProblem = 'empty' | 'tooMany';
 export type StageNameProblem = 'required' | 'invalid' | 'duplicate';
 
+export interface StageChecks {
+  name: StageNameProblem | null;
+  required: 'range' | null;
+  roles: 'needed' | null;
+  /** The required journeys: names that are no journey names, names listed twice, or more than the contract allows. */
+  journeys: { invalid: string[]; duplicates: string[]; tooMany: boolean } | null;
+}
+
 export interface LadderChecks {
   ladder: LadderProblem | null;
-  stages: Array<{ name: StageNameProblem | null; required: 'range' | null; roles: 'needed' | null }>;
+  stages: StageChecks[];
   ok: boolean;
 }
 
-/** The contract's rules for a ladder (StageLadderInput, SignOffPolicy): 1 to 10 uniquely named stages, 0 to 5 sign-offs. */
+/**
+ * The contract's rules for a ladder (StageLadderInput, SignOffPolicy): 1 to 10 uniquely named stages, 0 to 5 sign-offs,
+ * and for each stage's `requireJourneys` journey names, unique, at most 50.
+ */
 export function ladderProblems(drafts: readonly StageDraft[]): LadderChecks {
   const names = drafts.map((d) => d.name.trim());
   const nameProblem = (name: string, i: number): StageNameProblem | null =>
@@ -160,10 +176,17 @@ export function ladderProblems(drafts: readonly StageDraft[]): LadderChecks {
     required:
       Number.isInteger(d.required) && d.required >= 0 && d.required <= LADDER_LIMITS.maxRequired ? null : 'range',
     roles: d.required > 0 && d.roles.length === 0 ? 'needed' : null,
+    journeys: ((c) => (c.ok ? null : { invalid: c.invalid, duplicates: c.duplicates, tooMany: c.tooMany }))(
+      journeyListChecks(d.requireJourneys),
+    ),
   }));
   const ladder: LadderProblem | null =
     drafts.length < LADDER_LIMITS.minStages ? 'empty' : drafts.length > LADDER_LIMITS.maxStages ? 'tooMany' : null;
-  return { ladder, stages, ok: ladder === null && stages.every((s) => !s.name && !s.required && !s.roles) };
+  return {
+    ladder,
+    stages,
+    ok: ladder === null && stages.every((s) => !s.name && !s.required && !s.roles && !s.journeys),
+  };
 }
 
 export function ladderInput(drafts: readonly StageDraft[]): StageLadderInput {
@@ -172,6 +195,7 @@ export function ladderInput(drafts: readonly StageDraft[]): StageLadderInput {
       name: d.name.trim(),
       signOff: { required: d.required, roles: SIGN_OFF_ROLES.filter((r) => d.roles.includes(r)) },
       requireCriteria: d.requireCriteria,
+      requireJourneys: d.requireJourneys,
     })),
   };
 }

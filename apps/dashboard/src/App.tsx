@@ -49,6 +49,11 @@ const router = createBrowserRouter([
         lazy: () =>
           import('./pages/criteria/ReleaseCriteriaPrint.tsx').then((m) => ({ Component: m.ReleaseCriteriaPrint })),
       },
+      {
+        path: 'p/:slug/releases/:version/journeys/print',
+        lazy: () =>
+          import('./pages/journeys/ReleaseJourneysPrint.tsx').then((m) => ({ Component: m.ReleaseJourneysPrint })),
+      },
     ],
   },
   {
@@ -74,6 +79,10 @@ const router = createBrowserRouter([
       {
         path: 'p/:slug/criteria',
         lazy: () => import('./pages/criteria/Criteria.tsx').then((m) => ({ Component: m.Criteria })),
+      },
+      {
+        path: 'p/:slug/journeys',
+        lazy: () => import('./pages/journeys/Journeys.tsx').then((m) => ({ Component: m.Journeys })),
       },
       {
         path: 'p/:slug/agents',

@@ -1,0 +1,195 @@
+# example-payments (services/example-payments/app/server.ts): the fictional shop's payment service.
+# Implements the exact POST /charges contract vendored by example-orders (services/example-orders/deps/payments.openapi.yaml),
+# plus health and read endpoints for inspection and journey checks.
+openapi: 3.1.0
+info:
+  title: Payments API (framework cross-service journey reference)
+  version: 1.0.0
+security:
+  - apiKey: []
+paths:
+  /health:
+    get:
+      operationId: health
+      security: []
+      responses:
+        '200':
+          description: The service is up and reaches its database
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+  /charges:
+    post:
+      operationId: createCharge
+      description: Charges a card through the card acquirer, stores the captured payment, and publishes payments.captured. Idempotent on reference.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChargeRequest'
+      responses:
+        '201':
+          description: The charge succeeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Charge'
+        '400':
+          description: The request is malformed or reuses a reference for a different charge
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          description: The charge was declined
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Decline'
+        '500':
+          description: The provider failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderError'
+        '503':
+          description: The provider is temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderError'
+    get:
+      operationId: listCharges
+      description: Lists captured charges, optionally filtered by reference or customer.
+      parameters:
+        - name: reference
+          in: query
+          required: false
+          schema: { type: string, pattern: '^[A-Za-z0-9._-]{1,128}$' }
+        - name: customer
+          in: query
+          required: false
+          schema: { type: string, pattern: '^[A-Za-z0-9._-]{1,128}$' }
+      responses:
+        '200':
+          description: Matching captured charges
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChargeList'
+        '400':
+          description: Invalid filter query parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /charges/{chargeId}:
+    parameters:
+      - name: chargeId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getCharge
+      description: Returns a single captured charge by id.
+      responses:
+        '200':
+          description: The captured charge
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChargeDetail'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No charge with that id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotFoundError'
+components:
+  securitySchemes:
+    apiKey:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+  responses:
+    Unauthorized:
+      description: No API key, or an unknown one
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AuthError'
+  schemas:
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [UP] }
+    ChargeRequest:
+      type: object
+      additionalProperties: false
+      required: [amount, currency, customer, reference]
+      properties:
+        amount: { type: integer, minimum: 1 }
+        currency: { type: string, enum: [IDR, USD] }
+        customer: { type: string, minLength: 1 }
+        reference: { type: string, minLength: 1, description: The caller's idempotency reference }
+    Charge:
+      type: object
+      required: [id, status, amount, currency]
+      properties:
+        id: { type: string, pattern: '^ch_[A-Za-z0-9._-]+$' }
+        status: { type: string, enum: [succeeded] }
+        amount: { type: integer }
+        currency: { type: string, enum: [IDR, USD] }
+    ChargeDetail:
+      type: object
+      required: [id, status, amount, currency, customer, reference, acquirerRef, capturedAt]
+      properties:
+        id: { type: string, pattern: '^ch_[A-Za-z0-9._-]+$' }
+        status: { type: string, enum: [succeeded] }
+        amount: { type: integer, minimum: 1 }
+        currency: { type: string, enum: [IDR, USD] }
+        customer: { type: string, minLength: 1 }
+        reference: { type: string, minLength: 1 }
+        acquirerRef: { type: string, pattern: '^acq_[A-Za-z0-9._-]+$' }
+        capturedAt: { type: string, format: date-time }
+    ChargeList:
+      type: object
+      required: [charges]
+      properties:
+        charges:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChargeDetail'
+    Decline:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, enum: [card_declined, insufficient_funds, expired_card] }
+        message: { type: string }
+    ProviderError:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, enum: [invalid_request, internal_error, unavailable] }
+        message: { type: string }
+    AuthError:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, enum: [unauthorized] }
+        message: { type: string }
+    NotFoundError:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, enum: [not_found] }
+        message: { type: string }

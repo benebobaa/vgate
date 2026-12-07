@@ -20,6 +20,7 @@ const env = (name: string, fallback: string) => process.env[name] ?? fallback;
 const port = Number(env('ORDERS_PORT', '8091'));
 const clerkKey = env('ORDERS_CLERK_KEY', 'clerk-key');
 const paymentsUrl = env('ORDERS_PAYMENTS_URL', 'http://localhost:58081');
+const paymentsKey = env('ORDERS_PAYMENTS_KEY', '');
 const paymentTimeoutMs = Number(env('ORDERS_PAYMENT_TIMEOUT_MS', '2000')); // rule 4
 const IDEMPOTENCY_TTL = 86_400; // rule 3
 const ORDER_CACHE_TTL = 300; // rule 7
@@ -116,9 +117,11 @@ const requestHash = (input: OrderInput) =>
 async function charge(input: OrderInput, reference: string): Promise<string> {
   let response: Response;
   try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (paymentsKey !== '') headers['X-Api-Key'] = paymentsKey;
     response = await fetch(`${paymentsUrl}/charges`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ amount: input.amount, currency: input.currency, customer: input.customerId, reference }),
       signal: AbortSignal.timeout(paymentTimeoutMs),
     });

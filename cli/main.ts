@@ -47,6 +47,8 @@ import {
   verifyCommand,
 } from './factory-commands.ts';
 import { gate, STEPS, VERDICT_FILE } from './gate.ts';
+import { journeyDownCommand, journeyStatusCommand, journeyUpCommand } from './journey-env.ts';
+import { JOURNEY_STEPS, journeyGate } from './journey-gate.ts';
 import { GUARD_FILE, guard } from './guard.ts';
 import { hook, hooks, parseHookEvent } from './hook.ts';
 import { HOOK_EVENTS } from '../packages/adapters/hook-protocol.ts';
@@ -128,18 +130,18 @@ const CATALOGUE = {
     },
     {
       name: 'up',
-      usage: `${CLI} up --service <name>`,
-      about: "Start the service's local stack and wait until it is healthy.",
+      usage: `${CLI} up --service <name> | --journey <name>`,
+      about: "Start the service's local stack or the journey's sealed environment and wait until it is healthy.",
     },
     {
       name: 'status',
-      usage: `${CLI} status --service <name>`,
-      about: 'Whether the stack is up and which build it runs.',
+      usage: `${CLI} status --service <name> | --journey <name>`,
+      about: 'Whether the stack or journey environment is up and which build it runs.',
     },
     {
       name: 'gate',
-      usage: `${CLI} gate --service <name> [--steps ${STEPS.join(',')}]`,
-      about: `Run the gate (every step, even after a failure) and write the verdict to ${VERDICT_FILE}. --steps runs a subset; such a verdict is marked incomplete.`,
+      usage: `${CLI} gate --service <name> [--steps ${STEPS.join(',')}] | ${CLI} gate --journey <name> [--env local|<env>] [--member-digest <member>=<sha256:...>]... [--steps ${JOURNEY_STEPS.join(',')}]`,
+      about: `Run the service or cross-service journey gate (every step, even after a failure) and write the verdict to ${VERDICT_FILE}. --steps runs a subset; such a verdict is marked incomplete.`,
     },
     {
       name: 'guard',
@@ -231,8 +233,8 @@ const CATALOGUE = {
     },
     {
       name: 'down',
-      usage: `${CLI} down --service <name>`,
-      about: 'Stop the local stack; its data is kept.',
+      usage: `${CLI} down --service <name> | --journey <name>`,
+      about: "Stop the service's local stack or remove the journey's sealed environment.",
     },
     {
       name: 'reset',
@@ -325,9 +327,9 @@ const CATALOGUE = {
     },
     {
       name: 'push',
-      usage: `${CLI} push [--reports <dir>] [--server <url>] [--project <slug>] [--stage <name>] [--kind <kind>] [--service <name>] [--build-digest <digest>] [--change <id>] [--cost-usd <n>] [--cost-input-tokens <n>] [--cost-output-tokens <n>] [--cost-agent <name>] [--job <id>] [--oidc github|gitlab [--audience <aud>]] [--dry-run] [--allow-insecure-http]`,
+      usage: `${CLI} push [--reports <dir>] [--server <url>] [--project <slug>] [--stage <name>] [--kind <kind>] [--service <name> | --journey <name>] [--build-digest <digest>] [--change <id>] [--cost-usd <n>] [--cost-input-tokens <n>] [--cost-output-tokens <n>] [--cost-agent <name>] [--job <id>] [--oidc github|gitlab [--audience <aud>]] [--dry-run] [--allow-insecure-http]`,
       about:
-        "Send the evidence vgate wrote to the reports directory to a vgate server: one bundle per document (verdict, guard, decision, resources, mutation, migrations, smoke, canary, verification, reproduction) with its screenshots, videos, traces, logs and JUnit, signed with the runner key; only the blobs the server lacks are uploaded, and pushing the same document again keeps one run. Reads only the files vgate writes, never a symlink or a file git tracks. Each bundle names its change (pr-<n>, mr-<n> or the branch; --change overrides) and whether it is a revert; --cost-* (or VGATE_AGENT_COST_USD, _INPUT_TOKENS, _OUTPUT_TOKENS, VGATE_AGENT_NAME) records what the agent's work cost, on one bundle of the push; --job <id> names the agent job the evidence answers. --oidc github|gitlab signs with a short-lived credential the server gives for the CI job's own OIDC token (no stored key; needs --server and --project, or VGATE_SERVER and VGATE_PROJECT_SLUG). --reports pushes a downloaded artifact and needs no project. Push from a separate job that never runs the pull request's code (docs/push.md). --dry-run prints the manifests and sends nothing. Exit 1 when a bundle was refused, 3 without credentials or a reachable server.",
+        "Send the evidence vgate wrote to the reports directory to a vgate server: one bundle per document (verdict, journey verdict, guard, decision, resources, mutation, migrations, smoke, canary, verification, reproduction) with its screenshots, videos, traces, logs and JUnit, signed with the runner key; only the blobs the server lacks are uploaded, and pushing the same document again keeps one run. Reads only the files vgate writes, never a symlink or a file git tracks. Each bundle names its change (pr-<n>, mr-<n> or the branch; --change overrides) and whether it is a revert; --cost-* (or VGATE_AGENT_COST_USD, _INPUT_TOKENS, _OUTPUT_TOKENS, VGATE_AGENT_NAME) records what the agent's work cost, on one bundle of the push; --job <id> names the agent job the evidence answers. --oidc github|gitlab signs with a short-lived credential the server gives for the CI job's own OIDC token (no stored key; needs --server and --project, or VGATE_SERVER and VGATE_PROJECT_SLUG). --reports pushes a downloaded artifact and needs no project. Push from a separate job that never runs the pull request's code (docs/push.md). --dry-run prints the manifests and sends nothing. Exit 1 when a bundle was refused, 3 without credentials or a reachable server.",
     },
     {
       name: 'release',
@@ -348,7 +350,11 @@ const CATALOGUE = {
     { flag: '--json', about: 'Print the result envelope as JSON on stdout and nothing else.' },
     { flag: '--quiet', about: 'Do not stream the output of steps and stacks to stderr (implied by --json).' },
     { flag: '--service <name>', about: 'The service; default: $SERVICE, or the only service of the project.' },
-    { flag: '--env <name>', about: 'The environment in service.yaml; default: $TEST_ENV, or local.' },
+    {
+      flag: '--journey <name>',
+      about: 'A cross-service journey (docs/journeys.md); mutually exclusive with --service.',
+    },
+    { flag: '--env <name>', about: 'The environment in service.yaml or journey.yaml; default: $TEST_ENV, or local.' },
     {
       flag: '--root <dir>',
       about: `The project; default: the nearest parent of the cwd holding a ${PROJECT_FILE}.`,
@@ -566,6 +572,7 @@ async function run(argv: string[]): Promise<Result> {
       'stage',
       'kind',
       'service',
+      'journey',
       'build-digest',
       'change',
       'reports',
@@ -577,6 +584,8 @@ async function run(argv: string[]): Promise<Result> {
       'audience',
     ] as const)
       if (args[flag] === true) throw new UsageError(`--${flag} needs a value`);
+    if (args.journey !== undefined && args.service !== undefined)
+      throw new UsageError('Pass --service or --journey, not both');
     let pushProject: ProjectConfig | undefined;
     try {
       pushProject = requireProject(str(args.root));
@@ -589,6 +598,7 @@ async function run(argv: string[]): Promise<Result> {
       stage: str(args.stage),
       kind: str(args.kind),
       service: str(args.service),
+      journey: str(args.journey),
       buildDigest: str(args['build-digest']),
       change: str(args.change),
       reports: str(args.reports),
@@ -662,7 +672,11 @@ async function run(argv: string[]): Promise<Result> {
 
   const project = requireProject(str(args.root));
   const root = project.root;
+  if (args.journey === true) throw new UsageError('--journey needs a name, e.g. --journey checkout');
   const serviceFlag = str(args.service);
+  const journeyFlag = str(args.journey);
+  if (args.journey !== undefined && args.service !== undefined)
+    throw new UsageError('Pass --service or --journey, not both');
 
   if (command === 'services') {
     const services = listServices(root);
@@ -881,6 +895,18 @@ async function run(argv: string[]): Promise<Result> {
       ?.split(',')
       .map((step) => step.trim())
       .filter(Boolean);
+    const memberDigests = repeatedFlag(argv, 'member-digest');
+    if (journeyFlag !== undefined) {
+      if (args.steps === true) throw new UsageError(`--steps needs a value: ${JOURNEY_STEPS.join(',')}`);
+      return journeyGate(project, runtime, {
+        journey: journeyFlag,
+        env: envName,
+        steps,
+        memberDigests,
+        live,
+      });
+    }
+    if (memberDigests.length > 0) throw new UsageError('--member-digest belongs to --journey');
     if (args.steps === true) throw new UsageError(`--steps needs a value: ${STEPS.join(',')}`);
     return gate(project, runtime, { service: resolveService(root, serviceFlag), env: envName, steps, live });
   }
@@ -982,6 +1008,14 @@ async function run(argv: string[]): Promise<Result> {
     return guard(root, { service, base: str(args.base) });
   }
   if ((STACK_ACTIONS as readonly string[]).includes(command)) {
+    if (journeyFlag !== undefined) {
+      if (command === 'up') return journeyUpCommand(project, journeyFlag, { live });
+      if (command === 'down') return journeyDownCommand(project, journeyFlag, { live });
+      if (command === 'status') return journeyStatusCommand(project, journeyFlag, { live });
+      throw new UsageError(
+        `reset does not apply to journeys: a sealed journey environment is disposable on every ${CLI} up --journey ${journeyFlag}`,
+      );
+    }
     return stack(project, runtime, {
       service: resolveService(root, serviceFlag),
       env: envName,

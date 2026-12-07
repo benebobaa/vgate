@@ -655,7 +655,7 @@ test.describe('the printed report', () => {
       .getByRole('region', { name: 'Acceptance criteria', exact: true })
       .getByLabel('Stage')
       .selectOption('uat');
-    await page.getByRole('link', { name: 'Print view' }).click();
+    await page.locator('#criteria').getByRole('link', { name: 'Print view' }).click();
     await expect(page).toHaveURL(/\/releases\/1\.4\.0\/criteria\/print\?stage=uat&lang=en$/);
     await expect(page.getByRole('heading', { name: 'Acceptance report', level: 1 })).toBeVisible();
     await page.getByRole('link', { name: 'Back to the release' }).click();

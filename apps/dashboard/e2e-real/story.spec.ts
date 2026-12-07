@@ -20,11 +20,14 @@ import type {
   Me,
   ReadToken,
   Release,
+  ProjectJourneys,
   ReleaseCriteria,
+  ReleaseJourneys,
   ReleasePage,
   RunDetail,
   SetupState,
   Stats,
+  StageJourneys,
   StageLadder,
 } from '../src/api/types.ts';
 import { shopScreenshot } from '../e2e/support/png.ts';
@@ -51,6 +54,13 @@ import {
   repoHead,
   tamperWithCriteria,
 } from './support/criteria.ts';
+import {
+  JOURNEY,
+  JOURNEY_PAYMENTS_DIGEST,
+  JOURNEY_RELEASE,
+  journeyRun,
+  type JourneyRunOptions,
+} from './support/journey.ts';
 import {
   ORDERS,
   ORDERS_DIGEST,
@@ -975,9 +985,14 @@ test('ladder: the admin defines sit, uat and production in Settings, Stage ladde
 
   const ladder = await get<StageLadder>(admin, `/api/v1/projects/${SLUG}/stages`);
   expect(ladder.stages).toEqual([
-    { name: 'sit', requireCriteria: false, signOff: { required: 1, roles: ['qa_lead', 'admin'] } },
-    { name: 'uat', requireCriteria: false, signOff: { required: 1, roles: ['stakeholder'] } },
-    { name: 'production', requireCriteria: false, signOff: { required: 2, roles: ['qa_lead', 'admin'] } },
+    { name: 'sit', requireCriteria: false, requireJourneys: [], signOff: { required: 1, roles: ['qa_lead', 'admin'] } },
+    { name: 'uat', requireCriteria: false, requireJourneys: [], signOff: { required: 1, roles: ['stakeholder'] } },
+    {
+      name: 'production',
+      requireCriteria: false,
+      requireJourneys: [],
+      signOff: { required: 2, roles: ['qa_lead', 'admin'] },
+    },
   ]);
   expect(ladder.updatedBy).toBe(ADMIN.name);
   await admin.reload();
@@ -1508,9 +1523,14 @@ test('criteria: the admin makes sit require them in Settings, Stage ladder; a st
   // Only sit changed, and the sign-off rules next to it are as they were.
   const ladder = await get<StageLadder>(admin, `/api/v1/projects/${SLUG}/stages`);
   expect(ladder.stages).toMatchObject([
-    { name: 'sit', requireCriteria: true, signOff: { required: 1, roles: ['qa_lead', 'admin'] } },
-    { name: 'uat', requireCriteria: false, signOff: { required: 1, roles: ['stakeholder'] } },
-    { name: 'production', requireCriteria: false, signOff: { required: 2, roles: ['qa_lead', 'admin'] } },
+    { name: 'sit', requireCriteria: true, requireJourneys: [], signOff: { required: 1, roles: ['qa_lead', 'admin'] } },
+    { name: 'uat', requireCriteria: false, requireJourneys: [], signOff: { required: 1, roles: ['stakeholder'] } },
+    {
+      name: 'production',
+      requireCriteria: false,
+      requireJourneys: [],
+      signOff: { required: 2, roles: ['qa_lead', 'admin'] },
+    },
   ]);
   await admin.reload();
   await expect(admin.locator('.stage-row').nth(0).getByLabel('Require acceptance criteria')).toBeChecked();
@@ -1846,6 +1866,371 @@ test('criteria: the print view is the acceptance report, in Bahasa Indonesia and
   await expect(sheet).toContainText(`[${AUTO}] paying a cart creates an order`);
   await expectAccessible(admin);
   await admin.screenshot({ path: test.info().outputPath('real-criteria-report.png'), fullPage: true });
+});
+
+// ------------------------------------------------------------------------------------------------ M5: journeys
+// docs/journeys.md against the real server and the real CLI: a stage that requires the journey `checkout`, release
+// 1.2.0 with no journey run, runs that are stored and do not count (another commit, partial, the wrong digest), the
+// run that does, and what a newer run changes. The journey gate itself needs Docker and the services: the reports it
+// writes (verdict.json with the journey block, the JUnit, the logs) are crafted, and `vgate push` sends them as the
+// bundle of kind journey a CI job would. Release 1.2.0 builds `orders` on the digest release 1.1.0 already has proven
+// (criteria, decision), so that the journey is the one thing keeping uat waiting. The criteria stories above must have
+// run. VGATE_E2E_M5=0 skips these (a server and CLI built before M5).
+const M5 = process.env.VGATE_E2E_M5 !== '0';
+const SKIP_M5 = 'VGATE_E2E_M2C=0, VGATE_E2E_M4=0 or VGATE_E2E_M5=0: a server without the ladder, criteria or journeys';
+const jrPath = `/api/v1/projects/${SLUG}/releases/${JOURNEY_RELEASE}`;
+const jrReasons = {
+  noRun: `${JOURNEY} has no journey run of the release commit at sit`,
+  bare: `${JOURNEY} at sit is partial: orders ran without a build digest, and a partial run never counts`,
+  bareDigest: `${JOURNEY} at sit ran orders without a build digest, not the release's ${M4_DIGEST}`,
+  steps: `${JOURNEY} at sit is partial: it left gate steps out, and a partial run never counts`,
+  otherDigest: `${JOURNEY} at sit ran orders on ${ORDERS_OTHER_DIGEST} not the release's ${M4_DIGEST}`,
+  failed: `${JOURNEY} failed at sit`,
+};
+let jrGoodRunId = '';
+
+const jrRelease = () => get<Release>(admin, jrPath);
+/** The release's journeys at sit, the only stage it has reached. */
+async function jrSit(): Promise<StageJourneys> {
+  const view = await get<ReleaseJourneys>(admin, `${jrPath}/journeys`);
+  expect(view.version).toBe(JOURNEY_RELEASE);
+  expect(view.stages.map((s) => s.stage)).toEqual(['sit']);
+  return view.stages[0] as StageJourneys;
+}
+const jrCheck = () =>
+  vgate(
+    ['promote', '--release', JOURNEY_RELEASE, '--to', 'uat', '--check', '--server', state.url, '--project', SLUG],
+    home,
+    { VGATE_READ_TOKEN: readToken },
+  );
+const jrRunIds = async () =>
+  (
+    await get<{ items: Array<{ id: string }> }>(
+      admin,
+      `/api/v1/projects/${SLUG}/runs?kind=journey&stage=sit&service=${JOURNEY}`,
+    )
+  ).items.map((r) => r.id);
+
+/** The real `vgate push` of one journey run on the shared sit environment, as the CI job of a push to main. */
+function pushJourney(name: string, opts: JourneyRunOptions) {
+  const dir = join(state.tmp, `journey-${name}`);
+  journeyRun(dir, opts);
+  return vgate(['push', '--root', dir, '--project', SLUG, '--stage', 'sit'], home, mainBranchEnv(opts.sha, state.tmp));
+}
+/** Pushes a journey run, checks the CLI took it and the server stored one run more; returns the new run's id. */
+async function pushStored(name: string, opts: JourneyRunOptions) {
+  const before = await jrRunIds();
+  const pushed = pushJourney(name, opts);
+  expect(pushed.code, `${pushed.stdout}\n${pushed.stderr}`).toBe(0);
+  expect(pushed.json?.ok).toBe(true);
+  const after = await jrRunIds();
+  expect(after).toHaveLength(before.length + 1);
+  return after.find((id) => !before.includes(id)) ?? '';
+}
+
+const jrOpen = async (page: Page) => {
+  await page.goto(`/p/${SLUG}/releases/${JOURNEY_RELEASE}`);
+  await expect(page.getByRole('heading', { name: JOURNEY_RELEASE, level: 1 })).toBeVisible();
+};
+const jrChip = (page: Page, stage: string) =>
+  page
+    .getByRole('list', { name: `Stage ladder of release ${JOURNEY_RELEASE}` })
+    .locator('.ladder__chip', { hasText: stage });
+const jrStage = (page: Page) => page.locator('section#journeys .jr-stage');
+const jrEntry = (page: Page) => jrStage(page).locator(`.jr-entry[data-journey="${JOURNEY}"]`);
+
+test('journeys: the admin makes sit require checkout in Settings, Stage ladder; a stakeholder only reads that', async () => {
+  test.skip(!M2C || !M4 || !M5, SKIP_M5);
+  await admin.goto(`/p/${SLUG}/settings/stages`);
+  const sit = admin.locator('.stage-row').nth(0);
+  await expect(sit.getByLabel('Stage name')).toHaveValue('sit');
+  await expect(sit).toContainText('No journey required');
+  await expect(admin.locator('.stage-row').nth(1)).toContainText('No journey required');
+
+  // A name that is not a journey name is not added, and says why; Enter adds a name and does not save the ladder.
+  await sit.getByLabel('Journey name').fill('Checkout!');
+  await sit.getByRole('button', { name: 'Add journey' }).click();
+  await expect(sit.getByText('Not a journey name: Checkout!')).toBeVisible();
+  await expect(sit.getByRole('list', { name: 'Journeys required at sit' })).toHaveCount(0);
+  await sit.getByLabel('Journey name').fill(JOURNEY);
+  await sit.getByLabel('Journey name').press('Enter');
+  await expect(sit.getByRole('list', { name: 'Journeys required at sit' })).toContainText(JOURNEY);
+  expect((await get<StageLadder>(admin, `/api/v1/projects/${SLUG}/stages`)).stages[0]?.requireJourneys).toEqual([]);
+  await expectAccessible(admin);
+  await admin.getByRole('button', { name: 'Save the ladder' }).click();
+  await expect(admin.getByText('Stage ladder saved.')).toBeVisible();
+
+  // Only sit changed; the criteria and sign-off rules next to it are as they were.
+  const ladder = await get<StageLadder>(admin, `/api/v1/projects/${SLUG}/stages`);
+  expect(ladder.stages).toMatchObject([
+    {
+      name: 'sit',
+      requireCriteria: true,
+      requireJourneys: [JOURNEY],
+      signOff: { required: 1, roles: ['qa_lead', 'admin'] },
+    },
+    { name: 'uat', requireCriteria: false, requireJourneys: [], signOff: { required: 1, roles: ['stakeholder'] } },
+    {
+      name: 'production',
+      requireCriteria: false,
+      requireJourneys: [],
+      signOff: { required: 2, roles: ['qa_lead', 'admin'] },
+    },
+  ]);
+  await admin.reload();
+  await expect(
+    admin.locator('.stage-row').nth(0).getByRole('list', { name: 'Journeys required at sit' }),
+  ).toContainText(JOURNEY);
+  await expect(admin.locator('.stage-row').nth(0).getByLabel('Require acceptance criteria')).toBeChecked();
+
+  await inEnglish(stakeholder);
+  await stakeholder.goto(`/p/${SLUG}/settings/stages`);
+  await expect(stakeholder.getByLabel('Journey name')).toHaveCount(0);
+  await expect(stakeholder.getByRole('button', { name: 'Add journey' })).toHaveCount(0);
+  await expect(stakeholder.locator('.stage-row').nth(0)).toContainText('Required journeys');
+  await expect(
+    stakeholder.locator('.stage-row').nth(0).getByRole('list', { name: 'Journeys required at sit' }),
+  ).toContainText(JOURNEY);
+  await expect(stakeholder.locator('.stage-row').nth(1)).toContainText('No journey required');
+  // The server does not trust the page: the stakeholder cannot empty the list with a direct call either.
+  const refused = await send(stakeholder, 'PUT', `/api/v1/projects/${SLUG}/stages`, {
+    stages: ladder.stages.map((s) => ({ ...s, requireJourneys: [] })),
+  });
+  expect(refused.status()).toBe(403);
+  expect((await get<StageLadder>(admin, `/api/v1/projects/${SLUG}/stages`)).stages[0]?.requireJourneys).toEqual([
+    JOURNEY,
+  ]);
+});
+
+test('journeys: release 1.2.0 has no journey run, so uat is held back with the server’s reason and the page says no run counts', async () => {
+  test.skip(!M2C || !M4 || !M5, SKIP_M5);
+  const created = vgate(
+    [
+      'release',
+      'create',
+      '--version',
+      JOURNEY_RELEASE,
+      '--build',
+      `${M4_SERVICE}=${M4_DIGEST}`,
+      '--commit',
+      repoHead(),
+    ],
+    home,
+  );
+  expect(created.code, `${created.stdout}\n${created.stderr}`).toBe(0);
+  // The other things sit asks for: the QA lead signs. The decision and the criteria are on the build already.
+  const signed = await send(engineer, 'POST', `${jrPath}/signoffs`, {
+    stage: 'sit',
+    decision: 'approve',
+    comment: 'SIT sheet reviewed: checkout works end to end.',
+  });
+  expect(signed.ok(), await signed.text()).toBe(true);
+
+  // Missing evidence never passes: no journey run at all.
+  const sit = await jrSit();
+  expect(sit).toMatchObject({
+    stage: 'sit',
+    required: [JOURNEY],
+    met: false,
+    reasons: [jrReasons.noRun],
+    journeys: [{ journey: JOURNEY, required: true, run: null, reasons: [jrReasons.noRun] }],
+  });
+  const waiting = (await jrRelease()).ladder[1];
+  expect(waiting).toMatchObject({ stage: 'uat', state: 'waiting', reasons: [jrReasons.noRun] });
+  const asked = jrCheck();
+  expect(asked.code, `${asked.stdout}\n${asked.stderr}`).toBe(1);
+  expect(checkData(asked)).toMatchObject({ state: 'waiting', reasons: [jrReasons.noRun] });
+
+  await jrOpen(admin);
+  await expect(jrChip(admin, 'uat')).toContainText('Waiting');
+  await expect(card(admin, 'uat').locator('.stage-card__reasons')).toContainText(jrReasons.noRun);
+  await expect(jrStage(admin)).toHaveCount(1);
+  await expect(jrStage(admin)).toContainText('1 journey required');
+  await expect(jrStage(admin).locator('.jr-stage-state')).toHaveText('Waiting');
+  await expect(jrStage(admin).locator('.crit-stage__reasons').getByText(jrReasons.noRun)).toBeVisible();
+  await expect(jrEntry(admin).locator('.chip', { hasText: 'Required' })).toBeVisible();
+  await expect(jrEntry(admin).getByText('No run counts for this release at this stage.')).toBeVisible();
+  await expect(jrEntry(admin).locator('.jr-norun').getByText(jrReasons.noRun)).toBeVisible();
+  await expectAccessible(admin);
+});
+
+test('journeys: runs the server stores but does not count: another commit, a member without a digest, steps left out, another digest', async () => {
+  test.skip(!M2C || !M4 || !M5, SKIP_M5);
+  const sha = repoHead();
+  const notCounted = async (reasons: string[], runId?: string) => {
+    const sit = await jrSit();
+    expect(sit).toMatchObject({ met: false, reasons, journeys: [{ journey: JOURNEY, run: null, reasons }] });
+    expect(runId === undefined || (await jrRunIds()).includes(runId)).toBe(true);
+    expect((await jrRelease()).ladder[1]).toMatchObject({ stage: 'uat', state: 'waiting', reasons });
+    const asked = jrCheck();
+    expect(asked.code, `${asked.stdout}\n${asked.stderr}`).toBe(1);
+    expect(checkData(asked)).toMatchObject({ state: 'waiting', reasons });
+  };
+
+  // A clean run of another commit on the right digests (a branch build) is evidence of that commit, not of the
+  // release: the CLI sends it and the server files it under its own commit, where it never counts for 1.2.0.
+  const elsewhere = await pushStored('other-commit', { sha: 'b'.repeat(40), marker: 1, ordersDigest: M4_DIGEST });
+  const filed = await get<RunDetail>(admin, `/api/v1/runs/${elsewhere}`);
+  expect(filed).toMatchObject({ kind: 'journey', service: JOURNEY, stage: 'sit', outcome: 'passed' });
+  expect(filed.commit.sha).toBe('b'.repeat(40));
+  await notCounted([jrReasons.noRun], elsewhere);
+
+  // A member that ran without a digest: partial. The CLI says so (outcome attention) and the server never counts it.
+  const bare = await pushStored('partial-bare', { sha, marker: 2, ordersDigest: null, complete: false });
+  expect(await get<RunDetail>(admin, `/api/v1/runs/${bare}`)).toMatchObject({ kind: 'journey', outcome: 'attention' });
+  await notCounted([jrReasons.bare, jrReasons.bareDigest], bare);
+
+  // A run that left steps out is partial too, even when every member names its digest.
+  const left = await pushStored('partial-steps', { sha, marker: 3, ordersDigest: M4_DIGEST, complete: false });
+  await notCounted([jrReasons.steps], left);
+
+  // Complete and passing, but orders ran on another build than the release's.
+  const wrong = await pushStored('other-digest', { sha, marker: 4, ordersDigest: ORDERS_OTHER_DIGEST });
+  expect(await get<RunDetail>(admin, `/api/v1/runs/${wrong}`)).toMatchObject({ kind: 'journey', outcome: 'passed' });
+  await notCounted([jrReasons.otherDigest], wrong);
+
+  // What a person sees: the stage waits, and the run listed is not shown as the one that counts.
+  await jrOpen(admin);
+  await expect(jrChip(admin, 'uat')).toContainText('Waiting');
+  await expect(card(admin, 'uat').locator('.stage-card__reasons')).toContainText(jrReasons.otherDigest);
+  await expect(jrStage(admin).locator('.jr-stage-state')).toHaveText('Waiting');
+  await expect(jrStage(admin).locator('.crit-stage__reasons').getByText(jrReasons.otherDigest)).toBeVisible();
+  await expect(jrEntry(admin).getByText('No run counts for this release at this stage.')).toBeVisible();
+  await expect(jrEntry(admin).getByText('The run that counts')).toHaveCount(0);
+  await expect(jrEntry(admin).locator('.jr-status')).toHaveCount(0);
+  await expectAccessible(admin);
+
+  // The Journeys page is about the branch, not the release: its newest run on main is the partial-free one just
+  // pushed. A partial run is not drawn as passed there either.
+  await admin.goto(`/p/${SLUG}/journeys`);
+  await expect(admin.getByRole('heading', { name: 'Journeys', level: 1 })).toBeVisible();
+  await expect(admin.getByRole('heading', { name: JOURNEY, level: 2 })).toBeVisible();
+  await expect(admin.locator('.jr-status')).toHaveText('Passed');
+  const partial = await pushStored('partial-last', { sha, marker: 5, ordersDigest: null, complete: false });
+  await admin.reload();
+  await expect(admin.locator('.jr-status')).toHaveText('Needs a person');
+  await expect(admin.locator('.jr-partial')).toBeVisible();
+  await expect(admin.locator('.jr-nodigest')).toBeVisible();
+  const branch = await get<ProjectJourneys>(admin, `/api/v1/projects/${SLUG}/journeys?branch=main`);
+  expect(branch.journeys).toMatchObject([{ journey: JOURNEY, runId: partial, partial: true, outcome: 'attention' }]);
+  await expectAccessible(admin);
+  // The release still has no run that counts; its reasons are those of the newest run of its commit.
+  await notCounted([jrReasons.bare, jrReasons.bareDigest], partial);
+  await jrOpen(admin);
+  await expect(jrStage(admin).locator('.crit-stage__reasons').getByText(jrReasons.bare)).toBeVisible();
+  await expect(jrStage(admin).locator('.crit-stage__reasons').getByText(jrReasons.bareDigest)).toBeVisible();
+});
+
+test('journeys: a complete passing run of the release commit on its digests counts; uat is eligible and promote --check lists no journey', async () => {
+  test.skip(!M2C || !M4 || !M5, SKIP_M5);
+  jrGoodRunId = await pushStored('good', { sha: repoHead(), marker: 6, ordersDigest: M4_DIGEST });
+
+  const sit = await jrSit();
+  expect(sit).toMatchObject({ stage: 'sit', required: [JOURNEY], met: true, reasons: [] });
+  expect(sit.journeys).toHaveLength(1);
+  expect(sit.journeys[0]).toMatchObject({ journey: JOURNEY, required: true, reasons: [] });
+  expect(sit.journeys[0]?.run).toMatchObject({
+    journey: JOURNEY,
+    runId: jrGoodRunId,
+    commitSha: repoHead(),
+    env: 'sit',
+    sealed: false,
+    verdict: 'pass',
+    outcome: 'passed',
+    partial: false,
+    members: [
+      { name: 'orders', service: 'orders', digest: M4_DIGEST },
+      { name: 'payments', service: 'payments', digest: JOURNEY_PAYMENTS_DIGEST },
+    ],
+    edges: [{ from: 'orders', dependency: 'payments', to: 'payments', contract: 'compatible', bytes: null }],
+    notRun: [],
+  });
+  const eligible = (await jrRelease()).ladder[1];
+  expect(eligible).toMatchObject({ stage: 'uat', state: 'eligible', reasons: [] });
+  const passed = jrCheck();
+  expect(passed.code, `${passed.stdout}\n${passed.stderr}`).toBe(0);
+  expect(checkData(passed)).toMatchObject({ state: 'eligible' });
+  expect(`${passed.stdout}`).not.toContain(JOURNEY);
+
+  await jrOpen(admin);
+  await expect(jrChip(admin, 'uat')).toContainText('Eligible');
+  await expect(card(admin, 'uat').locator('.stage-card__reasons')).toHaveCount(0);
+  await expect(jrStage(admin).locator('.jr-stage-state')).toHaveText('Met');
+  await expect(jrStage(admin).locator('.crit-stage__reasons')).toHaveCount(0);
+  await expect(jrStage(admin).getByText('Why not')).toHaveCount(0);
+  await expect(jrEntry(admin).locator('.jr-status')).toHaveText('Passed');
+  await expect(jrEntry(admin).getByText('No run counts for this release at this stage.')).toHaveCount(0);
+  await expect(jrEntry(admin).getByRole('link', { name: new RegExp(`^${jrGoodRunId.slice(0, 8)}`) })).toBeVisible();
+  await expect(jrEntry(admin).locator('.jr-facts')).toContainText('Shared: sit');
+  await expect(jrEntry(admin).locator('.jr-facts')).toContainText(repoHead().slice(0, 7));
+  const members = jrEntry(admin).getByRole('table', { name: `Members of ${JOURNEY}` });
+  await expect(members.locator('tbody tr', { hasText: 'orders' }).locator(`[title="${M4_DIGEST}"]`)).toBeVisible();
+  await expect(
+    members.locator('tbody tr', { hasText: 'payments' }).locator(`[title="${JOURNEY_PAYMENTS_DIGEST}"]`),
+  ).toBeVisible();
+  await expect(jrEntry(admin).getByRole('list', { name: `Wiring edges of ${JOURNEY}` })).toContainText(
+    'orders calls payments through payments',
+  );
+  await expect(jrEntry(admin).getByRole('list', { name: `Wiring edges of ${JOURNEY}` })).toContainText(
+    'Not measured on a shared environment',
+  );
+  await expectAccessible(admin);
+  await admin.screenshot({ path: test.info().outputPath('real-release-journeys-met.png'), fullPage: true });
+
+  // The Journeys page: the newest run on main is the good one, and the journey is passed.
+  await admin.goto(`/p/${SLUG}/journeys`);
+  await expect(admin.locator('.jr-status')).toHaveText('Passed');
+  await expect(admin.locator('.jr-partial')).toHaveCount(0);
+  expect((await get<ProjectJourneys>(admin, `/api/v1/projects/${SLUG}/journeys?branch=main`)).journeys).toMatchObject([
+    { journey: JOURNEY, runId: jrGoodRunId, partial: false, outcome: 'passed' },
+  ]);
+  await expectAccessible(admin);
+
+  // The print view of the report, in Bahasa Indonesia and in English.
+  await admin.goto(`/p/${SLUG}/releases/${JOURNEY_RELEASE}/journeys/print?stage=sit&lang=id`);
+  await expect(admin.getByRole('heading', { name: 'Laporan journey', level: 1 })).toBeVisible();
+  await expect(admin.getByRole('navigation')).toHaveCount(0);
+  await expect(admin.locator('.paper__sheet')).toContainText(JOURNEY_RELEASE);
+  await expect(admin.locator('.paper__sheet')).toContainText(M4_DIGEST);
+  await expect(admin.locator('.paper__sheet').getByRole('list', { name: 'Tahap' })).toContainText(
+    'sit: 1 journey wajib, terpenuhi',
+  );
+  await expectAccessible(admin);
+  await admin.goto(`/p/${SLUG}/releases/${JOURNEY_RELEASE}/journeys/print?stage=sit&lang=en`);
+  await expect(admin.getByRole('heading', { name: 'Journey report', level: 1 })).toBeVisible();
+  await expect(admin.locator('.paper__sheet').getByRole('list', { name: 'Stages' })).toContainText(
+    'sit: 1 journey required, met',
+  );
+  await expectAccessible(admin);
+});
+
+test('journeys: a newer partial run changes nothing; a newer failing run on the release’s build blocks uat', async () => {
+  test.skip(!M2C || !M4 || !M5, SKIP_M5);
+  // The newest run that counts is the one that decides: a newer run that does not count cannot take the stage back.
+  await pushStored('partial-after', { sha: repoHead(), marker: 7, ordersDigest: null, complete: false });
+  const still = await jrSit();
+  expect(still).toMatchObject({ met: true, reasons: [] });
+  expect(still.journeys[0]?.run?.runId).toBe(jrGoodRunId);
+  expect(jrCheck().code).toBe(0);
+
+  // A failing run that does count (the release's commit, complete, every member on its digest) is the newest one: the
+  // stage is blocked rather than waiting, and a pipeline is told no with the server's reason.
+  const failing = await pushStored('failing', { sha: repoHead(), marker: 8, ordersDigest: M4_DIGEST, verdict: 'fail' });
+  const sit = await jrSit();
+  expect(sit).toMatchObject({ met: false, reasons: [jrReasons.failed] });
+  expect(sit.journeys[0]?.run).toMatchObject({ runId: failing, outcome: 'failed', partial: false });
+  expect((await jrRelease()).ladder[1]).toMatchObject({ stage: 'uat', state: 'blocked', reasons: [jrReasons.failed] });
+  const asked = jrCheck();
+  expect(asked.code, `${asked.stdout}\n${asked.stderr}`).toBe(1);
+  expect(checkData(asked)).toMatchObject({ state: 'blocked', reasons: [jrReasons.failed] });
+
+  await jrOpen(admin);
+  await expect(jrChip(admin, 'uat')).toContainText('Blocked');
+  await expect(card(admin, 'uat').locator('.stage-card__reasons')).toContainText(jrReasons.failed);
+  await expect(jrStage(admin).locator('.jr-stage-state')).toHaveText('Blocked');
+  await expect(jrEntry(admin).locator('.jr-status')).toHaveText('Failed');
+  await expect(jrStage(admin).locator('.crit-stage__reasons').getByText(jrReasons.failed)).toBeVisible();
+  await expectAccessible(admin);
 });
 
 test('the server log has no errors', () => {
