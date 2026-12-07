@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<wsdl:definitions
+  xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/"
+  xmlns:soap12="http://schemas.xmlsoap.org/wsdl/soap12/"
+  xmlns:xs="http://www.w3.org/2001/XMLSchema"
+  xmlns:tns="urn:example:screening"
+  xmlns:st="urn:example:screening:types"
+  targetNamespace="urn:example:screening"
+  name="ScreeningDefinitions12"
+>
+  <wsdl:types>
+    <xs:schema targetNamespace="urn:example:screening" elementFormDefault="qualified">
+      <xs:import namespace="urn:example:screening:types" schemaLocation="common/types.xsd"/>
+
+      <xs:element name="ScreenCustomerRequest">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="customerId" type="st:CustomerId"/>
+            <xs:element name="fullName" type="xs:string"/>
+            <xs:element name="country" type="st:CountryCode"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+
+      <xs:element name="ScreenCustomerResponse">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="screeningId" type="xs:string"/>
+            <xs:element name="decision" type="st:ScreeningDecision"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+
+      <xs:element name="UnknownCustomerFault">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="customerId" type="st:CustomerId"/>
+            <xs:element name="reason" type="xs:string"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+    </xs:schema>
+  </wsdl:types>
+
+  <wsdl:message name="ScreenCustomerIn">
+    <wsdl:part name="parameters" element="tns:ScreenCustomerRequest"/>
+  </wsdl:message>
+  <wsdl:message name="ScreenCustomerOut">
+    <wsdl:part name="parameters" element="tns:ScreenCustomerResponse"/>
+  </wsdl:message>
+  <wsdl:message name="UnknownCustomerFaultMsg">
+    <wsdl:part name="fault" element="tns:UnknownCustomerFault"/>
+  </wsdl:message>
+
+  <wsdl:portType name="ScreeningPortType">
+    <wsdl:operation name="ScreenCustomer">
+      <wsdl:input message="tns:ScreenCustomerIn"/>
+      <wsdl:output message="tns:ScreenCustomerOut"/>
+      <wsdl:fault name="UnknownCustomer" message="tns:UnknownCustomerFaultMsg"/>
+    </wsdl:operation>
+  </wsdl:portType>
+
+  <wsdl:binding name="ScreeningSoap12Binding" type="tns:ScreeningPortType">
+    <soap12:binding style="document" transport="http://schemas.xmlsoap.org/soap/http"/>
+    <wsdl:operation name="ScreenCustomer">
+      <soap12:operation soapAction="urn:example:screening/ScreenCustomer"/>
+      <wsdl:input>
+        <soap12:body use="literal"/>
+      </wsdl:input>
+      <wsdl:output>
+        <soap12:body use="literal"/>
+      </wsdl:output>
+      <wsdl:fault name="UnknownCustomer">
+        <soap12:fault name="UnknownCustomer" use="literal"/>
+      </wsdl:fault>
+    </wsdl:operation>
+  </wsdl:binding>
+
+  <wsdl:service name="ScreeningService">
+    <wsdl:port name="ScreeningSoap12Port" binding="tns:ScreeningSoap12Binding">
+      <soap12:address location="https://kyc.example.test/soap12/screening"/>
+    </wsdl:port>
+  </wsdl:service>
+</wsdl:definitions>

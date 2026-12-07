@@ -16,11 +16,24 @@ import { DOMParser, XMLSerializer, type Document, type Element, type Node } from
 import { validateXML } from 'xmllint-wasm';
 
 const ELEMENT_NODE = 1;
-const TEXT_NODE = 3;
-const CDATA_NODE = 4;
+
+const ENTITY_OR_CHAR_REF = /^&(?:#[0-9]+|#x[0-9a-fA-F]+|[\p{L}_:][\p{L}\p{N}.:_-]*);/u;
+
+/** Rejects bare `&` outside comments, CDATA sections and PIs (xmldom silently accepts `A & B`). */
+function checkUnescapedAmpersands(text: string, where: string): void {
+  const stripped = text.replace(/<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->|<\?[\s\S]*?\?>/g, '');
+  let idx = stripped.indexOf('&');
+  while (idx !== -1) {
+    if (!ENTITY_OR_CHAR_REF.test(stripped.slice(idx))) {
+      throw new Error(`${where} is not well-formed XML: unescaped "&"`);
+    }
+    idx = stripped.indexOf('&', idx + 1);
+  }
+}
 
 /** Parses well-formed XML or throws with the parser's reason. */
 export function parseXml(text: string, where = 'XML'): Document {
+  checkUnescapedAmpersands(text, where);
   const errors: string[] = [];
   const parser = new DOMParser({
     onError: (level, message) => {
@@ -51,12 +64,9 @@ export function childElements(node: Node): Element[] {
   return out;
 }
 
-/** The concatenated text of an element (text and CDATA children only, as XPath's text() sees it). */
+/** The XPath 1.0 string-value of an element: all descendant text (and CDATA) in document order, comments ignored. */
 export function textOf(element: Element): string {
-  let text = '';
-  for (let child = element.firstChild; child; child = child.nextSibling)
-    if (child.nodeType === TEXT_NODE || child.nodeType === CDATA_NODE) text += child.nodeValue ?? '';
-  return text;
+  return element.textContent ?? '';
 }
 
 const NAME = /^[A-Za-z_][\w.-]*$/;
@@ -100,16 +110,29 @@ export function xmlMatches(doc: Document | Element, match: Record<string, string
   );
 }
 
-/** The XPath 1.0 WireMock evaluates for a local-name path: `//*[local-name()='A']/*[local-name()='b']/text()`. */
-export function localPathXPath(path: string): string {
-  const [first, ...rest] = parseLocalPath(path);
-  return `//*[local-name()='${first}']${rest.map((step) => `/*[local-name()='${step}']`).join('')}/text()`;
+/** An XPath 1.0 string literal for `value`, safe for single quotes, double quotes, or both. */
+export function xpathLiteral(value: string): string {
+  if (!value.includes("'")) return `'${value}'`;
+  if (!value.includes('"')) return `"${value}"`;
+  const parts: string[] = [];
+  const pieces = value.split("'");
+  pieces.forEach((piece, i) => {
+    if (piece.length > 0) parts.push(`'${piece}'`);
+    if (i < pieces.length - 1) parts.push(`"'"`);
+  });
+  return `concat(${parts.join(',')})`;
 }
 
-/** WireMock body patterns for a match: one `matchesXPath` with `equalTo` per value. */
+/** The XPath 1.0 selecting the elements of a local-name path: `//*[local-name()='A']/*[local-name()='b']`. */
+export function localPathXPath(path: string): string {
+  const [first, ...rest] = parseLocalPath(path);
+  return `//*[local-name()='${first}']${rest.map((step) => `/*[local-name()='${step}']`).join('')}`;
+}
+
+/** WireMock body patterns for a match: one `matchesXPath` predicate comparing each element's XPath string-value. */
 export function xmlBodyPatterns(match: Record<string, string | number | boolean>): unknown[] {
   return Object.entries(match).map(([path, value]) => ({
-    matchesXPath: { expression: localPathXPath(path), equalTo: String(value) },
+    matchesXPath: `${localPathXPath(path)}[.=${xpathLiteral(String(value))}]`,
   }));
 }
 
