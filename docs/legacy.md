@@ -219,8 +219,8 @@ environments:
         url: '{drop.url}' # sftp://user:password@host:port
         # hostKey: SHA256:… # the server's key as `ssh-keygen -lf` prints it; required for any host that is not loopback
         folders:
-          outbound: { format: deps/files/settlement.format.yaml } # files the service writes
-          inbound: { format: deps/files/recon.format.yaml } # files the service reads
+          outbound: { format: deps/files/settlement.format.yaml, direction: out } # files the service writes
+          inbound: { format: deps/files/recon.format.yaml, direction: in } # files the service reads
 ```
 
 A file format is a contract like any other:
@@ -260,6 +260,8 @@ feed the service a file the provider would never send); `expectFile(folder, patt
 wrote, checks it against the format and returns its parsed records; `list`, `read`, `remove`. Content can be given
 as records (`[{ type: 'detail', transferId, amount }]`), rendered by the format, or as text, parsed by it.
 
+- `direction` (optional), as on MQ queues: a test may not `drop` into an `out` folder (it would stand in for the
+  service's own file) nor `expectFile` in an `in` folder. A folder without a direction allows both.
 - A drop is written to a temporary name and renamed, so the service never reads half a file. After each test, the
   files it dropped that are still there unchanged are removed; a file the service took or replaced is left alone.
 - A format is checked when it loads: constants, enums and CSV headers must be representable in its `encoding`, a

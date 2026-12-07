@@ -57,11 +57,18 @@ export interface IbmMqDependency {
   queues: Record<string, MqQueue>;
 }
 
-export type MqDirection = 'out' | 'in';
+/** Which way messages or files flow, seen from the service: `out` it produces them, `in` it consumes them. */
+export type Direction = 'out' | 'in';
+export type MqDirection = Direction;
 
 export interface MqQueue {
   schema: string;
-  direction?: MqDirection;
+  direction?: Direction;
+}
+
+export interface SftpFolder {
+  format: string;
+  direction?: Direction;
 }
 
 /** An SFTP server; files in each listed folder are held to that folder's format (`*.format.yaml`). */
@@ -69,8 +76,12 @@ export interface SftpDependency {
   kind: 'sftp';
   /** `sftp://user:password@host:port`. */
   url: string;
-  /** Folder (relative to the user's home) -> absolute path of its file format. */
-  folders: Record<string, { format: string }>;
+  /**
+   * Folder (relative to the user's home) -> absolute path of its file format and, optionally, its direction seen from
+   * the service: `out` (the service writes, tests only check what it wrote), `in` (the service reads, tests only drop).
+   * Left out, a folder is both.
+   */
+  folders: Record<string, SftpFolder>;
   /**
    * The server's host key as `SHA256:<base64>`, the way OpenSSH prints it (`ssh-keygen -lf`). When set, the connection
    * is refused unless the server presents that key. Required for any host that is not loopback; a sealed
@@ -148,20 +159,28 @@ function hostKey(raw: Raw, at: string): string | undefined {
   return value;
 }
 
-/** `queues:` of an ibmmq dependency: each queue's schema and optional direction. */
-function mqQueues(raw: Raw, at: string, dir: string): Record<string, MqQueue> {
-  const schemas = pathMap(raw, 'queues', 'schema', at, dir);
-  const queues: Record<string, MqQueue> = {};
-  for (const [name, { schema }] of Object.entries(schemas)) {
-    const spec = (raw.queues as Record<string, Raw>)[name];
-    const extra = Object.keys(spec).filter((key) => key !== 'schema' && key !== 'direction');
-    if (extra.length > 0) throw new Error(`${at}.queues.${name} has unknown field(s): ${extra.join(', ')}`);
+/** `queues:` or `folders:`: each entry's contract path (`inner`) and optional direction; nothing else. */
+function directedMap<K extends 'schema' | 'format'>(
+  raw: Raw,
+  field: 'queues' | 'folders',
+  inner: K,
+  at: string,
+  dir: string,
+): Record<string, { [P in K]: string } & { direction?: Direction }> {
+  const paths = pathMap(raw, field, inner, at, dir);
+  const out: Record<string, { [P in K]: string } & { direction?: Direction }> = {};
+  const writes = field === 'queues' ? 'puts' : 'writes';
+  for (const [name, entry] of Object.entries(paths)) {
+    const spec = (raw[field] as Record<string, Raw>)[name];
+    const extra = Object.keys(spec).filter((key) => key !== inner && key !== 'direction');
+    if (extra.length > 0) throw new Error(`${at}.${field}.${name} has unknown field(s): ${extra.join(', ')}`);
     const direction = spec.direction;
     if (direction !== undefined && direction !== 'out' && direction !== 'in')
-      throw new Error(`${at}.queues.${name}.direction must be out (the service puts) or in (the service reads)`);
-    queues[name] = direction === undefined ? { schema } : { schema, direction };
+      throw new Error(`${at}.${field}.${name}.direction must be out (the service ${writes}) or in (the service reads)`);
+    const path = { [inner]: entry[inner] } as { [P in K]: string };
+    out[name] = direction === undefined ? path : { ...path, direction };
   }
-  return queues;
+  return out;
 }
 
 /** The parsed dependency when `kind` is a legacy kind; undefined for any other kind. */
@@ -199,13 +218,13 @@ export function parseLegacyDependency(
         queueManager: text(raw, 'queueManager', at),
         user: text(raw, 'user', at),
         password: text(raw, 'password', at),
-        queues: mqQueues(raw, at, dir),
+        queues: directedMap(raw, 'queues', 'schema', at, dir),
       };
     case 'sftp':
       return {
         kind,
         url: url(raw, 'url', at, ['sftp']),
-        folders: pathMap(raw, 'folders', 'format', at, dir) as Record<string, { format: string }>,
+        folders: directedMap(raw, 'folders', 'format', at, dir),
         hostKey: hostKey(raw, at),
       };
     default:

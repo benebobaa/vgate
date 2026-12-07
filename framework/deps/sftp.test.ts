@@ -7,7 +7,7 @@ import { inspect } from 'node:util';
 import { FileRefused } from '../batch/file.ts';
 import { FILES } from '../batch/testkit.ts';
 import { guardDependency, WriteRefused } from '../http/write-guard.ts';
-import type { SftpDependency } from './legacy-config.ts';
+import { parseLegacyDependency, type SftpDependency } from './legacy-config.ts';
 import { SftpFiles, filesCoverage, fingerprint, isLoopback, plainNameProblem } from './sftp.ts';
 import { startMemorySftp, type MemorySftp } from './sftp-memory-server.ts';
 import type { StubRecord } from './stubs.ts';
@@ -602,4 +602,55 @@ void test('connect fails for a folder whose XML schema does not compile, before 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+void test('direction: a test may not drop into an out folder nor wait for a file in an in folder', async () => {
+  const directed: SftpDependency = {
+    ...dependency(),
+    folders: {
+      outbound: { format: `${FILES}/settlement.format.yaml`, direction: 'out' },
+      inbound: { format: `${FILES}/recon.format.yaml`, direction: 'in' },
+    },
+  };
+  const files = await SftpFiles.connect(
+    'drop',
+    directed,
+    () => undefined,
+    () => undefined,
+  );
+  try {
+    await assert.rejects(
+      files.drop('outbound', 'a.txt', settlementText()),
+      /refused drop into outbound: it is an out folder \(the service writes it\)/,
+    );
+    assert.equal(server.files.size, 0, 'nothing was written');
+    await assert.rejects(
+      files.expectFile('inbound', 'r.csv', { timeoutMs: 50 }),
+      /refused expectFile in inbound: it is an in folder \(the service reads it\)/,
+    );
+  } finally {
+    await files.close();
+  }
+});
+
+void test('direction: parsed on folders; an unknown direction or field is refused', () => {
+  const raw = (folders: unknown) => ({ kind: 'sftp', url: 'sftp://u:p@127.0.0.1:2222', folders });
+  const parsed = parseLegacyDependency(
+    'sftp',
+    raw({ outbound: { format: 'a.yaml', direction: 'out' }, inbound: { format: 'b.yaml' } }),
+    'deps.drop',
+    '/svc',
+  ) as SftpDependency;
+  assert.deepEqual(parsed.folders, {
+    outbound: { format: '/svc/a.yaml', direction: 'out' },
+    inbound: { format: '/svc/b.yaml' },
+  });
+  assert.throws(
+    () => parseLegacyDependency('sftp', raw({ outbound: { format: 'a.yaml', direction: 'up' } }), 'deps.drop', '/svc'),
+    /deps\.drop\.folders\.outbound\.direction must be out \(the service writes\) or in \(the service reads\)/,
+  );
+  assert.throws(
+    () => parseLegacyDependency('sftp', raw({ outbound: { format: 'a.yaml', dir: 'in' } }), 'deps.drop', '/svc'),
+    /deps\.drop\.folders\.outbound has unknown field\(s\): dir/,
+  );
 });

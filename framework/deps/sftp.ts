@@ -326,8 +326,12 @@ export class SftpFiles {
    * of that name is already there.
    */
   async drop(folder: string, name: string, content: string | Buffer | RecordInput[]): Promise<BatchFile> {
-    this.guard('drop');
     const format = this.format(folder);
+    if (this.dependency.folders[folder]?.direction === 'out')
+      throw new Error(
+        `${this.name}: refused drop into ${folder}: it is an out folder (the service writes it); a test only checks what the service wrote`,
+      );
+    this.guard('drop');
     assertPlainName(name, 'file name');
     let bytes: Buffer;
     if (Array.isArray(content)) {
@@ -383,6 +387,10 @@ export class SftpFiles {
     { timeoutMs = 10_000, pollMs = 250 }: ExpectFileOptions = {},
   ): Promise<BatchFile> {
     const format = this.format(folder);
+    if (this.dependency.folders[folder]?.direction === 'in')
+      throw new Error(
+        `${this.name}: refused expectFile in ${folder}: it is an in folder (the service reads it); a test only drops files there`,
+      );
     const matches = matcher(pattern);
     const deadline = Date.now() + timeoutMs;
     let previous = new Map<string, string>();
