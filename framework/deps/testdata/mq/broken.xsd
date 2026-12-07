@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Intentionally broken XSD referencing an undefined type: must fail validation, never pass silently. -->
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           targetNamespace="urn:vgate:example:broken:v1"
+           xmlns:tns="urn:vgate:example:broken:v1"
+           elementFormDefault="qualified">
+  <xs:element name="Broken" type="tns:DoesNotExistType"/>
+</xs:schema>
