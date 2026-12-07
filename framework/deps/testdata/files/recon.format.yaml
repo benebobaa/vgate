@@ -1,0 +1,15 @@
+# An invented clearing house reconciliation file (CSV): one row per settled or rejected transfer.
+format: csv
+encoding: utf-8
+lineEnding: crlf
+header: true
+delimiter: ','
+quote: '"'
+columns:
+  - { name: transferId, header: transfer_id, type: text, pattern: 'TR-[0-9A-Z]+' }
+  - { name: clearingRef, header: clearing_ref, type: code }
+  - { name: amount, header: amount, type: number, scale: 2 }
+  - { name: currency, header: currency, type: code, enum: [IDR, USD] }
+  - { name: status, header: status, type: code, enum: [SETTLED, REJECTED] }
+  - { name: settledOn, header: settled_on, type: date, pattern: YYYY-MM-DD }
+  - { name: reason, header: reason, type: text, required: false }
