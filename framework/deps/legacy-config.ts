@@ -56,6 +56,12 @@ export interface SftpDependency {
   url: string;
   /** Folder (relative to the user's home) -> absolute path of its file format. */
   folders: Record<string, { format: string }>;
+  /**
+   * The server's host key as `SHA256:<base64>`, the way OpenSSH prints it (`ssh-keygen -lf`). When set, the connection
+   * is refused unless the server presents that key. Required for any host that is not loopback; a sealed
+   * environment's server is reached on 127.0.0.1 and needs none.
+   */
+  hostKey?: string;
 }
 
 export type LegacyDependency = SoapStubDependency | Iso8583StubDependency | IbmMqDependency | SftpDependency;
@@ -119,6 +125,14 @@ function pathMap(
   return out;
 }
 
+/** `SHA256:` and the 43 base64 characters of a SHA-256 digest (no padding), or undefined when left out. */
+function hostKey(raw: Raw, at: string): string | undefined {
+  const value = optional(raw, 'hostKey', at);
+  if (value !== undefined && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(value))
+    throw new Error(`${at}.hostKey must be SHA256:<base64> as OpenSSH prints it (ssh-keygen -lf <key.pub>)`);
+  return value;
+}
+
 /** The parsed dependency when `kind` is a legacy kind; undefined for any other kind. */
 export function parseLegacyDependency(kind: unknown, raw: Raw, at: string, dir: string): LegacyDependency | undefined {
   switch (kind) {
@@ -152,6 +166,7 @@ export function parseLegacyDependency(kind: unknown, raw: Raw, at: string, dir: 
         kind,
         url: url(raw, 'url', at, ['sftp']),
         folders: pathMap(raw, 'folders', 'format', at, dir) as Record<string, { format: string }>,
+        hostKey: hostKey(raw, at),
       };
     default:
       return undefined;

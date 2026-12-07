@@ -1,0 +1,4 @@
+# An invented XML notice, held to an XSD.
+format: xml
+encoding: utf-8
+schema: notice.xsd
