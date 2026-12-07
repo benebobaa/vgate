@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The invented customer screening service example-remit calls before it moves money (a fictional compliance
+  provider; nothing here is copied from a real one). WSDL 1.1, document/literal, SOAP 1.1, one operation.
+-->
+<wsdl:definitions
+  xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/"
+  xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"
+  xmlns:xs="http://www.w3.org/2001/XMLSchema"
+  xmlns:tns="urn:example:remit:kyc"
+  xmlns:kt="urn:example:remit:kyc:types"
+  targetNamespace="urn:example:remit:kyc"
+  name="KycDefinitions"
+>
+  <wsdl:types>
+    <xs:schema targetNamespace="urn:example:remit:kyc" elementFormDefault="qualified">
+      <xs:import namespace="urn:example:remit:kyc:types" schemaLocation="kyc-types.xsd"/>
+
+      <xs:element name="ScreenCustomerRequest">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="customerId" type="kt:CustomerId"/>
+            <xs:element name="fullName" type="kt:FullName"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+
+      <xs:element name="ScreenCustomerResponse">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="result" type="kt:ScreeningResult"/>
+            <xs:element name="reference" type="kt:Reference"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+
+      <xs:element name="UnknownCustomerFault">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="customerId" type="kt:CustomerId"/>
+            <xs:element name="reason" type="xs:string"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+
+      <xs:element name="ServiceUnavailableFault">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="reason" type="xs:string"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+    </xs:schema>
+  </wsdl:types>
+
+  <wsdl:message name="ScreenCustomerIn">
+    <wsdl:part name="parameters" element="tns:ScreenCustomerRequest"/>
+  </wsdl:message>
+  <wsdl:message name="ScreenCustomerOut">
+    <wsdl:part name="parameters" element="tns:ScreenCustomerResponse"/>
+  </wsdl:message>
+  <wsdl:message name="UnknownCustomerFaultMsg">
+    <wsdl:part name="fault" element="tns:UnknownCustomerFault"/>
+  </wsdl:message>
+  <wsdl:message name="ServiceUnavailableFaultMsg">
+    <wsdl:part name="fault" element="tns:ServiceUnavailableFault"/>
+  </wsdl:message>
+
+  <wsdl:portType name="KycPortType">
+    <wsdl:operation name="ScreenCustomer">
+      <wsdl:input message="tns:ScreenCustomerIn"/>
+      <wsdl:output message="tns:ScreenCustomerOut"/>
+      <wsdl:fault name="UnknownCustomer" message="tns:UnknownCustomerFaultMsg"/>
+      <wsdl:fault name="ServiceUnavailable" message="tns:ServiceUnavailableFaultMsg"/>
+    </wsdl:operation>
+  </wsdl:portType>
+
+  <wsdl:binding name="KycSoapBinding" type="tns:KycPortType">
+    <soap:binding style="document" transport="http://schemas.xmlsoap.org/soap/http"/>
+    <wsdl:operation name="ScreenCustomer">
+      <soap:operation soapAction="urn:example:remit:kyc/ScreenCustomer"/>
+      <wsdl:input>
+        <soap:body use="literal"/>
+      </wsdl:input>
+      <wsdl:output>
+        <soap:body use="literal"/>
+      </wsdl:output>
+      <wsdl:fault name="UnknownCustomer">
+        <soap:fault name="UnknownCustomer" use="literal"/>
+      </wsdl:fault>
+      <wsdl:fault name="ServiceUnavailable">
+        <soap:fault name="ServiceUnavailable" use="literal"/>
+      </wsdl:fault>
+    </wsdl:operation>
+  </wsdl:binding>
+
+  <wsdl:service name="KycService">
+    <wsdl:port name="KycSoapPort" binding="tns:KycSoapBinding">
+      <soap:address location="http://kyc.example.test/soap/kyc"/>
+    </wsdl:port>
+  </wsdl:service>
+</wsdl:definitions>

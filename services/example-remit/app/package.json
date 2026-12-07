@@ -1,0 +1,11 @@
+{
+  "name": "example-remit-app",
+  "private": true,
+  "type": "module",
+  "description": "The example-remit system under test, as a container (Dockerfile); versions match the repository's lockfile",
+  "dependencies": {
+    "pg": "8.23.1",
+    "ssh2": "1.17.0",
+    "tsx": "4.23.15"
+  }
+}

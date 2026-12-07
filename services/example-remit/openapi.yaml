@@ -1,0 +1,294 @@
+# example-remit (services/example-remit/app/server.ts): an invented domestic transfer service (IDR, minor unit sen).
+# It screens the sender over SOAP, debits the account at a core banking host over ISO 8583, sends the credit transfer to
+# a clearing house over IBM MQ, settles through a fixed-width file and reconciles against the clearing house's CSV.
+openapi: 3.1.0
+info:
+  title: Remit API (legacy systems reference)
+  version: 1.0.0
+security:
+  - apiKey: []
+paths:
+  /health:
+    get:
+      operationId: health
+      security: []
+      responses:
+        '200':
+          description: The service is up and reaches its database
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+  /transfers:
+    post:
+      operationId: createTransfer
+      description: |
+        Screens the sender (SOAP), debits the sender's account (ISO 8583 0200) and puts the credit transfer on the
+        clearing queue (pacs.008). A debit the host does not answer is reversed (0420) and answered with 504.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransferRequest'
+      responses:
+        '201':
+          description: The sender was debited and the credit transfer is with the clearing house
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferCreated'
+        '400':
+          description: The request is malformed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          description: The account has insufficient funds (host response code 51); nothing was debited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The core banking host declined the debit (host response code 05); nothing was debited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Screening refused the customer (review, blocked or unknown); nothing was debited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: |
+            Screening, the core banking host or the clearing queue is unavailable. Nothing was debited, except when the
+            clearing queue failed after the debit: the debit is then reversed and the stored transfer (named by
+            `transferId`) is REVERSED, or REVERSAL_PENDING when the host did not confirm the reversal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The core banking host did not answer the debit; a reversal was sent
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /transfers/{transferId}:
+    parameters:
+      - name: transferId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getTransfer
+      description: Returns a stored transfer by id.
+      responses:
+        '200':
+          description: The transfer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfer'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No transfer with that id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /jobs/settlement:
+    post:
+      operationId: runSettlement
+      description: Writes SETTLE_<YYYYMMDD>.txt to the outbound folder with every settled transfer of the value date.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SettlementRequest'
+      responses:
+        '200':
+          description: The file was written (replacing an earlier one of the same value date)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettlementResult'
+        '400':
+          description: The request is malformed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          description: The drop folder is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /jobs/reconcile:
+    post:
+      operationId: runReconciliation
+      description: Reads a CSV from the inbound folder and compares each row with the stored transfer.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReconcileRequest'
+      responses:
+        '200':
+          description: Every row was compared
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReconcileResult'
+        '400':
+          description: The request is malformed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No such file in the inbound folder
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: The file is not a valid reconciliation file; nothing was compared
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: The drop folder is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+components:
+  securitySchemes:
+    apiKey:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+  responses:
+    Unauthorized:
+      description: No API key, or an unknown one
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [UP] }
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - invalid_request
+            - unauthorized
+            - insufficient_funds
+            - declined
+            - unknown_customer
+            - screening_review
+            - screening_blocked
+            - unavailable
+            - host_timeout
+            - not_found
+            - invalid_file
+            - internal_error
+        message: { type: string }
+        transferId:
+          type: string
+          pattern: '^TRF-[0-9A-F]{16}$'
+          description: The transfer that was stored although it failed (a reversed debit)
+    TransferRequest:
+      type: object
+      additionalProperties: false
+      required: [fromAccount, toAccount, beneficiaryName, customerId, fullName, amount, valueDate]
+      properties:
+        fromAccount: { type: string, pattern: '^[0-9]{16}$' }
+        toAccount: { type: string, pattern: '^[0-9]{16}$' }
+        beneficiaryName: { type: string, minLength: 1, maxLength: 35 }
+        customerId: { type: string, pattern: '^[A-Za-z0-9._-]{3,64}$' }
+        fullName: { type: string, minLength: 1, maxLength: 140 }
+        amount:
+          {
+            type: string,
+            pattern: '^(0\.(0[1-9]|[1-9][0-9])|[1-9][0-9]{0,9}\.[0-9]{2})$',
+            description: 'IDR, more than zero, with exactly two decimals',
+          }
+        valueDate: { type: string, format: date }
+    TransferCreated:
+      type: object
+      required: [id, status, amount, currency, valueDate]
+      properties:
+        id: { type: string, pattern: '^TRF-[0-9A-F]{16}$' }
+        status: { type: string, enum: [SENT] }
+        amount: { type: string, pattern: '^(0\.(0[1-9]|[1-9][0-9])|[1-9][0-9]{0,9}\.[0-9]{2})$' }
+        currency: { type: string, enum: [IDR] }
+        valueDate: { type: string, format: date }
+    Transfer:
+      type: object
+      required: [id, status, amount, currency, valueDate, toAccount, beneficiaryName, customerId, createdAt]
+      properties:
+        id: { type: string, pattern: '^TRF-[0-9A-F]{16}$' }
+        status: { type: string, enum: [SENT, SETTLED, REJECTED, REVERSED, REVERSAL_PENDING] }
+        amount: { type: string, pattern: '^(0\.(0[1-9]|[1-9][0-9])|[1-9][0-9]{0,9}\.[0-9]{2})$' }
+        currency: { type: string, enum: [IDR] }
+        valueDate: { type: string, format: date }
+        toAccount: { type: string, pattern: '^[0-9]{16}$' }
+        beneficiaryName: { type: string }
+        customerId: { type: string }
+        rejectReason: { type: string, pattern: '^[A-Z0-9]{4}$' }
+        createdAt: { type: string, format: date-time }
+    SettlementRequest:
+      type: object
+      additionalProperties: false
+      required: [valueDate]
+      properties:
+        valueDate: { type: string, format: date }
+    SettlementResult:
+      type: object
+      required: [file, count, total]
+      properties:
+        file: { type: string, pattern: '^SETTLE_[0-9]{8}\.txt$' }
+        count: { type: integer, minimum: 0 }
+        total: { type: string, pattern: '^(0|[1-9][0-9]*)\.[0-9]{2}$' }
+    ReconcileRequest:
+      type: object
+      additionalProperties: false
+      required: [file]
+      properties:
+        file: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' }
+    ReconcileResult:
+      type: object
+      required: [matched, mismatches]
+      properties:
+        matched: { type: integer, minimum: 0 }
+        mismatches:
+          type: array
+          items:
+            type: object
+            required: [transferId, reason]
+            properties:
+              transferId: { type: string, pattern: '^TRF-[0-9A-F]{16}$' }
+              reason: { type: string, enum: [unknown_transfer, amount_mismatch, status_mismatch, duplicate_row] }
