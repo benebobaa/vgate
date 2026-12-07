@@ -6,15 +6,18 @@ dependency is declared under `environment.dependencies` in service.yaml; its exp
 `{mail.apiUrl}`, in the app's `env` (the address inside the environment) and in the `environments` block the tests
 read (the address on the host).
 
-| Kind         | Image                              | For                                  | Test helper                    |
-| ------------ | ---------------------------------- | ------------------------------------ | ------------------------------ |
-| `mysql`      | `mysql:8.4.13`                     | a MySQL database                     | `mysql` (framework/deps/mysql) |
-| `mongodb`    | `mongo:8.0.38`                     | a MongoDB database                   | `mongo` (framework/deps/mongo) |
-| `rabbitmq`   | `rabbitmq:4.4.1-management-alpine` | a message broker (AMQP 0-9-1)        | `broker` (framework/deps/amqp) |
-| `s3`         | `chrislusf/seaweedfs:4.54`         | an S3-compatible object store        | `objects` (framework/deps/s3)  |
-| `mailpit`    | `axllent/mailpit:v1.34.0`          | an SMTP server that keeps every mail | `inbox` (framework/deps/email) |
-| `localstack` | `localstack/localstack:2026.10.8`  | AWS APIs: S3, SQS, SNS               | `objects`, `queues` (deps/sqs) |
-| `keycloak`   | `quay.io/keycloak/keycloak:26.4.7` | an OpenID Connect identity provider  | the `password` auth kind       |
+| Kind          | Image                                         | For                                  | Test helper                    |
+| ------------- | --------------------------------------------- | ------------------------------------ | ------------------------------ |
+| `mysql`       | `mysql:8.4.13`                                | a MySQL database                     | `mysql` (framework/deps/mysql) |
+| `mongodb`     | `mongo:8.0.38`                                | a MongoDB database                   | `mongo` (framework/deps/mongo) |
+| `rabbitmq`    | `rabbitmq:4.4.1-management-alpine`            | a message broker (AMQP 0-9-1)        | `broker` (framework/deps/amqp) |
+| `s3`          | `chrislusf/seaweedfs:4.54`                    | an S3-compatible object store        | `objects` (framework/deps/s3)  |
+| `mailpit`     | `axllent/mailpit:v1.34.0`                     | an SMTP server that keeps every mail | `inbox` (framework/deps/email) |
+| `localstack`  | `localstack/localstack:2026.10.8`             | AWS APIs: S3, SQS, SNS               | `objects`, `queues` (deps/sqs) |
+| `keycloak`    | `quay.io/keycloak/keycloak:26.4.7`            | an OpenID Connect identity provider  | the `password` auth kind       |
+| `iso8583-sim` | `node:24.23.0-alpine3.24`                     | an ISO 8583 host (vgate's simulator) | `iso8583.<name>` (docs/legacy) |
+| `ibmmq`       | `icr.io/ibm-messaging/mq:9.4.5.1-r1`          | IBM MQ (developer edition)           | `mq` (docs/legacy)             |
+| `sftp`        | `linuxserver/openssh-server:10.3_p1-r2-ls245` | SFTP drop folders                    | `files` (docs/legacy)          |
 
 `image:` on a dependency replaces the default (for example with a mirror); the kind's options and exports stay the
 same.
@@ -124,6 +127,32 @@ its clients and users, imported on start), `realm` (its name). Exports: `url`, `
 `issuer`, `adminUser`, `adminPassword`. The issuer is fixed to the address the app uses inside the environment, so a
 token the tests fetch from the host carries the `iss` the app expects. Tests log in through the existing `password`
 users of the environment (docs/auth.md) with `keycloak.url: '{idp.url}'`.
+
+### iso8583-sim
+
+vgate's own ISO 8583 simulator (framework/sim), run as TypeScript by the pinned Node image from files vgate writes
+into the environment directory: no vgate image is published. Option: `spec` (the service's `*.iso8583.yaml`, the
+same file the test side names). Exports: `host`, `port`, `url` (`tcp://host:port`), `adminUrl`. Healthy when its
+admin API answers. A request that breaks the specification, or that no stub matches, gets no answer and is
+journaled. Test side `iso8583-stub`, helper `Iso8583Stub`: docs/legacy.md.
+
+### ibmmq
+
+IBM MQ Advanced for Developers. Options: `acceptLicense: true` (required: vgate never accepts IBM's licence for
+anyone), `queueManager` (default `QM1`), `queues` (local queues created on start), `appPassword` and `adminPassword`
+(defaults `vgate-dev-app`, `vgate-dev-admin`; passed as secret files, never as environment variables). Exports: `host`,
+`port` (listener), `channel` (`DEV.APP.SVRCONN`), `queueManager`, `appUser` (`app`), `appPassword`, `restUrl` (the
+messaging REST API over plain HTTP inside the environment). The image is amd64 only (also s390x, ppc64le): on arm64 it
+runs emulated, `platform: linux/amd64`, and takes about a minute to start. Healthy when the queue manager runs and the
+REST API browses a queue. Test side `ibmmq`, helper `IbmMq`: docs/legacy.md.
+
+### sftp
+
+An OpenSSH server for drop folders. Options: `user` (default `vgate`; a lower-case Unix name, never `root`), `password`
+(default `vgate-dev-password`), `folders` (relative paths created in the user's home on start). Exports: `url`
+(`sftp://user:password@host:port`), `host`, `port`, `user`, `password`. Healthy when sshd itself answers with its
+`SSH-` banner inside the container (not a `tcp` check: the edge accepts connections before sshd is up). Test side
+`sftp` (`hostKey: SHA256:…` required for any host that is not loopback), helper `SftpFiles`: docs/legacy.md.
 
 ## Client libraries
 

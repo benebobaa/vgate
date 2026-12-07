@@ -31,7 +31,10 @@ export type HealthCheck =
   | { exec: string[] }
   /** An HTTP GET from the host through the edge; healthy on 2xx. */
   | { http: { port: string; path: string } }
-  /** A TCP connection from the host through the edge. */
+  /**
+   * A TCP connection from the host through the edge. Proves nothing in a sealed environment: the edge accepts the
+   * connection before the dependency is up. No built-in kind uses it (framework/deps/catalog.test.ts); use `exec`.
+   */
   | { tcp: { port: string } };
 
 export interface DependencyKind {

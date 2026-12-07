@@ -70,6 +70,7 @@ environments:
         adminUrl: '{kyc.adminUrl}'
         contract: deps/kyc/screening.wsdl # imports deps/kyc/*.xsd
         service: ScreeningService # optional when the WSDL has one service
+        port: ScreeningSoap # optional when the service has one port; required when it has several
         proxy: kyc # optional toxiproxy proxy
 ```
 
@@ -77,12 +78,23 @@ environments:
   binding), input element, output element and documented faults (each with its detail element).
 - `soap.kyc.stub({ operation: 'ScreenCustomer', match: { 'ScreenCustomerRequest/customerId': id }, body: '<ScreenCustomerResponse …>' })`
   answers with the output element wrapped in the right envelope; `stub({ operation, match, fault: { name: 'UnknownCustomer', detail: '<…>' } })`
-  answers with a documented fault (HTTP 500, `soap:Fault`, the fault's detail element). A body or a fault detail
-  that fails the XSD, an undocumented fault and an unknown operation are refused, exactly like `stubViolations`.
-- `match` keys are **local-name paths** (`A/b/c`: element local names, namespaces ignored, the last step's text
-  compared exactly). They become a WireMock `matchesXPath` on `local-name()` steps, and `calls()` evaluates the same
+  answers with a documented fault (`soap:Fault`, the fault's detail element; HTTP 500, except a SOAP 1.2 `Sender`
+  fault, which answers 400). A fault code must be one the envelope's SOAP version defines (1.1: `Client`, `Server`,
+  `VersionMismatch`, `MustUnderstand`; 1.2: `Sender`, `Receiver`, `VersionMismatch`, `MustUnderstand`,
+  `DataEncodingUnknown`). A body or a fault detail that fails the XSD, an undocumented fault and an unknown operation
+  are refused, exactly like `stubViolations`. An operation that declares `soap:header` parts needs them: the stub
+  supplies its output headers (`headers: ['<…>']`), and each request must carry its input headers.
+- The stub's WireMock mapping matches only requests of the operation's SOAP version and input element (by namespace,
+  not just local name) and of its media type (1.1 `text/xml` with a `SOAPAction` header, 1.2
+  `application/soap+xml` with the `action` parameter). A request that breaks the schema cannot be expressed in a
+  WireMock mapping, so `cleanup()` checks every request each of its stubs matched and fails the test when one breaks
+  the contract: a test that only stubs still fails when the service sent a bad request.
+- `match` keys are **local-name paths** (`A/b/c`: element local names, namespaces ignored, the last step's
+  string-value (all its descendant text) compared exactly). They become a WireMock `matchesXPath` on `local-name()` steps, and `calls()` evaluates the same
   path itself (never WireMock's journal search; docs/dependencies.md explains why). An empty match is refused.
-- `calls()` returns each request with its parsed payload; each is checked against the operation's input element.
+- `calls({ operation, match })` requires a non-empty `match` (so a test never sees another test's requests) and
+  returns each request with its parsed payload; each is checked against the operation's envelope, media type,
+  headers and input element. A matching request that is not well-formed XML is an error, never skipped.
 - XSD validation runs libxml2 compiled to WebAssembly (`xmllint-wasm`), the same engine `xmllint --schema` uses: no
   native addon, the same answer on every platform. WSDL and payloads are parsed with `@xmldom/xmldom`.
 
@@ -94,7 +106,7 @@ encodings, lengths, which fields each message carries, which response codes it a
 ```yaml
 # deps/corebank.iso8583.yaml
 iso8583: 1987
-frame: { prefix: 2, encoding: binary } # 2-byte big-endian length before every message; or { prefix: 4, encoding: ascii }, or none
+frame: { prefix: 2, encoding: binary } # 2-byte big-endian length before every message; or { prefix: 4, encoding: ascii }
 mti: { encoding: ascii }
 bitmap: { encoding: binary } # or hex; a secondary bitmap is used when a field above 64 is present
 fields:
@@ -118,20 +130,31 @@ messages:
 echo: [11, 37, 41] # an answer carries these exactly as the request did
 ```
 
-- Types `n`, `an`, `ans`, `b` (bytes, written as hex in tests), `z` (track data); fixed or `LL`/`LLL` variable
-  length; ASCII encoding of numbers and lengths (BCD is a later option of the same file). The codec refuses a value
+- Types `n`, `an`, `ans`, `b` (bytes, written as uppercase hex in tests), `z` (track data); fixed or `LL`/`LLL`
+  variable length; a hex bitmap is uppercase too. `format` on an `n` field of the same length is one of
+  `MMDDhhmmss`, `YYMMDDhhmmss`, `YYMMDD`, `YYMM`, `MMDD`, `hhmmss`, and the value must be a real date or time. A
+  message boundary is required (a length prefix); ASCII encoding of numbers and lengths (BCD is a later option of the same file). The codec refuses a value
   that breaks its field's type or length instead of truncating or padding it silently. A fixed `n` field is
   left-padded with zeros only when the test's value is shorter; what the service sends must already be padded.
 - **`iso8583-sim`** is vgate's own simulator: a TCP server that speaks the framed protocol and an HTTP admin API
   shaped like WireMock's (stubs, a request journal, health). It runs in a pinned Node image
   (`node:24.23.0-alpine3.24`, which runs TypeScript without a build step) with vgate's simulator files written into
-  the environment directory and mounted read-only, so vgate publishes no image of its own. Unmatched requests get no answer (the
-  service sees what a silent host looks like) and are recorded in the journal as unmatched.
+  the environment directory and mounted read-only, so vgate publishes no image of its own. Exports `host`, `port`,
+  `url` (`tcp://host:port`) and `adminUrl`. Admin API: `GET /__admin/health`, `POST /__admin/stubs`,
+  `DELETE /__admin/stubs/{id}`, `GET` and `DELETE /__admin/requests`. A request that breaks the specification gets no
+  answer and is journaled as a `request-violation`; unmatched requests get no answer either (the service sees what a
+  silent host looks like) and are journaled as unmatched; an answer is journaled only once it was written.
 - **`iso8583-stub`** (the service is the acquirer, the host is stubbed): `iso8583.corebank.stub({ mti: '0200', match: { 11: stan }, answer: { fields: { 39: '51' } }, delayMs })`. The answer's MTI is the
   request's documented `answer`; echo fields are copied from the request and may not be set differently; every
   answer field must be documented for that MTI, valid for its type, and field 39 must be one of the MTI's
-  `responseCodes`. `noAnswer: true` simulates a timeout without toxiproxy. `calls({ mti, match })` returns each
-  decoded request, each checked against the specification (required fields present, no undocumented field).
+  `responseCodes`. A fixed `n` answer field shorter than its length is zero-padded; nothing else is. `noAnswer: true`
+  simulates a timeout without toxiproxy; `delayMs` is an integer from 0 to 60000. `calls({ mti, match })` returns
+  each decoded request, each checked against the specification (required fields present, no undocumented field).
+  A journal error (a frame that does not decode, a request that breaks the specification, an answer not built or
+  not sent) fails `calls()` of the test it belongs to, and `cleanup()` fails a test when such an error arrived during
+  its lifetime and no `calls()` reported it. A spec-breaking request that matches no stub cannot be told apart
+  between tests running at the same time, so it fails whichever running test's cleanup sees it first: the run fails,
+  the name on the failure may be a neighbour's.
 - **A client** (`Iso8583Client`, framework/iso8583): encodes a message the specification allows, sends it to a host
   and returns the decoded answer, checked against the specification. Drift and record use it against a provider's
   test host.
@@ -149,8 +172,10 @@ environments:
     dependencies:
       clearing:
         kind: ibmmq
-        restUrl: '{clearing.restUrl}'
+        restUrl: '{clearing.restUrl}' # never with credentials in it
         queueManager: '{clearing.queueManager}'
+        user: '{clearing.appUser}'
+        password: '{clearing.appPassword}'
         queues:
           CLEARING.OUT: { schema: deps/clearing/pacs008.xsd } # XSD (XML messages) or *.json (JSON Schema)
           CLEARING.IN: { schema: deps/clearing/pacs002.xsd }
@@ -169,7 +194,12 @@ environments:
   refuses a body the queue's schema rejects; `expect(queue, match)` **browses** the queue for the message that
   carries the test's unique value, checks it against the schema and then removes **that** message by its id, so
   parallel workers never consume each other's messages; `expectNone(queue, match)`.
-  `match` is a simple JSONPath for JSON messages and a local-name path for XML ones.
+  `match` is a simple JSONPath for JSON messages and a local-name path for XML ones. A browse sees at most 1000
+  messages (the REST API does not page): on a queue that long, `expectNone` fails ("cannot prove a message is
+  absent") instead of passing. `close()` browses every declared queue and fails when any message left on it breaks
+  the queue's schema, so every message the service puts on a declared queue is checked, expected or not.
+- Queue schemas are compiled when the fixture connects: an XSD that does not compile, or a JSON Schema with an
+  unknown keyword or format (Ajv strict mode), stops the run instead of validating nothing.
 
 ### SFTP and batch files: `sftp`
 
@@ -183,6 +213,7 @@ environments:
       drop:
         kind: sftp
         url: '{drop.url}' # sftp://user:password@host:port
+        # hostKey: SHA256:… # the server's key as `ssh-keygen -lf` prints it; required for any host that is not loopback
         folders:
           outbound: { format: deps/files/settlement.format.yaml } # files the service writes
           inbound: { format: deps/files/recon.format.yaml } # files the service reads
@@ -224,6 +255,14 @@ hold. The SFTP server is `linuxserver/openssh-server:10.3_p1-r2-ls245` (amd64 an
 feed the service a file the provider would never send); `expectFile(folder, pattern)` waits for a file the service
 wrote, checks it against the format and returns its parsed records; `list`, `read`, `remove`. Content can be given
 as records (`[{ type: 'detail', transferId, amount }]`), rendered by the format, or as text, parsed by it.
+
+- A drop is written to a temporary name and renamed, so the service never reads half a file. After each test, the
+  files it dropped that are still there unchanged are removed; a file the service took or replaced is left alone.
+- A format is checked when it loads: constants, enums and CSV headers must be representable in its `encoding`, a
+  pattern must compile, and an XML format's schema must compile, or the fixture fails before the first test. Amounts
+  are summed as exact decimals, never floating point. XML files in `latin1` are validated against their XSD as the
+  characters they hold.
+- Field positions (`at`, `length`) count bytes in the file's encoding.
 
 ## Provider coverage
 

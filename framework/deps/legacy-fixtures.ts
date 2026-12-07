@@ -6,7 +6,8 @@
  *   soap.<name>     stubbed SOAP providers (test-scoped; stubs removed when the test ends)   (framework/soap)
  *   iso8583.<name>  stubbed ISO 8583 hosts (test-scoped)                                     (framework/iso8583)
  *   mq              the ibmmq dependency's queues                                            (framework/deps/ibmmq.ts)
- *   files           the sftp dependency's folders                                            (framework/deps/sftp.ts)
+ *   files           the sftp dependency's folders (test-scoped view of one connection per worker;
+ *                   what the test dropped and the service did not take is removed after it)   (framework/deps/sftp.ts)
  *
  * Every stub, message and file a test creates or checks is recorded for the provider-coverage report.
  */
@@ -23,11 +24,14 @@ import { SoapStub } from '../soap/soap-stub.ts';
 export interface LegacyTestFixtures {
   soap: Record<string, SoapStub>;
   iso8583: Record<string, Iso8583Stub>;
+  /** The worker's SFTP connection; after each test, the files that test dropped and the service did not take are removed. */
+  files: SftpFiles;
 }
 
 export interface LegacyWorkerFixtures {
   mq: IbmMq;
-  files: SftpFiles;
+  /** One SFTP connection per worker, shared by its tests (which run one after another); tests use `files`. */
+  filesConnection: SftpFiles;
 }
 
 /** A record that names the dependencies there are when a test asks for one that is not. */
@@ -86,7 +90,7 @@ export function createLegacyTest<P, D extends DataPath = undefined>() {
       },
       { scope: 'worker' },
     ],
-    files: [
+    filesConnection: [
       async ({ svc }, use, workerInfo) => {
         const [name, dep] = sole('sftp', 'files', svc.env.name, ofKind(svc.env.dependencies ?? {}, 'sftp'));
         const files = await SftpFiles.connect(
@@ -100,5 +104,9 @@ export function createLegacyTest<P, D extends DataPath = undefined>() {
       },
       { scope: 'worker' },
     ],
+    files: async ({ filesConnection }, use) => {
+      await use(filesConnection);
+      await filesConnection.cleanup();
+    },
   });
 }

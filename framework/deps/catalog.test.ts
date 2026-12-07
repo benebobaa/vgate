@@ -204,3 +204,10 @@ describe('SQS queue URLs', () => {
     );
   });
 });
+
+describe('catalog health checks', () => {
+  it('no built-in kind relies on a tcp check, which the edge proxy answers before the dependency is up', () => {
+    const tcp = catalogKinds().filter((kind) => 'tcp' in (kindOf(kind)?.health ?? {}));
+    assert.deepEqual(tcp, []);
+  });
+});
