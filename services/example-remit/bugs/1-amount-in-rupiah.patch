@@ -1,0 +1,11 @@
+--- a/services/example-remit/app/server.ts
++++ b/services/example-remit/app/server.ts
+@@ -393,7 +393,7 @@
+   `${String(now.getUTCHours()).padStart(2, '0')}${String(now.getUTCMinutes()).padStart(2, '0')}${String(now.getUTCSeconds()).padStart(2, '0')}`;
+ 
+ /** Field 4: the amount in sen, zero-padded to 12 digits. */
+-const amountField = (minor: bigint) => String(minor).padStart(12, '0');
++const amountField = (minor: bigint) => String(minor / 100n).padStart(12, '0');
+ 
+ interface Debit {
+   fields: IsoFields;

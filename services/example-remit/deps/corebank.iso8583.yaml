@@ -1,0 +1,21 @@
+# The invented core banking host example-remit debits accounts at (a fictional host and message profile; nothing here
+# is any real bank's). ISO 8583:1987 shape, a 2-byte length before every message, ASCII fields.
+iso8583: 1987
+frame: { prefix: 2, encoding: binary }
+mti: { encoding: ascii }
+bitmap: { encoding: binary }
+fields:
+  2: { name: accountNumber, type: n, length: 19, variable: LL, sensitive: pan }
+  3: { name: processingCode, type: n, length: 6 }
+  4: { name: amount, type: n, length: 12 } # minor units (sen), zero-padded on the left
+  7: { name: transmissionDateTime, type: n, length: 10, format: MMDDhhmmss }
+  11: { name: stan, type: n, length: 6 }
+  37: { name: rrn, type: an, length: 12 }
+  39: { name: responseCode, type: an, length: 2 }
+  41: { name: terminalId, type: ans, length: 8 }
+messages:
+  '0200': { name: Debit request, required: [2, 3, 4, 7, 11, 37, 41], answer: '0210' }
+  '0210': { name: Debit response, required: [3, 4, 7, 11, 37, 39, 41], responseCodes: ['00', '05', '51', '91', '96'] }
+  '0420': { name: Reversal advice, required: [2, 3, 4, 7, 11, 37, 41], answer: '0430' }
+  '0430': { name: Reversal response, required: [11, 37, 39, 41], responseCodes: ['00'] }
+echo: [3, 4, 7, 11, 37, 41] # an answer carries these exactly as the request did

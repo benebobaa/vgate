@@ -1,0 +1,90 @@
+# example-remit: an invented domestic transfer service. Runs in its own sealed environment (`environment:`), talking to
+# its own Postgres and four legacy providers (all invented): a SOAP screening service (`kyc`), a core banking host
+# over ISO 8583 (`corebank`), an IBM MQ clearing house (`clearing`) and an SFTP drop folder (`drop`).
+name: example-remit
+
+spec: openapi.yaml
+
+rules:
+  datetimeOffset: Z
+  strictResponseProperties: true
+  headers:
+    always:
+      X-Request-Id: '/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/'
+    withBody:
+      Content-Type: application/json
+    onStatus:
+      '401':
+        WWW-Authenticate: ApiKey
+
+schemathesis:
+  readOnlyMethods: [GET]
+  users: [ops]
+  maxExamples: 25
+
+environment:
+  app:
+    build: { context: services/example-remit/app }
+    port: 8093
+    health: /health
+    env:
+      REMIT_PORT: '8093'
+      REMIT_API_KEY: '${EXAMPLE_REMIT_API_KEY:-remit-key}'
+      REMIT_DB_URL: '{postgres.url}'
+      KYC_URL: '{kyc.url}/soap/kyc'
+      KYC_TIMEOUT_MS: '3000'
+      COREBANK_HOST: '{corebank.host}'
+      COREBANK_PORT: '{corebank.port}'
+      COREBANK_TIMEOUT_MS: '1500'
+      CLEARING_REST_URL: '{clearing.restUrl}'
+      CLEARING_QMGR: '{clearing.queueManager}'
+      CLEARING_USER: '{clearing.appUser}'
+      CLEARING_PASSWORD: '{clearing.appPassword}'
+      CLEARING_TIMEOUT_MS: '3000'
+      CLEARING_IN_POLL_MS: '250'
+      DROP_HOST: '{drop.host}'
+      DROP_PORT: '{drop.port}'
+      DROP_USER: '{drop.user}'
+      DROP_PASSWORD: '{drop.password}'
+  dependencies:
+    postgres: { kind: postgres, options: { database: remit, user: remit, password: remit } }
+    kyc: { kind: wiremock }
+    corebank: { kind: iso8583-sim, spec: deps/corebank.iso8583.yaml }
+    # IBM's developer licence (https://www.ibm.com/support/customer/csol/terms/?id=L-HYGL-6STWD6) is accepted here as
+    # vgate's own decision for its reference service and CI; a service of your own accepts it itself.
+    clearing: { kind: ibmmq, acceptLicense: true, queues: [CLEARING.OUT, CLEARING.IN] }
+    drop: { kind: sftp, user: remit, folders: [outbound, inbound] }
+
+environments:
+  local:
+    disposable: true
+    baseUrl: '{app.url}'
+    healthPath: /health
+    auth: { header: X-Api-Key, scheme: '' }
+    db: { url: '{postgres.url}' }
+    users:
+      ops: { token: '${EXAMPLE_REMIT_API_KEY:-remit-key}', role: service }
+    dependencies:
+      kyc:
+        kind: soap-stub
+        adminUrl: '{kyc.adminUrl}'
+        contract: deps/kyc/kyc.wsdl
+      corebank:
+        kind: iso8583-stub
+        adminUrl: '{corebank.adminUrl}'
+        spec: deps/corebank.iso8583.yaml
+      clearing:
+        kind: ibmmq
+        restUrl: '{clearing.restUrl}'
+        queueManager: '{clearing.queueManager}'
+        user: '{clearing.appUser}'
+        password: '{clearing.appPassword}'
+        queues:
+          CLEARING.OUT: { schema: deps/clearing/pacs008.xsd, direction: out } # the service puts, tests check what it put
+          CLEARING.IN: { schema: deps/clearing/pacs002.xsd, direction: in } # the clearing house puts, tests feed it
+      drop:
+        kind: sftp
+        url: '{drop.url}'
+        folders:
+          outbound: { format: deps/files/settlement.format.yaml, direction: out } # the service writes, tests check it
+          inbound: { format: deps/files/recon.format.yaml, direction: in } # the clearing house drops, tests feed it

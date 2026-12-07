@@ -1,0 +1,11 @@
+--- a/services/example-remit/app/server.ts
++++ b/services/example-remit/app/server.ts
+@@ -592,7 +592,7 @@
+   const outcome = await debit(request);
+   if (outcome === 'unknown') {
+     // The debit may have happened: reverse it, and say so. Nothing is claimed that the host did not confirm.
+-    const status = await reverse(request);
++    const status = 'REVERSAL_PENDING' as const;
+     await storeTransfer(id, input, status);
+     throw new Reject(504, 'host_timeout', 'the core banking host did not answer the debit; the debit was reversed', {
+       transferId: id,

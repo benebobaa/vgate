@@ -1,0 +1,15 @@
+# The reconciliation file the fictional clearing house drops for example-remit: one row per transfer it settled or
+# rejected, with the amount it settled and the fee it charged for it. CSV, UTF-8, CRLF, comma-separated, double
+# quotes around values that need them, a header row.
+format: csv
+encoding: utf-8
+lineEnding: crlf
+header: true
+delimiter: ','
+quote: '"'
+columns:
+  - { name: transferId, header: transfer_id, type: text, pattern: 'TRF-[0-9A-F]{16}' }
+  - { name: valueDate, header: value_date, type: date, pattern: YYYY-MM-DD }
+  - { name: amount, header: amount, type: number, scale: 2 }
+  - { name: fee, header: fee, type: number, scale: 2 }
+  - { name: status, header: status, type: code, enum: [SETTLED, REJECTED] }

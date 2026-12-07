@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The status report the fictional clearing house puts on CLEARING.IN for each credit transfer. SHAPED like an ISO 20022
+  pacs.002 (payment status report) in a much smaller form, under an invented namespace. A rejection carries a reason
+  code; XSD 1.0 cannot say "when RJCT", so the consumer treats a rejection without one as a rejection all the same.
+-->
+<xs:schema
+  xmlns:xs="http://www.w3.org/2001/XMLSchema"
+  targetNamespace="urn:example:remit:clearing:pacs002:v1"
+  xmlns:tns="urn:example:remit:clearing:pacs002:v1"
+  elementFormDefault="qualified"
+>
+  <xs:element name="Document">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="FIToFIPmtStsRpt" type="tns:StatusReportType"/>
+      </xs:sequence>
+    </xs:complexType>
+  </xs:element>
+
+  <xs:complexType name="StatusReportType">
+    <xs:sequence>
+      <xs:element name="GrpHdr" type="tns:GroupHeaderType"/>
+      <xs:element name="TxInfAndSts" type="tns:TransactionStatusType"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="GroupHeaderType">
+    <xs:sequence>
+      <xs:element name="MsgId" type="tns:Max35Text"/>
+      <xs:element name="CreDtTm" type="xs:dateTime"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="TransactionStatusType">
+    <xs:sequence>
+      <xs:element name="OrgnlEndToEndId" type="tns:Max35Text"/>
+      <xs:element name="TxSts">
+        <xs:simpleType>
+          <xs:restriction base="xs:string">
+            <xs:enumeration value="ACSC"/>
+            <xs:enumeration value="RJCT"/>
+          </xs:restriction>
+        </xs:simpleType>
+      </xs:element>
+      <xs:element name="StsRsnInf" minOccurs="0">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="Rsn">
+              <xs:complexType>
+                <xs:sequence>
+                  <xs:element name="Cd">
+                    <xs:simpleType>
+                      <xs:restriction base="xs:string">
+                        <xs:pattern value="[A-Z0-9]{4}"/>
+                      </xs:restriction>
+                    </xs:simpleType>
+                  </xs:element>
+                </xs:sequence>
+              </xs:complexType>
+            </xs:element>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:simpleType name="Max35Text">
+    <xs:restriction base="xs:string">
+      <xs:minLength value="1"/>
+      <xs:maxLength value="35"/>
+    </xs:restriction>
+  </xs:simpleType>
+</xs:schema>

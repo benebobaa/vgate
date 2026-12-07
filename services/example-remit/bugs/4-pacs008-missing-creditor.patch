@@ -1,0 +1,10 @@
+--- a/services/example-remit/app/server.ts
++++ b/services/example-remit/app/server.ts
+@@ -494,7 +494,6 @@
+     `<IntrBkSttlmDt>${input.valueDate}</IntrBkSttlmDt>` +
+     `<Dbtr><Nm>${escapeXml(input.fullName)}</Nm></Dbtr>` +
+     `<DbtrAcct><Id><Othr><Id>${input.fromAccount}</Id></Othr></Id></DbtrAcct>` +
+-    `<Cdtr><Nm>${escapeXml(input.beneficiaryName)}</Nm></Cdtr>` +
+     `<CdtrAcct><Id><Othr><Id>${input.toAccount}</Id></Othr></Id></CdtrAcct>` +
+     `</CdtTrfTxInf></FIToFICstmrCdtTrf></Document>`
+   );

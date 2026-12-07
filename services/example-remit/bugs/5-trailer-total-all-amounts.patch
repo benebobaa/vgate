@@ -1,0 +1,11 @@
+--- a/services/example-remit/app/server.ts
++++ b/services/example-remit/app/server.ts
+@@ -704,7 +704,7 @@
+     const trailer = (
+       await connection.query<{ count: string; total: string }>(
+         `SELECT count(*) FILTER (WHERE status = 'SETTLED')::text AS count,
+-                coalesce(sum(amount_minor) FILTER (WHERE status = 'SETTLED'), 0)::text AS total
++                coalesce(sum(amount_minor), 0)::text AS total
+          FROM transfers WHERE value_date = $1`,
+         [valueDate],
+       )
