@@ -12,6 +12,7 @@ import {
   validateXsd,
   xmlBodyPatterns,
   xmlMatches,
+  xpathLiteral,
 } from './xml.ts';
 
 const schema = resolve(import.meta.dirname, 'testdata/transfer.xsd');
@@ -49,19 +50,40 @@ void test('local-name paths ignore namespaces, select descendants then children'
   assert.match(serializeXml(selectLocal(doc, 'Req')[0]), /^<k:Req xmlns:k="urn:k">/);
 });
 
-void test('local-name paths compile to the XPath WireMock evaluates', () => {
+void test('local-name paths compare XPath string-values (descendant text and CDATA, ignoring comments)', () => {
+  const doc = parseXml(
+    `<k:Req xmlns:k="urn:k"><k:id>cmt-<!-- split -->1</k:id><k:nested><k:a>foo</k:a><!-- x --><k:b><![CDATA[bar]]></k:b></k:nested></k:Req>`,
+  );
+  assert.equal(localValue(doc, 'Req/id'), 'cmt-1');
+  assert.equal(localValue(doc, 'Req/nested'), 'foobar');
+  assert.ok(xmlMatches(doc, { 'Req/id': 'cmt-1', 'Req/nested': 'foobar' }));
+});
+
+void test('local-name paths compile to the XPath WireMock evaluates, with safe XPath string literals', () => {
   assert.equal(
     localPathXPath('Req/customer/id'),
-    "//*[local-name()='Req']/*[local-name()='customer']/*[local-name()='id']/text()",
+    "//*[local-name()='Req']/*[local-name()='customer']/*[local-name()='id']",
   );
   assert.deepEqual(xmlBodyPatterns({ 'Req/id': 7 }), [
-    { matchesXPath: { expression: "//*[local-name()='Req']/*[local-name()='id']/text()", equalTo: '7' } },
+    { matchesXPath: "//*[local-name()='Req']/*[local-name()='id'][.='7']" },
+  ]);
+  assert.equal(xpathLiteral("O'Brien"), '"O\'Brien"');
+  assert.equal(xpathLiteral('a"b'), "'a\"b'");
+  assert.equal(xpathLiteral(`a'b"c`), `concat('a',"'",'b"c')`);
+  assert.equal(xpathLiteral(`'"`), `concat("'",'"')`);
+  assert.deepEqual(xmlBodyPatterns({ 'Req/name': `O'Brien "Jr"` }), [
+    {
+      matchesXPath: `//*[local-name()='Req']/*[local-name()='name'][.=concat('O',"'",'Brien "Jr"')]`,
+    },
   ]);
   for (const bad of ['', 'a//b', 'ns:a', 'a[1]', "a/b'c", '/a'])
     assert.throws(() => parseLocalPath(bad), /not a local-name path/);
 });
 
-void test('XML that is not well-formed throws', () => {
+void test('XML that is not well-formed throws (including bare ampersands outside CDATA/comments)', () => {
   assert.throws(() => parseXml('<a><b></a>'), /not well-formed/);
   assert.throws(() => parseXml(''), /not well-formed|no root/);
+  assert.throws(() => parseXml('<a>A & B</a>'), /unescaped "&"/);
+  assert.throws(() => parseXml('<a>A&B</a>'), /unescaped "&"/);
+  assert.doesNotThrow(() => parseXml('<a>A &amp; B <!-- & --> <![CDATA[x & y]]></a>'));
 });

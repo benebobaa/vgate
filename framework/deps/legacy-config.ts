@@ -21,6 +21,8 @@ export interface SoapStubDependency {
   contract: string;
   /** The wsdl:service to use; required when the WSDL declares more than one. */
   service?: string;
+  /** The wsdl:port to use; required when the chosen service declares more than one SOAP port. */
+  port?: string;
   /** The toxiproxy proxy between the service and the stub. */
   proxy?: string;
 }
@@ -126,6 +128,7 @@ export function parseLegacyDependency(kind: unknown, raw: Raw, at: string, dir: 
         adminUrl: url(raw, 'adminUrl', at, ['http', 'https']),
         contract: resolve(dir, text(raw, 'contract', at)),
         service: optional(raw, 'service', at),
+        port: optional(raw, 'port', at),
         proxy: optional(raw, 'proxy', at),
       };
     case 'iso8583-stub':
