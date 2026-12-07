@@ -41,8 +41,11 @@ jobs:
       fail-fast: false
       matrix:
         # example needs nothing; example-orders, example-payments, example-ledger and example-migrations start sealed
-        # environments in Docker; example-web drives a real browser (doctor --fix installs Chromium).
-        service: [example, example-orders, example-payments, example-ledger, example-migrations, example-web]
+        # environments in Docker; example-web drives a real browser (doctor --fix installs Chromium); example-remit
+        # (M6, docs/legacy.md) starts IBM MQ, whose developer licence its service.yaml accepts (operator decision,
+        # 2026-12-07, for vgate's own reference only).
+        service:
+          [example, example-orders, example-payments, example-ledger, example-migrations, example-web, example-remit]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
