@@ -547,11 +547,10 @@ void test('host key: pinned when given, and required for any host that is not lo
       () => undefined,
     ),
     (error: Error) => {
-      assert.match(
+      // A substring, not a RegExp: a base64 fingerprint holds `+` and `/`.
+      assert.ok(
+        error.message.includes(`the server presented host key ${server.hostKey} but hostKey says ${other}`),
         error.message,
-        new RegExp(
-          `the server presented host key ${server.hostKey.replace('+', '\\+')} but hostKey says ${other.replace('+', '\\+')}`,
-        ),
       );
       return true;
     },
