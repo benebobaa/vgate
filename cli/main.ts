@@ -18,6 +18,7 @@ import { migrations } from './migrations.ts';
 import { mutate } from './mutate.ts';
 import { resources } from './resources.ts';
 import { drift } from './drift.ts';
+import { record } from './record.ts';
 import { push } from './push.ts';
 import { promote, releaseCreate, repeatedFlag } from './release.ts';
 import { enroll, runnerStatus } from './runner.ts';
@@ -223,7 +224,13 @@ const CATALOGUE = {
       name: 'drift',
       usage: `${CLI} drift --env <environment> [--service <name>] [--dependency <name>]`,
       about:
-        "Has a provider changed under its vendored contract? Asks each dependency's sandbox (environments.<env>.dependencies.<name>.sandbox) and holds every answer strictly to the vendored contract the stubs use. Exit 1 drift (named field and operation), 3 a call not compared: the sandbox unreachable, refusing it (a documented 401 or 5xx), or its secret unset (never a pass). Writes reports/drift.json.",
+        "Has a provider changed under its vendored contract? Asks each dependency's sandbox (http-stub, soap-stub, iso8583-stub, sftp) and holds every answer strictly to the vendored contract (OpenAPI, WSDL/XSD, ISO 8583 spec, file format). Exit 1 drift, 2 bad usage or missing SFTP hostKey, 3 a call not compared (unreachable, refused, unset secret, or no matching file). Writes reports/drift.json.",
+    },
+    {
+      name: 'record',
+      usage: `${CLI} record --env <environment> --service <name> --dependency <name>`,
+      about:
+        'Capture real sandbox answers as redacted example recordings under <service>/deps/recordings/<dependency>/<name>.json (vgate.recording/1) for http-stub, soap-stub, iso8583-stub and sftp. Re-validates after redaction and refuses any leaked secret or credential shape (exit 1, writing nothing). Undocumented answers are never saved; they go to reports/record/<dependency>.md as a proposed contract change (exit 1). Unreachable or refused calls exit 3.',
     },
     {
       name: 'inventory',
@@ -765,6 +772,18 @@ async function run(argv: string[]): Promise<Result> {
       service: serviceFlag === undefined ? undefined : resolveService(root, serviceFlag),
       env: envName,
       dependency: str(args.dependency),
+    });
+  }
+  if (command === 'record') {
+    if (args.service === true) throw new UsageError('--service needs a name');
+    if (args.dependency === true) throw new UsageError("--dependency needs a name from the environment's dependencies");
+    if (args.env === undefined) throw new UsageError('--env needs the environment whose dependency declares a sandbox');
+    const dependency = str(args.dependency);
+    if (dependency === undefined) throw new UsageError('--dependency is required: name one dependency to record');
+    return record(project, {
+      service: resolveService(root, serviceFlag),
+      env: envName,
+      dependency,
     });
   }
   if (command === 'inventory') {

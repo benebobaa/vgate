@@ -111,3 +111,81 @@ with no sandbox declared gets a green run and a note.
 Write requests to a sandbox only where the provider's sandbox is made for it (test cards, test accounts). Drift on a
 fixed day is a reason to update the vendored contract (then the gate holds stubs and tests to it) or to ask the
 provider why it changed, not to loosen anything.
+
+### Legacy provider sandboxes and `vgate record`
+
+`sandbox:` also works on `soap-stub`, `iso8583-stub`, and `sftp` ([legacy.md](legacy.md)):
+
+```yaml
+kyc:
+  kind: soap-stub
+  adminUrl: '{kyc.adminUrl}'
+  contract: deps/kyc/screening.wsdl
+  sandbox:
+    url: https://sandbox.kyc.example/soap
+    headers: { Authorization: 'Bearer ${KYC_SANDBOX_KEY}' }
+    redact: [ScreenCustomerResponse/taxId]
+    requests:
+      - {
+          name: screen-clear,
+          operation: ScreenCustomer,
+          body: '<ScreenCustomerRequest xmlns="urn:example:kyc"><customerId>c1</customerId></ScreenCustomerRequest>',
+        }
+      - {
+          name: screen-unknown,
+          operation: ScreenCustomer,
+          body: '<ScreenCustomerRequest xmlns="urn:example:kyc"><customerId>missing</customerId></ScreenCustomerRequest>',
+          fault: UnknownCustomer,
+        }
+corebank:
+  kind: iso8583-stub
+  adminUrl: '{corebank.adminUrl}'
+  spec: deps/corebank.iso8583.yaml
+  sandbox:
+    host: sandbox.corebank.example
+    port: 15000
+    redact: [48]
+    messages:
+      - {
+          name: debit-ok,
+          mti: '0200',
+          pad: true,
+          fields:
+            {
+              2: '4000001234560001',
+              3: '000000',
+              4: '10000',
+              7: '1207120000',
+              11: '000001',
+              37: 'REF000000001',
+              41: 'TERM0001',
+            },
+        }
+drop:
+  kind: sftp
+  url: '{drop.url}'
+  folders:
+    inbound: { format: deps/files/recon.format.yaml }
+  sandbox:
+    name: recon-latest
+    url: 'sftp://${SFTP_USER}:${SFTP_PASS}@sandbox.clearing.example:22'
+    hostKey: 'SHA256:...' # required for drift/record
+    folder: inbound
+    files: 'recon-*.csv'
+    redact: [account]
+```
+
+Every answer is held strictly to its contract (`WsdlContract` + XSD, `Iso8583Client` + `answerViolations`, `validateFile`
+on the newest matching file). An unrequested SOAP fault, an ISO 8583 host-refusal code (e.g. `91`, `96`) not named on
+the message, or an SFTP folder with no matching file is `refused` (exit 3, never a pass).
+
+```bash
+vgate record --env local --service remit --dependency kyc
+```
+
+`vgate record` sends the same sandbox requests (each must carry a unique `name` matching `[a-z0-9][a-z0-9-]{0,62}`),
+drops authentication/cookie/sandbox headers, masks ISO 8583 `sensitive` fields, applies `redact:` (re-checking the
+redacted payload against the contract), scans for leaked `${VAR}` secrets and credential shapes, and writes
+`<service>/deps/recordings/<dep>/<name>.json` (`vgate.recording/1`). Undocumented answers are never saved; they go to
+`reports/record/<dep>.md` as a proposed contract change (exit 1). Stubs replay a recording with
+`stub({ ..., recording: '<name>' })` (`stubs`, `soap`, `iso8583`), still checked against the **current** contract.

@@ -25,10 +25,11 @@ import { formalGuardRule, formalModelRule, type FormalSpecConfig } from '../pack
 import { writeSignedOrPlainJson } from '../packages/verification/signing.ts';
 import { treeState, type TreeState } from './commit.ts';
 import { criteriaRule } from './criteria-guard.ts';
+import { providerContractFiles, providerContractsRule } from './provider-contracts.ts';
 import { withoutJudgeSecrets } from '../packages/verification/secrets.ts';
 import { CLI, EXIT, UsageError, type Result } from './output.ts';
 
-export { criteriaRule };
+export { criteriaRule, providerContractFiles, providerContractsRule };
 
 export const GUARD_FILE = 'reports/guard.json';
 
@@ -41,6 +42,7 @@ export type Rule =
   | 'incident-dropped'
   | 'criteria-changed'
   | 'journey-changed'
+  | 'provider-contract-changed'
   | 'visual-changed'
   | 'guardrails-loosened'
   | 'quarantine-added'
@@ -82,6 +84,14 @@ function yaml(text: string | undefined): unknown {
   return text === undefined ? undefined : (parse(text) as unknown);
 }
 
+function yamlSafe(text: string | undefined): unknown {
+  try {
+    return yaml(text);
+  } catch {
+    return undefined;
+  }
+}
+
 function outcome(): RuleOutcome {
   return { findings: [], info: [] };
 }
@@ -91,7 +101,7 @@ function outcome(): RuleOutcome {
 
 /** Code pattern and success code of a service.yaml's envelope: they decide which (status, code) pairs exist. */
 function envelopeOf(serviceYaml: string | undefined): { codePattern?: string; successCode?: string } {
-  const envelope = at(yaml(serviceYaml), 'rules', 'envelope');
+  const envelope = at(yamlSafe(serviceYaml), 'rules', 'envelope');
   if (!isObject(envelope)) return {};
   return {
     codePattern: typeof envelope.codePattern === 'string' ? envelope.codePattern : undefined,
@@ -431,8 +441,20 @@ export function configRule(file: string, base: string | undefined, head: string 
     find('service.yaml was deleted');
     return result;
   }
-  const before = yaml(base);
-  const after = yaml(head);
+  let before: unknown;
+  let after: unknown;
+  try {
+    before = yaml(base);
+  } catch (error) {
+    find(`base service.yaml failed to parse: ${(error as Error).message}`);
+    return result;
+  }
+  try {
+    after = yaml(head);
+  } catch (error) {
+    find(`service.yaml failed to parse: ${(error as Error).message}`);
+    return result;
+  }
 
   const baseExcludes = new Set(list(at(before, 'coverage', 'exclude')).map(stable));
   for (const entry of list(at(after, 'coverage', 'exclude'))) {
@@ -950,7 +972,7 @@ export function uiConfigRule(file: string, base: string | undefined, head: strin
 
 /** The `mobile:` block read raw (docs/mobile.md): enough to compare, even when the rest of the file does not validate. */
 function rawMobile(text: string | undefined): Record<string, unknown> | undefined {
-  const mobile = at(yaml(text), 'mobile');
+  const mobile = at(yamlSafe(text), 'mobile');
   return isObject(mobile) ? mobile : undefined;
 }
 
@@ -1266,7 +1288,7 @@ export function guard(root: string, options: { service?: string; base: string | 
 
     if (baseService !== undefined || headService !== undefined) {
       const contractPath = (text: string | undefined) => {
-        const spec = at(yaml(text), 'spec');
+        const spec = at(yamlSafe(text), 'spec');
         return `${svc}/${typeof spec === 'string' ? spec : 'openapi.yaml'}`;
       };
       const baseContractPath = contractPath(baseService);
@@ -1318,6 +1340,15 @@ export function guard(root: string, options: { service?: string; base: string | 
             (path) => repo.headFile(path),
           ),
         ),
+        providerContractsRule({
+          serviceDir: svc,
+          baseServiceYaml: baseService,
+          headServiceYaml: headService,
+          readBase: (path) => repo.baseFile(path),
+          readHead: (path) => repo.headFile(path),
+          baseRecordings: sources(repo.baseFiles(`${svc}/deps/recordings`), (path) => repo.baseFile(path), /.*/),
+          headRecordings: sources(repo.headFiles(`${svc}/deps/recordings`), (path) => repo.headFile(path), /.*/),
+        }),
       );
     }
 

@@ -13,6 +13,7 @@
 import type { Element } from '@xmldom/xmldom';
 import type { ProviderRow } from '../deps/coverage.ts';
 import type { SoapStubDependency } from '../deps/legacy-config.ts';
+import { loadRecording } from '../deps/recordings.ts';
 import { StubViolation, type StubRecord } from '../deps/stubs.ts';
 import { frameworkFetch } from '../http/write-guard.ts';
 import { parseLocalPath, parseXml, validateXsd, xmlBodyPatterns, xmlMatches, xpathLiteral } from '../xml/xml.ts';
@@ -55,6 +56,7 @@ export interface SoapBodyStubSpec {
   /** Required when the operation declares literal output `<soap:header>`s; each must match a declared header and XSD. */
   headers?: string[];
   fault?: never;
+  recording?: never;
   delayMs?: number;
 }
 
@@ -64,10 +66,22 @@ export interface SoapFaultStubSpec {
   fault: SoapFaultSpec;
   body?: never;
   headers?: never;
+  recording?: never;
   delayMs?: number;
 }
 
-export type SoapStubSpec = SoapBodyStubSpec | SoapFaultStubSpec;
+export interface SoapRecordingStubSpec {
+  operation: string;
+  match: SoapMatch;
+  /** Name of a recorded SOAP sandbox exchange in `<service>/deps/recordings/<dep>/<name>.json`. */
+  recording: string;
+  body?: never;
+  headers?: never;
+  fault?: never;
+  delayMs?: number;
+}
+
+export type SoapStubSpec = SoapBodyStubSpec | SoapFaultStubSpec | SoapRecordingStubSpec;
 
 export interface SoapCallsQuery {
   operation: string;
@@ -215,7 +229,7 @@ export async function soapStubViolations(contract: WsdlContract, spec: SoapStubS
     return [hasBody ? 'specify either body or fault, not both' : 'specify either body or fault'];
   }
 
-  if (hasBody) {
+  if (spec.body !== undefined) {
     if (typeof spec.body !== 'string' || spec.body.trim() === '') {
       return ['body must be a non-empty XML string'];
     }
@@ -236,7 +250,7 @@ export async function soapStubViolations(contract: WsdlContract, spec: SoapStubS
     return [...bodyErrors, ...headerErrors];
   }
 
-  const faultSpec = spec.fault;
+  const faultSpec = spec.fault!;
   if (faultSpec.code !== undefined && !isValidFaultCode(op.soapVersion, faultSpec.code)) {
     return [
       `fault code "${faultSpec.code}" is not valid for SOAP ${op.soapVersion} (expected one of: ${validFaultCodes(op.soapVersion).join(', ')})`,
@@ -415,26 +429,71 @@ export class SoapStub {
   /** Answers matching SOAP requests with `spec`; refuses anything the WSDL or its XSDs do not document. */
   async stub(spec: SoapStubSpec, delayMs?: number): Promise<SoapStubHandle> {
     const effectiveDelay = delayMs ?? spec.delayMs;
-    const specToCheck: SoapStubSpec = effectiveDelay !== undefined ? { ...spec, delayMs: effectiveDelay } : spec;
-    const violations = await soapStubViolations(this.contract, specToCheck);
-    const label = spec.fault ? `fault:${spec.fault.name}` : 'response';
+    let resolved: SoapBodyStubSpec | SoapFaultStubSpec;
+    let recordingName: string | undefined;
+
+    if ('recording' in spec && spec.recording !== undefined) {
+      const raw = spec as { body?: unknown; fault?: unknown; headers?: unknown };
+      if (raw.body !== undefined || raw.fault !== undefined || raw.headers !== undefined) {
+        throw new Error(
+          `SOAP stub of ${this.name} ${spec.operation}: cannot specify body, fault or headers together with recording "${spec.recording}"`,
+        );
+      }
+      recordingName = spec.recording;
+      const recorded = loadRecording(this.dependency.recordings, this.name, 'soap-stub', recordingName);
+      if (recorded.request.operation !== spec.operation) {
+        throw new StubViolation(
+          `Recording "${recordingName}" for ${this.name} is for operation "${recorded.request.operation}", not "${spec.operation}"; re-record with \`vgate record\``,
+        );
+      }
+      resolved =
+        recorded.answer.kind === 'fault'
+          ? {
+              operation: spec.operation,
+              match: spec.match,
+              fault: {
+                name: recorded.answer.name!,
+                detail: recorded.answer.body,
+                ...(recorded.answer.code !== undefined ? { code: recorded.answer.code } : {}),
+                ...(recorded.answer.reason !== undefined ? { reason: recorded.answer.reason } : {}),
+              },
+              ...(effectiveDelay !== undefined ? { delayMs: effectiveDelay } : {}),
+            }
+          : {
+              operation: spec.operation,
+              match: spec.match,
+              body: recorded.answer.body,
+              ...(recorded.answer.headers !== undefined ? { headers: recorded.answer.headers } : {}),
+              ...(effectiveDelay !== undefined ? { delayMs: effectiveDelay } : {}),
+            };
+    } else {
+      resolved = effectiveDelay !== undefined ? { ...spec, delayMs: effectiveDelay } : spec;
+    }
+
+    const violations = await soapStubViolations(this.contract, resolved);
+    const label = resolved.fault ? `fault:${resolved.fault.name}` : 'response';
     if (violations.length > 0) {
       throw new StubViolation(
-        `SOAP stub of ${this.name} ${spec.operation} -> ${label} refused: the provider's contract ` +
-          `(${this.dependency.contract}) does not allow it:\n  ${violations.join('\n  ')}`,
+        recordingName !== undefined
+          ? `Recording "${recordingName}" for ${this.name} ${resolved.operation} -> ${label} no longer matches ` +
+              `the provider's contract (${this.dependency.contract}); re-record with \`vgate record\`:\n  ${violations.join('\n  ')}`
+          : `SOAP stub of ${this.name} ${resolved.operation} -> ${label} refused: the provider's contract ` +
+              `(${this.dependency.contract}) does not allow it:\n  ${violations.join('\n  ')}`,
       );
     }
 
-    const op = this.contract.operation(spec.operation)!;
-    const isFault = spec.fault !== undefined;
-    const faultCode = isFault ? (spec.fault.code ?? defaultFaultCode(op.soapVersion)) : undefined;
-    const envelopeXml = isFault
-      ? buildFaultEnvelope(op.soapVersion, {
-          detailXml: spec.fault.detail,
-          code: faultCode,
-          reason: spec.fault.reason ?? spec.fault.name,
-        })
-      : buildEnvelope(op.soapVersion, spec.body, spec.headers);
+    const op = this.contract.operation(resolved.operation)!;
+    const isFault = resolved.fault !== undefined;
+    const faultCode =
+      resolved.fault !== undefined ? (resolved.fault.code ?? defaultFaultCode(op.soapVersion)) : undefined;
+    const envelopeXml =
+      resolved.fault !== undefined
+        ? buildFaultEnvelope(op.soapVersion, {
+            detailXml: resolved.fault.detail,
+            code: faultCode,
+            reason: resolved.fault.reason ?? resolved.fault.name,
+          })
+        : buildEnvelope(op.soapVersion, resolved.body, resolved.headers);
 
     const response: Record<string, unknown> = {
       status: soapResponseStatus(isFault, op.soapVersion, faultCode),
@@ -446,7 +505,7 @@ export class SoapStub {
     const mapping = (await this.admin('/mappings', {
       method: 'POST',
       body: JSON.stringify({
-        request: soapWireMockRequest(op, spec.match),
+        request: soapWireMockRequest(op, resolved.match),
         response,
         priority: 1,
         metadata: { vgate: { dependency: this.name, operation: op.name } },
@@ -454,9 +513,9 @@ export class SoapStub {
     })) as { id: string };
 
     this.created.push(mapping.id);
-    this.createdSpecs.push({ operation: op.name, match: { ...spec.match } });
+    this.createdSpecs.push({ operation: op.name, match: { ...resolved.match } });
     this.onStub({ dependency: this.name, operation: op.name, status: label });
-    return new SoapStubHandle(this, mapping.id, op.name, spec.match);
+    return new SoapStubHandle(this, mapping.id, op.name, resolved.match);
   }
 
   /**

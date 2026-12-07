@@ -25,6 +25,8 @@ export interface SoapStubDependency {
   port?: string;
   /** The toxiproxy proxy between the service and the stub. */
   proxy?: string;
+  /** Absolute directory holding recorded sandbox answers (`<serviceDir>/deps/recordings/<dependency>`). */
+  recordings?: string;
 }
 
 /** An ISO 8583 host replaced by vgate's simulator; every answer and request is held to the host's specification. */
@@ -35,6 +37,8 @@ export interface Iso8583StubDependency {
   /** Absolute path of the host's vendored ISO 8583 specification (`*.iso8583.yaml`). */
   spec: string;
   proxy?: string;
+  /** Absolute directory holding recorded sandbox answers (`<serviceDir>/deps/recordings/<dependency>`). */
+  recordings?: string;
 }
 
 /** An IBM MQ queue manager; messages on each listed queue are held to that queue's schema (XSD or JSON Schema). */
@@ -134,7 +138,14 @@ function hostKey(raw: Raw, at: string): string | undefined {
 }
 
 /** The parsed dependency when `kind` is a legacy kind; undefined for any other kind. */
-export function parseLegacyDependency(kind: unknown, raw: Raw, at: string, dir: string): LegacyDependency | undefined {
+export function parseLegacyDependency(
+  kind: unknown,
+  raw: Raw,
+  at: string,
+  dir: string,
+  name?: string,
+): LegacyDependency | undefined {
+  const depName = name ?? at.split('.').at(-1)!;
   switch (kind) {
     case 'soap-stub':
       return {
@@ -144,6 +155,7 @@ export function parseLegacyDependency(kind: unknown, raw: Raw, at: string, dir: 
         service: optional(raw, 'service', at),
         port: optional(raw, 'port', at),
         proxy: optional(raw, 'proxy', at),
+        recordings: resolve(dir, 'deps/recordings', depName),
       };
     case 'iso8583-stub':
       return {
@@ -151,6 +163,7 @@ export function parseLegacyDependency(kind: unknown, raw: Raw, at: string, dir: 
         adminUrl: url(raw, 'adminUrl', at, ['http', 'https']),
         spec: resolve(dir, text(raw, 'spec', at)),
         proxy: optional(raw, 'proxy', at),
+        recordings: resolve(dir, 'deps/recordings', depName),
       };
     case 'ibmmq':
       return {

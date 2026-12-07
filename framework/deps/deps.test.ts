@@ -27,6 +27,7 @@ describe('parseDependencies', () => {
       adminUrl: 'http://wm:8080',
       contract: '/svc/deps/p.yaml',
       proxy: 'payments',
+      recordings: '/svc/deps/recordings/payments',
     });
     assert.deepEqual(deps.events, {
       kind: 'kafka',
