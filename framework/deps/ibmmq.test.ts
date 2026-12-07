@@ -28,6 +28,7 @@ import { freePort } from '../env/lifecycle.ts';
 import { guardDependency, WriteRefused } from '../http/write-guard.ts';
 import { localValue } from '../xml/xml.ts';
 import { IbmMq, MQ_BROWSE_LIMIT, mqCoverage, MqSchemaViolation } from './ibmmq.ts';
+import { parseLegacyDependency } from './legacy-config.ts';
 import {
   closeJsonSchema,
   decodeMqProperties,
@@ -1314,6 +1315,60 @@ describe('IbmMq helper against fake REST v3 server', () => {
     } finally {
       await fake.close();
     }
+  });
+
+  it('a queue with a direction: out refuses put, in refuses expect, and coverage asks only for the row it can have', async () => {
+    const fake = await startFakeMq();
+    try {
+      const queues = {
+        'CLEARING.OUT': { schema: CREDIT_TRANSFER_XSD, direction: 'out' as const },
+        'CLEARING.IN': { schema: TRANSFER_STATUS_JSON, direction: 'in' as const },
+      };
+      const mq = await IbmMq.connect(
+        'clearing',
+        mqDep(fake.url, { queues }),
+        () => undefined,
+        () => undefined,
+      );
+      await assert.rejects(() => mq.put('CLEARING.OUT', '<x/>'), /it is an out queue \(the service puts on it\)/);
+      await assert.rejects(
+        () => mq.expect('CLEARING.IN', { '$.transferId': 'T1' }, { timeoutMs: 50 }),
+        /it is an in queue \(the service reads it\)/,
+      );
+      await mq.close();
+      assert.deepEqual(mqCoverage('clearing', mqDep(fake.url, { queues }), []), [
+        { dependency: 'clearing', operation: 'CLEARING.OUT', status: 'received', stubbed: false },
+        { dependency: 'clearing', operation: 'CLEARING.IN', status: 'put', stubbed: false },
+      ]);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('parses a queue direction and refuses an unknown one or an unknown field', () => {
+    const raw = (queues: unknown) => ({
+      kind: 'ibmmq',
+      restUrl: 'http://127.0.0.1:9080',
+      queueManager: 'QM1',
+      user: 'app',
+      password: 'p',
+      queues,
+    });
+    const parsed = parseLegacyDependency(
+      'ibmmq',
+      raw({ A: { schema: 'a.xsd', direction: 'out' }, B: { schema: 'b.xsd' } }),
+      'deps.mq',
+      '/svc',
+    ) as IbmMqDependency;
+    assert.deepEqual(parsed.queues, { A: { schema: '/svc/a.xsd', direction: 'out' }, B: { schema: '/svc/b.xsd' } });
+    assert.throws(
+      () => parseLegacyDependency('ibmmq', raw({ A: { schema: 'a.xsd', direction: 'both' } }), 'deps.mq', '/svc'),
+      /deps\.mq\.queues\.A\.direction must be out \(the service puts\) or in \(the service reads\)/,
+    );
+    assert.throws(
+      () => parseLegacyDependency('ibmmq', raw({ A: { schema: 'a.xsd', direktion: 'in' } }), 'deps.mq', '/svc'),
+      /deps\.mq\.queues\.A has unknown field\(s\): direktion/,
+    );
   });
 
   it('mqCoverage produces one row per (queue, put|received) and reflects recorded observations', () => {

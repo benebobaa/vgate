@@ -177,8 +177,8 @@ environments:
         user: '{clearing.appUser}'
         password: '{clearing.appPassword}'
         queues:
-          CLEARING.OUT: { schema: deps/clearing/pacs008.xsd } # XSD (XML messages) or *.json (JSON Schema)
-          CLEARING.IN: { schema: deps/clearing/pacs002.xsd }
+          CLEARING.OUT: { schema: deps/clearing/pacs008.xsd, direction: out } # XSD (XML messages) or *.json (JSON Schema)
+          CLEARING.IN: { schema: deps/clearing/pacs002.xsd, direction: in }
 ```
 
 - The container is IBM's MQ Advanced for Developers image (`icr.io/ibm-messaging/mq:9.4.5.1-r1`). IBM publishes it
@@ -198,6 +198,10 @@ environments:
   messages (the REST API does not page): on a queue that long, `expectNone` fails ("cannot prove a message is
   absent") instead of passing. `close()` browses every declared queue and fails when any message left on it breaks
   the queue's schema, so every message the service puts on a declared queue is checked, expected or not.
+- `direction` (optional) says which way a queue flows, seen from the service. On an `out` queue (the service puts)
+  a test may not `put` (it would impersonate the service) and coverage asks only for `received` (a test checked
+  what the service put); on an `in` queue (the service reads) a test may not `expect` (it would take the service's
+  input) and coverage asks only for `put`. A queue without a direction allows both and is covered by both.
 - Queue schemas are compiled when the fixture connects: an XSD that does not compile, or a JSON Schema with an
   unknown keyword or format (Ajv strict mode), stops the run instead of validating nothing.
 

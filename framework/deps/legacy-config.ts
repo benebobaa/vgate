@@ -49,8 +49,19 @@ export interface IbmMqDependency {
   queueManager: string;
   user: string;
   password: string;
-  /** Queue name -> absolute path of its message schema (`.xsd` for XML messages, `.json` for JSON Schema). */
-  queues: Record<string, { schema: string }>;
+  /**
+   * Queue name -> absolute path of its message schema (`.xsd` for XML messages, `.json` for JSON Schema) and, optionally,
+   * its direction seen from the service: `out` (the service puts, tests only check what it put), `in` (the service
+   * reads, tests only put). Left out, a queue is both.
+   */
+  queues: Record<string, MqQueue>;
+}
+
+export type MqDirection = 'out' | 'in';
+
+export interface MqQueue {
+  schema: string;
+  direction?: MqDirection;
 }
 
 /** An SFTP server; files in each listed folder are held to that folder's format (`*.format.yaml`). */
@@ -137,6 +148,22 @@ function hostKey(raw: Raw, at: string): string | undefined {
   return value;
 }
 
+/** `queues:` of an ibmmq dependency: each queue's schema and optional direction. */
+function mqQueues(raw: Raw, at: string, dir: string): Record<string, MqQueue> {
+  const schemas = pathMap(raw, 'queues', 'schema', at, dir);
+  const queues: Record<string, MqQueue> = {};
+  for (const [name, { schema }] of Object.entries(schemas)) {
+    const spec = (raw.queues as Record<string, Raw>)[name];
+    const extra = Object.keys(spec).filter((key) => key !== 'schema' && key !== 'direction');
+    if (extra.length > 0) throw new Error(`${at}.queues.${name} has unknown field(s): ${extra.join(', ')}`);
+    const direction = spec.direction;
+    if (direction !== undefined && direction !== 'out' && direction !== 'in')
+      throw new Error(`${at}.queues.${name}.direction must be out (the service puts) or in (the service reads)`);
+    queues[name] = direction === undefined ? { schema } : { schema, direction };
+  }
+  return queues;
+}
+
 /** The parsed dependency when `kind` is a legacy kind; undefined for any other kind. */
 export function parseLegacyDependency(
   kind: unknown,
@@ -172,7 +199,7 @@ export function parseLegacyDependency(
         queueManager: text(raw, 'queueManager', at),
         user: text(raw, 'user', at),
         password: text(raw, 'password', at),
-        queues: pathMap(raw, 'queues', 'schema', at, dir) as Record<string, { schema: string }>,
+        queues: mqQueues(raw, at, dir),
       };
     case 'sftp':
       return {

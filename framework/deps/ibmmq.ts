@@ -327,6 +327,10 @@ export class IbmMq {
   /** Puts a text message onto `queue` after holding it to the queue's schema and write guard. */
   async put(queue: string, body: string, options: MqPutOptions = {}): Promise<MqPutResult> {
     const schema = this.#schemaOf(queue);
+    if (this.dependency.queues[queue]?.direction === 'out')
+      throw new MqSchemaViolation(
+        `Refused put to ${this.name} queue ${queue}: it is an out queue (the service puts on it); a test only checks what the service put`,
+      );
     this.#guard('put');
     validateCorrelationId(options.correlationId);
     const usrHeader = encodeMqProperties(options.properties);
@@ -362,6 +366,10 @@ export class IbmMq {
    */
   async expect<T = unknown>(queue: string, match: MqMatch, options: MqExpectOptions = {}): Promise<MqMessage<T>> {
     const schema = this.#schemaOf(queue);
+    if (this.dependency.queues[queue]?.direction === 'in')
+      throw new MqSchemaViolation(
+        `Refused expect on ${this.name} queue ${queue}: it is an in queue (the service reads it); taking a message would take the service's input`,
+      );
     assertValidMatch(schema, match);
     this.#guard('get');
     const timeoutMs = options.timeoutMs ?? 10_000;
@@ -521,8 +529,10 @@ export class IbmMq {
 
 /** One row per (queue, direction): `put` (a test fed it) and `received` (a test checked a message on it). */
 export function mqCoverage(name: string, dependency: IbmMqDependency, records: StubRecord[]): ProviderRow[] {
-  return Object.keys(dependency.queues).flatMap((queue) =>
-    (['put', 'received'] as const).map((status) => ({
+  // An out queue can only be covered by checking what the service put, an in queue only by putting on it.
+  const statuses = { out: ['received'], in: ['put'] } as const;
+  return Object.entries(dependency.queues).flatMap(([queue, { direction }]) =>
+    (direction ? statuses[direction] : (['put', 'received'] as const)).map((status) => ({
       dependency: name,
       operation: queue,
       status,
