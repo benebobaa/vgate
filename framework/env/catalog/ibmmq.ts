@@ -128,7 +128,7 @@ export const ibmmq: DependencyKind = {
     exec: [
       'sh',
       '-c',
-      `chkmqready && curl -sf -u "${IBM_MQ_DEFAULT_APP_USER}:$(cat /run/secrets/mqAppPassword)" "http://127.0.0.1:${MQWEB_HTTP_PORT}/ibmmq/rest/v3/messaging/qmgr/\${MQ_QMGR_NAME}/queue/DEV.QUEUE.1/messagelist?limit=1" >/dev/null`,
+      `chkmqready && curl -sf -u "${IBM_MQ_DEFAULT_APP_USER}:$(cat /run/secrets/mqAppPassword)" "http://127.0.0.1:${MQWEB_HTTP_PORT}/ibmmq/rest/v3/messaging/qmgr/\${MQ_QMGR_NAME}/queue/DEV.QUEUE.1/messagelist?limit=1" >/dev/null`, // gitleaks:allow (the password is read from its secret file)
     ],
   },
   healthTimeout: 240,
