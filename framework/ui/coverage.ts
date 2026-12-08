@@ -9,7 +9,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import { parse } from 'yaml';
-import { testcaseNames } from '../../cli/junit.ts';
+import { parseTestcases } from '../../cli/junit.ts';
 import { fail, parseArgs } from '../cli/args.ts';
 import { loadService, projectRoot, reportsDir } from '../config.ts';
 import {
@@ -20,8 +20,17 @@ import {
   writeCriteriaEvidence,
 } from '../criteria-evidence.ts';
 import { readIncidents } from '../incidents.ts';
-import { committedBaselines, comparedBaselines, uncomparedBaselines } from './baselines.ts';
+import {
+  committedBaselines,
+  comparedBaselines,
+  legacyBaseline,
+  LEGACY_MOVE_COMMAND,
+  uncomparedBaselines,
+} from './baselines.ts';
 import { scenarioIds, uiCoverage } from './plan.ts';
+
+/** The one-time rule for baselines made before browsers were declared (docs/frontend.md). */
+const LEGACY_HINT = `Baselines from before browsers were declared sit directly under __screenshots__/<platform>/. Move them once, inside services/<service>/tests/__screenshots__, then have a human review the move (the guard sees deletions):\n${LEGACY_MOVE_COMMAND}`;
 
 const args = parseArgs(process.argv.slice(2), ['strict']);
 const svc = loadService();
@@ -37,13 +46,20 @@ const junit = ['playwright-api.xml', 'playwright-faults.xml']
   .map((file) => resolve(reportsDir, 'junit', file))
   .filter((file) => existsSync(file));
 if (junit.length === 0) fail('No JUnit reports in reports/junit: run the tests first (task test).');
-const titles = junit.flatMap((file) => testcaseNames(readFileSync(file, 'utf8')));
-// An unreadable incident file stops the report: an incident must never vanish from coverage.
-const { untested, incidents, unguarded } = uiCoverage(ids, titles, readIncidents(svc.dir));
-// A baseline no test compares is an expectation nobody checks: a dropped viewport, a renamed screenshot.
-const uncompared = uncomparedBaselines(committedBaselines(svc.dir), comparedBaselines(reportsDir)).map((path) =>
-  relative(svc.dir, path),
-);
+const tests = junit.flatMap((file) => parseTestcases(readFileSync(file, 'utf8')));
+const titles = tests.map((t) => t.title);
+const browsers = svc.ui?.browsers ?? ['chromium'];
+// A scenario is covered only when a test of it ran in every declared browser; an unreadable incident file stops the
+// report: an incident must never vanish from coverage.
+const { untested, untestedIn, incidents, unguarded } = uiCoverage(ids, titles, readIncidents(svc.dir), {
+  tests,
+  browsers,
+});
+// A baseline no test compares is an expectation nobody checks: a dropped viewport, a renamed screenshot, a browser
+// the service no longer declares, or one in the layout from before browsers were declared.
+const uncomparedPaths = uncomparedBaselines(committedBaselines(svc.dir), comparedBaselines(reportsDir));
+const uncompared = uncomparedPaths.map((path) => relative(svc.dir, path));
+const legacy = uncomparedPaths.filter((path) => legacyBaseline(svc.dir, path)).map((path) => relative(svc.dir, path));
 // Acceptance criteria (docs/criteria.md): proven only by tests in reports written since THIS gate run started.
 const criteria = writeCriteriaEvidence({
   service: svc,
@@ -69,7 +85,9 @@ writeFileSync(
       excluded: 0,
       percent,
       rows: [],
+      browsers,
       untested,
+      untestedIn,
       incidents,
       uncomparedBaselines: uncompared,
       ...(criteria ? { criteria: criteria.report } : {}),
@@ -83,11 +101,19 @@ writeFileSync(
   [
     `# Coverage: ${svc.name} (UI)`,
     '',
-    `Planned scenarios with a collected test: **${covered}/${ids.length}** (${percent}%).`,
+    `Planned scenarios with a collected test in ${browsers.length === 1 ? browsers[0] : `every declared browser (${browsers.join(', ')})`}: **${covered}/${ids.length}** (${percent}%).`,
     '',
-    ...(untested.length > 0 ? ['## Scenarios without a test', '', ...untested.map((id) => `- \`${id}\``), ''] : []),
+    ...(untested.length > 0
+      ? ['## Scenarios without a test', '', ...untested.map((entry) => `- \`${entry}\``), '']
+      : []),
     ...(uncompared.length > 0
-      ? ['## Visual baselines no test compares', '', ...uncompared.map((path) => `- \`${path}\``), '']
+      ? [
+          '## Visual baselines no test compares',
+          '',
+          ...uncompared.map((path) => `- \`${path}\`${legacy.includes(path) ? ' (legacy layout)' : ''}`),
+          ...(legacy.length > 0 ? ['', LEGACY_HINT] : []),
+          '',
+        ]
       : []),
     ...(incidents.length > 0
       ? [
@@ -110,7 +136,13 @@ process.stdout.write(
     '\n' +
     untested.map((id) => `  UNTESTED   ${id}\n`).join('') +
     unguarded.map((i) => `  INCIDENT   ${i.detail}\n`).join('') +
-    uncompared.map((path) => `  UNCOMPARED ${path} (a committed baseline no test compares)\n`).join('') +
+    uncompared
+      .map(
+        (path) =>
+          `  UNCOMPARED ${path} (a committed baseline no test compares${legacy.includes(path) ? '; legacy layout' : ''})\n`,
+      )
+      .join('') +
+    (legacy.length > 0 ? `  ${LEGACY_HINT}\n` : '') +
     criteriaLines(criteria)
       .map((line) => `${line}\n`)
       .join('') +

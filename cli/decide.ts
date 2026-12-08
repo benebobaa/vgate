@@ -28,6 +28,13 @@
  * tell, needs a human; missing, stale or other-base evidence blocks, since producing it is the author's job. Without the
  * policy, current evidence that is present still counts (a measured leak blocks), but none is required.
  *
+ * With `policy.load: required` and `policy.dast: required`, a change to a service's source likewise needs current
+ * `vgate load` and `vgate dast` evidence (docs/load.md, docs/dast.md), judged in one shape (packages/schema/checks.ts):
+ * only a report from a sealed environment (a shared one says nothing about this change's code) on this very tree
+ * counts, the worst current one decides. A breach blocks, a report that needs review or could not tell needs a human,
+ * missing evidence blocks only when the policy (as on the merge base) requires it. `vgate invariants` evidence is for
+ * production monitoring: decide lists it as informational and never passes anything on it.
+ *
  * With `hooks.requireClaim` in vgate.yaml it also asks who wrote the change: the author's own hook invocation writes a
  * signed `vgate.claim/1` claim into the evidence directory (packages/verification/claim.ts), bound to the commit and the
  * working-tree fingerprint. A claim that does not verify, that names another tree, or that is not there leaves the author
@@ -50,6 +57,15 @@ import {
   type ResourcesReport,
 } from '../framework/resources/types.ts';
 import { GUARDRAILS_FILE, type LintReport } from '../packages/guardrails/index.ts';
+import {
+  CHECK_VERDICT_RANK,
+  checkKindOf,
+  checkVerdict,
+  CHECKS,
+  type CheckFinding,
+  type CheckReport,
+  type CheckVerdict,
+} from '../packages/schema/checks.ts';
 import { buildReviewBundle, type ReviewBundle } from '../packages/verification/artifacts.ts';
 import {
   CLAIM_SCHEMA,
@@ -170,6 +186,29 @@ export interface ResourcesCheck {
   blocking: boolean;
 }
 
+/**
+ * Whether a service's changed code holds up under load, or under a security scan, from its `vgate load` or `vgate dast`
+ * evidence (docs/load.md, docs/dast.md): one shape for both (packages/schema/checks.ts).
+ */
+export interface CheckJudgement {
+  service: string;
+  kind: 'load' | 'dast';
+  /**
+   * The evidence's verdict, fail-closed (checkVerdict), or `missing` when no report counts: none, one from a shared
+   * environment, or one for another tree. breach blocks, always; needs-review and inconclusive need a person; missing
+   * blocks only with the policy; pass and not-applicable decide nothing.
+   */
+  state: CheckVerdict | 'missing';
+  /** Every finding of the report that decided, notes included (they are shown, never decide). Empty when missing. */
+  findings: CheckFinding[];
+  /** Why, in words. They decide only when `blocking` (blocked) or when a person must look (needs-approval). */
+  reasons: string[];
+  /** The reasons block the merge: a breach, or required evidence that is missing. */
+  blocking: boolean;
+  /** Reports that were left out and why (a shared environment, another tree): shown, never counted. */
+  ignored?: string[];
+}
+
 /** Who wrote the change, when a verified `vgate.claim/1` claim travelled with the evidence. */
 export interface AuthorAttestation {
   harness: string;
@@ -210,6 +249,10 @@ export interface Decision {
   mutation?: MutationCheck[];
   /** Absent in decisions written before `vgate resources` existed. */
   resources?: ResourcesCheck[];
+  /** Absent in decisions written before `vgate load` existed. */
+  load?: CheckJudgement[];
+  /** Absent in decisions written before `vgate dast` existed. */
+  dast?: CheckJudgement[];
   /** Independent live-app verifier result stacked fail-closed over deterministic gates. */
   verifier?: VerifierCheck;
   /** The attested author, when a verified claim for this tree travelled with the evidence. Absent otherwise. */
@@ -245,6 +288,9 @@ interface Evidence {
     migrations: Map<string, Array<MigrationsReport & { file: string }>>;
     mutation: Map<string, Array<MutationReport & { file: string }>>;
     resources: Map<string, Array<ResourcesReport & { file: string }>>;
+    /** `vgate load` and `vgate dast` reports per service, in file order (judged by judgeCheck). */
+    load: Map<string, Array<CheckReport & { file: string }>>;
+    dast: Map<string, Array<CheckReport & { file: string }>>;
   };
   guards: Map<string, Array<GuardReport & { file: string }>>;
   verifier?: VerifierReport & { file: string };
@@ -266,6 +312,7 @@ function walk(dir: string): string[] {
       'migrations.json',
       'mutation.json',
       RESOURCES_FILE,
+      ...CHECK_FILES,
       'verifier.json',
       'flake.json',
       'lint.json',
@@ -274,6 +321,9 @@ function walk(dir: string): string[] {
       : [];
   });
 }
+
+/** The checks decide judges. `invariants.json` is for production monitoring: decide never reads it. */
+const CHECK_FILES = [CHECKS.load.file, CHECKS.dast.file];
 
 const FLAKE_RANK: Record<FlakeEvaluation['outcome'], number> = {
   pass: 0,
@@ -325,7 +375,14 @@ export function readEvidence(dir: string, cwd: string): Evidence {
     migrations: new Map(),
     mutation: new Map(),
     resources: new Map(),
-    all: { verdicts: new Map(), migrations: new Map(), mutation: new Map(), resources: new Map() },
+    all: {
+      verdicts: new Map(),
+      migrations: new Map(),
+      mutation: new Map(),
+      resources: new Map(),
+      load: new Map(),
+      dast: new Map(),
+    },
     signatureErrors: [],
     read: [],
     ignored: [],
@@ -334,7 +391,13 @@ export function readEvidence(dir: string, cwd: string): Evidence {
     const shown = relative(cwd, file) || file;
     let raw: Record<string, unknown>;
     try {
-      raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+      const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
+      // `null`, a number, a string or an array is not a document: ignored, never a crash further down.
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        evidence.ignored.push(`${shown} (not a JSON object)`);
+        continue;
+      }
+      raw = parsed as Record<string, unknown>;
     } catch {
       evidence.ignored.push(`${shown} (not JSON)`);
       continue;
@@ -410,6 +473,10 @@ export function readEvidence(dir: string, cwd: string): Evidence {
       // measured leak or regression.
       if (!previous || resourcesRank(report) > resourcesRank(previous)) evidence.resources.set(report.service, report);
       collect(evidence.all.resources, report);
+      evidence.read.push(shown);
+    } else if (checkKindOf(data.schema) === 'load' || checkKindOf(data.schema) === 'dast') {
+      const kind = checkKindOf(data.schema) as 'load' | 'dast';
+      collect(evidence.all[kind], { ...(data as unknown as CheckReport), file });
       evidence.read.push(shown);
     } else evidence.ignored.push(`${shown} (unknown schema ${String(data.schema)})`);
   }
@@ -524,7 +591,11 @@ export function judgeResources(
   );
   const headline = Array.isArray(report.reasons) && typeof report.reasons[0] === 'string' ? report.reasons[0] : '';
   const details = (severity: ResourceFinding['severity']) =>
-    findings.filter((f) => f.severity === severity).map((f) => `${service}: ${String(f.detail)}`);
+    capReasons(
+      service,
+      RESOURCES_FILE,
+      findings.filter((f) => f.severity === severity).map((f) => `${service}: ${String(f.detail)}`),
+    );
   const state = resourcesVerdict({ verdict: report.verdict, findings });
   if (state === 'breach') {
     const blocks = details('block');
@@ -545,6 +616,132 @@ export function judgeResources(
     return { service, state, findings, reasons: asks.length > 0 ? asks : [fallback], blocking: false };
   }
   return { service, state, findings, reasons: [], blocking: false };
+}
+
+/** The most finding-derived reasons one service shows per check; the rest is counted, not listed. */
+const MAX_REASONS = 10;
+const MAX_REASON_CHARS = 300;
+const clip = (text: string) => (text.length > MAX_REASON_CHARS ? `${text.slice(0, MAX_REASON_CHARS)}…` : text);
+
+/** At most MAX_REASONS reasons, then one line that counts the rest and names the file that lists them all. */
+function capReasons(service: string, file: string, reasons: string[]): string[] {
+  if (reasons.length <= MAX_REASONS) return reasons.map(clip);
+  return [
+    ...reasons.slice(0, MAX_REASONS).map(clip),
+    `${service}: and ${reasons.length - MAX_REASONS} more (see ${file})`,
+  ];
+}
+
+/** staleTree, but a report whose `commit` is not even an object (a hand-written or damaged file) is stale, not a crash. */
+function staleCheckTree(commit: unknown, now: TreeState): string | undefined {
+  try {
+    return staleTree(commit as TreeState | undefined, now);
+  } catch {
+    return 'it does not say which commit it measured';
+  }
+}
+
+const CHECK_WORDS: Record<'load' | 'dast', { what: string; command: string }> = {
+  load: { what: 'load test', command: 'load' },
+  dast: { what: 'security scan', command: 'dast' },
+};
+
+/**
+ * The load test or security scan of a service whose source code the change touches, from its `vgate load` or
+ * `vgate dast` evidence: the worst of the reports that count. A report counts only when it ran in a sealed environment
+ * (`sealed: true`: a load or a scan against a shared environment says nothing about this change's code) on this very
+ * tree (the reports name no merge base, so only the tree is compared). Anything else counts as missing, which blocks
+ * only when the project requires the check (policy.load / policy.dast: required). A breach blocks whether or not it was
+ * required; a report that needs review or could not tell needs a person; a verdict this version does not know is
+ * inconclusive and a `block` finding is a breach whatever the verdict says (checkVerdict).
+ */
+export function judgeCheck(
+  kind: 'load' | 'dast',
+  service: string,
+  reports: Array<Partial<CheckReport> & { file?: string }> | undefined,
+  now: TreeState,
+  required: boolean,
+): CheckJudgement {
+  const { what, command } = CHECK_WORDS[kind];
+  const given = Array.isArray(reports) ? reports : [];
+  const shared = given.filter((r) => r.sealed !== true);
+  const ignored = shared.map(
+    (r) =>
+      `${r.file ?? CHECKS[kind].file}: ${typeof r.environment === 'string' ? `ran in ${r.environment}` : 'not marked as run in a sealed environment'}, which says nothing about this change's code: not counted`,
+  );
+  const missing = (why: string): CheckJudgement => ({
+    service,
+    kind,
+    state: 'missing',
+    findings: [],
+    reasons: [`${service}: ${what} not run: ${why} (run ${CLI} ${command} --service ${service})`],
+    blocking: required,
+    ...(ignored.length > 0 ? { ignored } : {}),
+  });
+  if (given.length === 0) return missing(`no ${CHECKS[kind].file} for this service in the evidence`);
+  const sealed = given.filter((r) => r.sealed === true);
+  if (sealed.length === 0) return missing('the evidence ran against a shared environment, not a sealed one');
+  const stale = sealed.map((r) => staleCheckTree(r.commit, now));
+  const current = sealed.filter((_, i) => stale[i] === undefined);
+  if (current.length === 0) return missing(`the evidence is stale: ${stale[0]}`);
+  // A report of another kind than its schema says (a damaged or hand-edited file) can only make things worse.
+  const verdictOf = (r: Partial<CheckReport>): CheckVerdict => {
+    const verdict = checkVerdict(r);
+    return r.kind !== undefined && r.kind !== kind && CHECK_VERDICT_RANK[verdict] < CHECK_VERDICT_RANK.inconclusive
+      ? 'inconclusive'
+      : verdict;
+  };
+  const rank = (r: Partial<CheckReport>) => CHECK_VERDICT_RANK[verdictOf(r)];
+  const report = current.reduce((worst, r) => (rank(r) > rank(worst) ? r : worst));
+  const state = verdictOf(report);
+  const findings = (Array.isArray(report.findings) ? report.findings : []).filter(
+    (f): f is CheckFinding => typeof f === 'object' && f !== null,
+  );
+  const headline = Array.isArray(report.reasons) && typeof report.reasons[0] === 'string' ? report.reasons[0] : '';
+  const details = (severity: CheckFinding['severity']) =>
+    capReasons(
+      service,
+      CHECKS[kind].file,
+      findings.filter((f) => f.severity === severity).map((f) => `${service}: ${what}: ${String(f.detail)}`),
+    );
+  const extra = ignored.length > 0 ? { ignored } : {};
+  if (state === 'breach') {
+    const blocks = details('block');
+    return {
+      service,
+      kind,
+      state,
+      findings,
+      reasons: blocks.length > 0 ? blocks : [`${service}: ${what} breached (${headline || 'see the report'})`],
+      blocking: true,
+      ...extra,
+    };
+  }
+  if (state === 'needs-review' || state === 'inconclusive') {
+    const asks = details('approve');
+    const fallback =
+      state === 'needs-review'
+        ? `${service}: the ${what} needs a person to look (${headline || 'see the report'})`
+        : `${service}: the ${what} could not tell (${headline || 'see the report'}): a person decides`;
+    // An inconclusive report keeps its headline (why it could not tell) before the findings that ask for a look.
+    const reasons = state === 'inconclusive' ? [fallback, ...asks] : asks.length > 0 ? asks : [fallback];
+    return { service, kind, state, findings, reasons, blocking: false, ...extra };
+  }
+  // Nothing to check is only right when the project does not require the check: a service that declares no scenarios
+  // while the policy requires them may have lost them in this very change, so a person confirms.
+  if (state === 'not-applicable' && required)
+    return {
+      service,
+      kind,
+      state,
+      findings,
+      reasons: [
+        `${service}: no ${kind} scenarios declared while policy.${kind} is required: a person confirms the service needs none`,
+      ],
+      blocking: false,
+      ...extra,
+    };
+  return { service, kind, state, findings, reasons: [], blocking: false, ...extra };
 }
 
 /**
@@ -980,6 +1177,8 @@ export function decideFrom(input: {
   migrations?: MigrationCheck[];
   mutation?: MutationCheck[];
   resources?: ResourcesCheck[];
+  load?: CheckJudgement[];
+  dast?: CheckJudgement[];
   verifier?: VerifierCheck;
   flake?: FlakeEvaluation;
   lint?: { ok: boolean; violations: number };
@@ -1007,6 +1206,9 @@ export function decideFrom(input: {
     ...(input.migrations ?? []).filter((m) => m.state === 'blocked' || m.state === 'missing').flatMap((m) => m.reasons),
     // A measured leak or a ceiling broken (required or not); or a measurement the project requires that nobody made.
     ...(input.resources ?? []).filter((r) => r.blocking).flatMap((r) => r.reasons),
+    // A broken budget or an unaccepted High or Medium alert (required or not); or a check the project requires that
+    // nobody ran against this change.
+    ...[...(input.load ?? []), ...(input.dast ?? [])].filter((c) => c.blocking).flatMap((c) => c.reasons),
     // Stacked fail-closed AI verifier: FAIL or missing required verifier blocks; PASS can never override red gates.
     ...(input.verifier && (input.verifier.state === 'fail' || input.verifier.state === 'missing')
       ? input.verifier.reasons
@@ -1041,6 +1243,10 @@ export function decideFrom(input: {
   // Slower or hungrier than the base, or a run that could not tell: a person accepts or rejects it.
   for (const r of input.resources ?? [])
     if (!r.blocking && (r.state === 'regressed' || r.state === 'inconclusive')) reasons.push(...r.reasons);
+  // A load test or scan that needs a look or could not tell: a person decides, it never passes by default.
+  // (and a service that declares nothing to check while the policy requires it: its reason says a person confirms).
+  for (const c of [...(input.load ?? []), ...(input.dast ?? [])])
+    if (!c.blocking && c.state !== 'missing' && c.reasons.length > 0) reasons.push(...c.reasons);
   // Weak or unmeasured tests need a person only where the project asks for a score (policy.mutationScore).
   if (input.policy.mutationScore !== undefined)
     for (const m of input.mutation ?? []) if (m.state !== 'pass') reasons.push(...m.reasons);
@@ -1208,6 +1414,15 @@ const SEVERITY_WORDS: Record<ResourceFinding['severity'], string> = {
   note: 'note',
 };
 const SEVERITY_ORDER: Record<ResourceFinding['severity'], number> = { block: 0, approve: 1, note: 2 };
+/** A finding's severity is untrusted JSON: only the table's own entries answer (not `__proto__`, `constructor`...). */
+const severityOrder = (severity: unknown): number =>
+  typeof severity === 'string' && Object.hasOwn(SEVERITY_ORDER, severity)
+    ? SEVERITY_ORDER[severity as ResourceFinding['severity']]
+    : 3;
+const severityWord = (severity: unknown): string =>
+  typeof severity === 'string' && Object.hasOwn(SEVERITY_WORDS, severity)
+    ? SEVERITY_WORDS[severity as ResourceFinding['severity']]
+    : mdText(String(severity));
 const SIGNAL_WORDS: Record<ResourceFinding['signal'], string> = {
   fds: 'open files',
   tcp: 'connections',
@@ -1242,7 +1457,7 @@ function renderResources(checks: ResourcesCheck[]): string[] {
   }
   lines.push('');
   for (const r of checks.filter((c) => c.findings.length > 0)) {
-    const shown = [...r.findings].sort((a, b) => (SEVERITY_ORDER[a.severity] ?? 3) - (SEVERITY_ORDER[b.severity] ?? 3));
+    const shown = [...r.findings].sort((a, b) => severityOrder(a.severity) - severityOrder(b.severity));
     lines.push(
       `**${mdText(r.service)}: what was measured**`,
       '',
@@ -1253,13 +1468,59 @@ function renderResources(checks: ResourcesCheck[]): string[] {
       const words = Object.hasOwn(SIGNAL_WORDS, f.signal) ? SIGNAL_WORDS[f.signal] : mdText(f.signal);
       const signal = f.operation ? `${words} (${mdText(f.operation)})` : words;
       lines.push(
-        `| ${SEVERITY_WORDS[f.severity] ?? mdText(f.severity)} | ${signal} | ${mdText(f.detail)} | ${measured(f.base)} | ${measured(f.head)} | ${measured(f.limit)} |`,
+        `| ${severityWord(f.severity)} | ${signal} | ${mdText(clip(String(f.detail)))} | ${measured(f.base)} | ${measured(f.head)} | ${measured(f.limit)} |`,
       );
     }
     if (shown.length > 15) lines.push('', `… and ${shown.length - 15} more (see resources.json)`);
     lines.push('');
   }
   return lines;
+}
+
+/** Budgets or alerts of one quality check (load or dast) per service; nothing when none was judged. */
+function renderChecks(kind: 'load' | 'dast', checks: CheckJudgement[]): string[] {
+  if (checks.length === 0) return [];
+  const title = kind === 'load' ? 'Load test' : 'Security scan (DAST)';
+  const lines = [`**${title}** (the change's own app, in a sealed environment)`, ''];
+  for (const c of checks) {
+    const state = {
+      pass: kind === 'load' ? '✅ every budget held' : '✅ no unaccepted alert',
+      'not-applicable':
+        c.reasons.length > 0
+          ? '🟡 no scenarios declared while the policy requires the check: a person confirms the service needs none'
+          : '➖ nothing to check',
+      'needs-review': '🟡 a person must look',
+      inconclusive: '🟡 the check could not tell: a person decides',
+      breach:
+        kind === 'load'
+          ? '❌ a budget is broken: the change must fix it'
+          : '❌ an unaccepted alert: fix it or accept it',
+      missing: c.blocking ? '❌ not run, and the project requires it' : '⚪ not run for this change',
+    }[c.state];
+    lines.push(`- ${mdText(c.service)}: ${state}`);
+    if (c.state === 'missing')
+      for (const reason of c.reasons) lines.push(`  - ${mdText(reason.replace(`${c.service}: `, ''))}`);
+    for (const note of (c.ignored ?? []).slice(0, 3)) lines.push(`  - ${mdText(clip(note))}`);
+    if ((c.ignored ?? []).length > 3) lines.push(`  - and ${(c.ignored ?? []).length - 3} more reports not counted`);
+  }
+  lines.push('');
+  for (const c of checks.filter((x) => x.findings.length > 0)) {
+    const shown = [...c.findings].sort((a, b) => severityOrder(a.severity) - severityOrder(b.severity));
+    lines.push(`**${mdText(c.service)}: what was found**`, '', '| | What | Detail |', '| --- | --- | --- |');
+    for (const f of shown.slice(0, 15))
+      lines.push(`| ${severityWord(f.severity)} | ${mdText(clip(String(f.id)))} | ${mdText(clip(String(f.detail)))} |`);
+    if (shown.length > 15) lines.push('', `… and ${shown.length - 15} more (see ${CHECKS[kind].file})`);
+    lines.push('');
+  }
+  return lines;
+}
+
+/** GitHub refuses a comment over 65536 characters; the marker at the top stays, the rest is cut at a line. */
+export const COMMENT_LIMIT = 60_000;
+export function capComment(text: string): string {
+  if (text.length <= COMMENT_LIMIT) return text;
+  const cut = text.lastIndexOf('\n', COMMENT_LIMIT - 200);
+  return `${text.slice(0, cut > 0 ? cut : COMMENT_LIMIT - 200)}\n\n… the comment was cut to fit the pull request limit: see decision.json for everything\n`;
 }
 
 export function renderMarkdown(d: Decision): string {
@@ -1292,6 +1553,8 @@ export function renderMarkdown(d: Decision): string {
   lines.push(...renderMigrations(d.migrations ?? []));
   lines.push(...renderMutation(d.mutation ?? [], d.policy.mutationScore));
   lines.push(...renderResources(d.resources ?? []));
+  lines.push(...renderChecks('load', d.load ?? []));
+  lines.push(...renderChecks('dast', d.dast ?? []));
   if (d.lint) {
     lines.push(
       `**Guardrails lint**: ${d.lint.ok ? '✅ pass' : `❌ fail (${d.lint.violations} violation(s))`} (${d.lint.baselined} baselined)`,
@@ -1354,7 +1617,7 @@ export function renderMarkdown(d: Decision): string {
   if (d.detailsUrl && /^https?:\/\/[^\s()<>]+$/.test(d.detailsUrl))
     footer.push(`[evidence and reports](${d.detailsUrl})`);
   lines.push(`<sub>vgate · ${footer.join(' · ')}</sub>`, '');
-  return lines.join('\n');
+  return capComment(lines.join('\n'));
 }
 
 /** Compatibility and configuration of every affected service in every environment of `deploy:`. */
@@ -1432,10 +1695,15 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
       // Required on the base stays required: a PR that turns policy.resources off cannot skip the measurement. A PR
       // may require it at once (stricter).
       const resources = r.resources === 'required' || project.policy.resources === 'required';
+      // The same for load and dast: required on the base stays required, a pull request may require more.
+      const load = r.load === 'required' || project.policy.load === 'required';
+      const dast = r.dast === 'required' || project.policy.dast === 'required';
       return {
         autoMerge,
         ...(ms !== undefined ? { mutationScore: ms } : {}),
         ...(resources ? { resources: 'required' as const } : {}),
+        ...(load ? { load: 'required' as const } : {}),
+        ...(dast ? { dast: 'required' as const } : {}),
       };
     }
     return project.policy;
@@ -1586,6 +1854,26 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
     }
     if (sources.length > 0) resources.push(judgeResources(name, reports, change.mergeBase, now, resourcesRequired));
   }
+  // Load tests and security scans: the same sources as resources (anything that reaches the running app), required with
+  // policy.load / policy.dast as on the merge base, counted whenever current evidence exists.
+  const checkJudgements = (kind: 'load' | 'dast'): CheckJudgement[] => {
+    const required = effectivePolicy[kind] === 'required';
+    const judged: CheckJudgement[] = [];
+    for (const { name } of affected.services) {
+      const reports = evidence.all[kind].get(name);
+      if (!required && !reports) continue;
+      let sources: string[];
+      try {
+        sources = resourceSources(project, change, { name, paths: servicePathsOf(project, name) });
+      } catch {
+        sources = change.files; // an unreadable service.yaml: assume its code changed rather than skip the check
+      }
+      if (sources.length > 0) judged.push(judgeCheck(kind, name, reports, now, required));
+    }
+    return judged;
+  };
+  const load = checkJudgements('load');
+  const dast = checkJudgements('dast');
   const verifierRequired = effectiveVerifierRequired;
   const allowSkip =
     selectVerifierMode({
@@ -1627,6 +1915,8 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
     migrations,
     mutation,
     resources,
+    load,
+    dast,
     verifier: verifierJudged,
     flake: evidence.flake,
     lint: lintSummary,
@@ -1662,6 +1952,8 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
     migrations,
     mutation,
     resources,
+    load,
+    dast,
     ...(verifierJudged ? { verifier: verifierJudged } : {}),
     ...(claim ? { author: authorAttestation(claim) } : {}),
     ...(evidence.flake ? { flake: evidence.flake } : {}),
@@ -1674,8 +1966,9 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
   };
 
   writeFileSync(jsonFile, `${JSON.stringify(result, null, 2)}\n`);
-  const rendered =
-    bundle.artifacts.length > 0 ? `${renderMarkdown(result)}\n${bundle.markdown}\n` : renderMarkdown(result);
+  const rendered = capComment(
+    bundle.artifacts.length > 0 ? `${renderMarkdown(result)}\n${bundle.markdown}\n` : renderMarkdown(result),
+  );
   writeFileSync(mdFile, rendered);
 
   const blockedOn = services.filter((s) => s.change === 'affected' && s.gate !== 'pass').map((s) => s.name);
@@ -1692,6 +1985,9 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
             ...resources
               .filter((r) => r.blocking && r.state === 'missing')
               .map((r) => `${CLI} resources --service ${r.service} --base ${change.base}`),
+            ...[...load, ...dast]
+              .filter((c) => c.blocking && c.state === 'missing')
+              .map((c) => `${CLI} ${c.kind} --service ${c.service}`),
           ]
         : decision === 'needs-approval'
           ? [`a human reviews ${relative(process.cwd(), mdFile) || mdFile} and approves`]

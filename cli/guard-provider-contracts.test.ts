@@ -559,4 +559,217 @@ describe('providerContractsRule', () => {
       `expected outside-service finding, got: ${JSON.stringify(outcome.findings)}`,
     );
   });
+
+  it('guards grpc-stub .proto contracts and every transitively imported .proto file', () => {
+    const grpcYaml = stringify({
+      name: 'payments',
+      environments: {
+        local: {
+          disposable: true,
+          dependencies: {
+            ledger: { kind: 'grpc-stub', contract: 'deps/ledger/ledger.proto' },
+          },
+        },
+      },
+    });
+
+    const ledgerProto = [
+      'syntax = "proto3";',
+      'package acme.ledger.v1;',
+      'import "google/protobuf/timestamp.proto";',
+      'import "common/money.proto";',
+      'message DebitRequest { string id = 1; acme.common.v1.Money amount = 2; }',
+      'message DebitResponse { string entry_id = 1; }',
+      'service Ledger { rpc Debit (DebitRequest) returns (DebitResponse); }',
+      '',
+    ].join('\n');
+
+    const moneyProto = [
+      'syntax = "proto3";',
+      'package acme.common.v1;',
+      'import "common/currency.proto";',
+      'message Money { Currency currency = 1; int64 units = 2; }',
+      '',
+    ].join('\n');
+
+    const currencyProto = [
+      'syntax = "proto3";',
+      'package acme.common.v1;',
+      'enum Currency { CURRENCY_UNSPECIFIED = 0; USD = 1; }',
+      '',
+    ].join('\n');
+
+    const baseFiles = new Map<string, string>([
+      [`${SVC_DIR}/deps/ledger/ledger.proto`, ledgerProto],
+      [`${SVC_DIR}/deps/common/money.proto`, moneyProto],
+      [`${SVC_DIR}/deps/common/currency.proto`, currencyProto],
+    ]);
+
+    // 1. Collects the entry .proto and transitive imports (well-known google/protobuf/* allowed without local file).
+    const collected = providerContractFiles(grpcYaml, SVC_DIR, (p) => baseFiles.get(p));
+    assert.deepEqual([...collected].sort(), [
+      `${SVC_DIR}/deps/common/currency.proto`,
+      `${SVC_DIR}/deps/common/money.proto`,
+      `${SVC_DIR}/deps/ledger/ledger.proto`,
+    ]);
+
+    // 2. Unchanged .proto + imports -> zero findings.
+    const clean = providerContractsRule({
+      serviceDir: SVC_DIR,
+      baseServiceYaml: grpcYaml,
+      headServiceYaml: grpcYaml,
+      readBase: (p) => baseFiles.get(p),
+      readHead: (p) => baseFiles.get(p),
+    });
+    assert.deepEqual(clean.findings, []);
+
+    // 3. Edit to root .proto -> provider-contract-changed finding.
+    const headRootChanged = new Map(baseFiles);
+    headRootChanged.set(`${SVC_DIR}/deps/ledger/ledger.proto`, `${ledgerProto}// extra comment\n`);
+    const rootOutcome = providerContractsRule({
+      serviceDir: SVC_DIR,
+      baseServiceYaml: grpcYaml,
+      headServiceYaml: grpcYaml,
+      readBase: (p) => baseFiles.get(p),
+      readHead: (p) => headRootChanged.get(p),
+    });
+    assert.equal(rootOutcome.findings.length, 1);
+    assert.equal(rootOutcome.findings[0].file, `${SVC_DIR}/deps/ledger/ledger.proto`);
+    assert.match(rootOutcome.findings[0].detail, /ledger \(grpc-stub\): provider contract changed/);
+
+    // 4. Edit to transitively imported .proto -> provider-contract-changed finding on the imported file.
+    const headImportChanged = new Map(baseFiles);
+    headImportChanged.set(
+      `${SVC_DIR}/deps/common/currency.proto`,
+      currencyProto.replace('USD = 1;', 'USD = 1; EUR = 2;'),
+    );
+    const importOutcome = providerContractsRule({
+      serviceDir: SVC_DIR,
+      baseServiceYaml: grpcYaml,
+      headServiceYaml: grpcYaml,
+      readBase: (p) => baseFiles.get(p),
+      readHead: (p) => headImportChanged.get(p),
+    });
+    assert.equal(importOutcome.findings.length, 1);
+    assert.equal(importOutcome.findings[0].file, `${SVC_DIR}/deps/common/currency.proto`);
+    assert.match(importOutcome.findings[0].detail, /ledger \(grpc-stub\): provider contract changed/);
+
+    // 5. URL import, escaping import, and syntax errors are findings (fail-closed).
+    const headBadImport = new Map(baseFiles);
+    headBadImport.set(
+      `${SVC_DIR}/deps/ledger/ledger.proto`,
+      'syntax = "proto3";\nimport "https://example.com/a.proto";\nimport "../../escape.proto";\n',
+    );
+    const badOutcome = providerContractsRule({
+      serviceDir: SVC_DIR,
+      baseServiceYaml: grpcYaml,
+      headServiceYaml: grpcYaml,
+      readBase: (p) => baseFiles.get(p),
+      readHead: (p) => headBadImport.get(p),
+    });
+    assert.ok(badOutcome.findings.some((f) => /is a URL/.test(f.detail)));
+    assert.ok(badOutcome.findings.some((f) => /escapes deps directory/.test(f.detail)));
+  });
+  it('guards the container-side grpc-sim contract (and its imports) and a simulator/stub contract mismatch', () => {
+    const simYaml = (simProto: string, stubAdmin = '{ledger.adminUrl}', stubProto = 'deps/ledger/ledger.proto') =>
+      [
+        'name: payments',
+        'environment:',
+        '  dependencies:',
+        `    ledger: { kind: grpc-sim, contract: ${simProto} }`,
+        'environments:',
+        '  local:',
+        '    dependencies:',
+        `      ledger: { kind: grpc-stub, adminUrl: '${stubAdmin}', contract: ${stubProto} }`,
+      ].join('\n');
+    const ledger = [
+      'syntax = "proto3";',
+      'package acme.ledger.v1;',
+      'import "common/money.proto";',
+      'message DebitRequest { string id = 1; acme.common.v1.Money amount = 2; }',
+      'message DebitResponse { string entry_id = 1; }',
+      'service Ledger { rpc Debit (DebitRequest) returns (DebitResponse); }',
+      '',
+    ].join('\n');
+    const money = ['syntax = "proto3";', 'package acme.common.v1;', 'message Money { int64 units = 1; }', ''].join(
+      '\n',
+    );
+    const baseFiles = new Map([
+      [`${SVC_DIR}/deps/ledger/ledger.proto`, ledger],
+      [`${SVC_DIR}/deps/ledger/loose.proto`, ledger],
+      [`${SVC_DIR}/deps/common/money.proto`, money],
+    ]);
+    const yaml = simYaml('deps/ledger/ledger.proto');
+
+    // 1. The simulator's contract and the file it imports are provider contracts, like the test side's.
+    const collected = providerContractFiles(yaml, SVC_DIR, (p) => baseFiles.get(p));
+    assert.deepEqual([...collected].sort(), [
+      `${SVC_DIR}/deps/common/money.proto`,
+      `${SVC_DIR}/deps/ledger/ledger.proto`,
+    ]);
+
+    // 2. An edit to an import of the simulator's contract is flagged.
+    const headMoney = new Map(baseFiles);
+    headMoney.set(
+      `${SVC_DIR}/deps/common/money.proto`,
+      money.replace('int64 units = 1;', 'int64 units = 1; int32 nanos = 2;'),
+    );
+    const edited = providerContractsRule({
+      serviceDir: SVC_DIR,
+      baseServiceYaml: yaml,
+      headServiceYaml: yaml,
+      readBase: (p) => baseFiles.get(p),
+      readHead: (p) => headMoney.get(p),
+    });
+    assert.ok(
+      edited.findings.some(
+        (f) => f.file === `${SVC_DIR}/deps/common/money.proto` && /provider contract changed/.test(f.detail),
+      ),
+      `expected an import change finding, got: ${JSON.stringify(edited.findings)}`,
+    );
+
+    // 3. Repointing the simulator to another .proto is flagged even while the contents stay identical.
+    const repoint = providerContractsRule({
+      serviceDir: SVC_DIR,
+      baseServiceYaml: yaml,
+      headServiceYaml: simYaml('deps/ledger/loose.proto'),
+      readBase: (p) => baseFiles.get(p),
+      readHead: (p) => baseFiles.get(p),
+    });
+    assert.ok(
+      repoint.findings.some(
+        (f) => f.file === `${SVC_DIR}/service.yaml` && /ledger \(grpc-sim\) contract path changed/.test(f.detail),
+      ),
+      `expected a repoint finding, got: ${JSON.stringify(repoint.findings)}`,
+    );
+
+    // 4. The simulator and the tests must read the same .proto.
+    const mismatch = providerContractsRule({
+      serviceDir: SVC_DIR,
+      baseServiceYaml: simYaml('deps/ledger/loose.proto'),
+      headServiceYaml: simYaml('deps/ledger/loose.proto'),
+      readBase: (p) => baseFiles.get(p),
+      readHead: (p) => baseFiles.get(p),
+    });
+    assert.ok(
+      mismatch.findings.some(
+        (f) =>
+          f.file === `${SVC_DIR}/service.yaml` &&
+          /ledger \(grpc-stub\) \/ ledger \(grpc-sim\): the simulator and the tests read different contracts/.test(
+            f.detail,
+          ),
+      ),
+      `expected a mismatch finding, got: ${JSON.stringify(mismatch.findings)}`,
+    );
+
+    // 5. Same file on both sides: nothing to report.
+    const clean = providerContractsRule({
+      serviceDir: SVC_DIR,
+      baseServiceYaml: yaml,
+      headServiceYaml: yaml,
+      readBase: (p) => baseFiles.get(p),
+      readHead: (p) => baseFiles.get(p),
+    });
+    assert.deepEqual(clean.findings, []);
+  });
 });

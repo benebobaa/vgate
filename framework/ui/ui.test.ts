@@ -1,12 +1,21 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { committedBaselines, comparedBaselines, uncomparedBaselines } from './baselines.ts';
-import { impactFails, impactLoosening, originAllowed, parseUi } from './config.ts';
+import {
+  committedBaselines,
+  comparedBaselines,
+  LEGACY_MOVE_COMMAND,
+  legacyBaseline,
+  legacyPathOf,
+  uncomparedBaselines,
+} from './baselines.ts';
+import { impactFails, impactLoosening, originAllowed, parseBrowsers, parseUi } from './config.ts';
+import { apiProjects, browserOfProject, faultsProjects, snapshotPathTemplate } from './projects.ts';
 import type { Incident } from '../incidents.ts';
-import { scenarioIds, uiCoverage, untestedScenarios } from './plan.ts';
+import { scenarioIds, uiCoverage, untestedByBrowser, untestedScenarios, type CollectedTest } from './plan.ts';
 
 describe('the sealed browser: which origins a page may reach', () => {
   const app = 'http://localhost:8094';
@@ -183,6 +192,236 @@ describe('visual baselines no test compares', () => {
       ]);
       // No findings at all (no UI test ran): every baseline is unaccounted for.
       assert.equal(uncomparedBaselines(committed, comparedBaselines(join(dir, 'none'))).length, 2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('ui.browsers', () => {
+  it('defaults to chromium alone, so a service that declares nothing runs as before', () => {
+    assert.deepEqual(parseUi({})?.browsers, ['chromium']);
+    assert.deepEqual(parseBrowsers(undefined), ['chromium']);
+  });
+
+  it('keeps the declared browsers in the declared order', () => {
+    assert.deepEqual(parseUi({ browsers: ['webkit', 'chromium', 'firefox'] })?.browsers, [
+      'webkit',
+      'chromium',
+      'firefox',
+    ]);
+  });
+
+  it('refuses an empty list, an unknown name, a duplicate and anything that is not a list', () => {
+    assert.throws(() => parseUi({ browsers: [] }), /ui\.browsers: is empty/);
+    assert.throws(() => parseUi({ browsers: ['chrome'] }), /"chrome" is not a browser/);
+    assert.throws(() => parseUi({ browsers: ['Chromium'] }), /not a browser/);
+    assert.throws(() => parseUi({ browsers: ['firefox', 'firefox'] }), /"firefox" is listed twice/);
+    assert.throws(() => parseUi({ browsers: 'webkit' }), /must be a list/);
+    assert.throws(() => parseUi({ browsers: [1] }), /not a browser/);
+    assert.throws(() => parseUi({ browsers: null }), /must be a list/);
+  });
+});
+
+describe('the projects of a service', () => {
+  it('has one project, api, for a service without a UI', () => {
+    assert.deepEqual(
+      apiProjects().map((p) => p.name),
+      ['api'],
+    );
+  });
+
+  it('has one project per declared browser for a UI service, each driving its own engine', () => {
+    const projects = apiProjects({ browsers: ['firefox', 'webkit'] });
+    assert.deepEqual(
+      projects.map((p) => [p.name, p.use?.browserName]),
+      [
+        ['firefox', 'firefox'],
+        ['webkit', 'webkit'],
+      ],
+    );
+  });
+
+  it('keeps baselines per browser for a UI service, so engines never share an image', () => {
+    assert.match(snapshotPathTemplate('webkit'), /\{platform\}\/webkit\/\{testFilePath\}/);
+    assert.doesNotMatch(snapshotPathTemplate(), /projectName/);
+  });
+});
+
+describe('UI coverage per browser: a scenario is covered only when it ran in every declared browser', () => {
+  const test = (browser: string, id: string, result: CollectedTest['result'] = 'pass'): CollectedTest => ({
+    title: `[${browser}] notes › [${id}] something`,
+    result,
+  });
+  const all = ['chromium', 'firefox', 'webkit'];
+
+  it('is empty when every browser has a test of every scenario', () => {
+    const tests = all.flatMap((b) => [test(b, 'UI-A'), test(b, 'UI-B')]);
+    assert.deepEqual(untestedByBrowser(['UI-A', 'UI-B'], tests, all), {});
+  });
+
+  it('names the browsers a scenario lacks a test in', () => {
+    const tests = [test('chromium', 'UI-A'), test('firefox', 'UI-A'), test('chromium', 'UI-B')];
+    assert.deepEqual(untestedByBrowser(['UI-A', 'UI-B'], tests, all), {
+      'UI-A': ['webkit'],
+      'UI-B': ['firefox', 'webkit'],
+    });
+  });
+
+  it('does not count a test the browser skipped, nor a title without the browser prefix', () => {
+    const tests = [
+      test('chromium', 'UI-A'),
+      test('webkit', 'UI-A', 'skipped'),
+      { title: 'notes › [UI-A] no browser named', result: 'pass' as const },
+    ];
+    assert.deepEqual(untestedByBrowser(['UI-A'], tests, ['chromium', 'webkit']), { 'UI-A': ['webkit'] });
+  });
+
+  it('does not take another browser, or a longer id, for the one asked about', () => {
+    const tests = [test('firefox', 'UI-A-B')];
+    assert.deepEqual(untestedByBrowser(['UI-A'], tests, ['firefox']), { 'UI-A': ['firefox'] });
+    assert.deepEqual(untestedByBrowser(['UI-A-B'], tests, ['chromium']), { 'UI-A-B': ['chromium'] });
+  });
+
+  it('lists a gap in the coverage result: the bare id when no browser has a test, the browsers otherwise', () => {
+    const tests = [test('chromium', 'UI-A'), test('firefox', 'UI-A')];
+    const result = uiCoverage(
+      ['UI-A', 'UI-B'],
+      tests.map((t) => t.title),
+      [],
+      {
+        tests,
+        browsers: ['chromium', 'firefox', 'webkit'],
+      },
+    );
+    assert.deepEqual(result.untested, ['UI-A [webkit]', 'UI-B']);
+    assert.deepEqual(result.untestedIn, { 'UI-A': ['webkit'], 'UI-B': ['chromium', 'firefox', 'webkit'] });
+  });
+});
+
+describe('baselines per browser', () => {
+  it('lists every browser of the platform, and names the ones in the old layout', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vgate-baselines-browsers-'));
+    try {
+      const root = join(dir, 'tests', '__screenshots__', 'linux');
+      for (const sub of ['chromium/visual.spec.ts', 'webkit/visual.spec.ts', 'visual.spec.ts']) {
+        mkdirSync(join(root, sub), { recursive: true });
+        writeFileSync(join(root, sub, 'signin.png'), '');
+      }
+      const committed = committedBaselines(dir, 'linux');
+      assert.equal(committed.length, 3, 'chromium, webkit and the legacy one are all seen');
+      assert.deepEqual(
+        committed.filter((path) => legacyBaseline(dir, path, 'linux')),
+        [join(root, 'visual.spec.ts', 'signin.png')],
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the faults projects of a UI service', () => {
+  it('are faults for an API service and one faults-<browser> per declared browser for a UI service', () => {
+    assert.deepEqual(
+      faultsProjects().map((p) => [p.name, p.dependencies, p.use]),
+      [['faults', ['api'], undefined]],
+    );
+    assert.deepEqual(
+      faultsProjects({ browsers: ['webkit', 'firefox'] }).map((p) => [p.name, p.dependencies, p.use?.browserName]),
+      [
+        ['faults-webkit', ['webkit'], 'webkit'],
+        ['faults-firefox', ['firefox'], 'firefox'],
+      ],
+    );
+  });
+
+  it('map back to their browser, for coverage and baselines', () => {
+    assert.equal(browserOfProject('faults-webkit'), 'webkit');
+    assert.equal(browserOfProject('firefox'), 'firefox');
+    assert.equal(browserOfProject('api'), undefined);
+    assert.equal(browserOfProject('faults'), undefined);
+    assert.equal(browserOfProject('faults-chrome'), undefined);
+    for (const p of faultsProjects({ browsers: ['webkit'] }))
+      assert.match(p.snapshotPathTemplate ?? '', /\{platform\}\/webkit\//, 'baselines in the browser directory');
+  });
+
+  it('count for their browser in coverage: a [faults-webkit] test covers a scenario in webkit, not in chromium', () => {
+    const tests = [{ title: '[faults-webkit] a › [UI-F] dependency is down', result: 'pass' as const }];
+    assert.deepEqual(untestedByBrowser(['UI-F'], tests, ['webkit']), {});
+    assert.deepEqual(untestedByBrowser(['UI-F'], tests, ['chromium']), { 'UI-F': ['chromium'] });
+  });
+
+  it('are named by the same patterns the Taskfile runs: every project of the config is selected, nothing else', () => {
+    const task = readFileSync(join(import.meta.dirname, '..', '..', 'Taskfile.yml'), 'utf8');
+    const patterns = (suite: 'api' | 'faults') =>
+      [...(task.split('\n').find((l) => l.includes(`PW_SUITE=${suite} `)) ?? '').matchAll(/--project '([^']+)'/g)].map(
+        (m) => m[1],
+      );
+    const selects = (pattern: string, name: string) => new RegExp(`^${pattern.replace('*', '.*')}$`).test(name);
+    for (const ui of [
+      undefined,
+      { browsers: ['chromium', 'firefox', 'webkit'] as const },
+      { browsers: ['webkit'] as const },
+    ]) {
+      for (const [suite, defs] of [
+        ['api', apiProjects(ui)],
+        ['faults', faultsProjects(ui)],
+      ] as const)
+        for (const def of defs)
+          assert.ok(
+            patterns(suite).some((p) => selects(p, def.name)),
+            `${suite} run selects ${def.name}`,
+          );
+    }
+    assert.ok(
+      !patterns('api').some((p) => selects(p, 'faults-webkit')) &&
+        !patterns('faults').some((p) => selects(p, 'webkit')),
+    );
+  });
+});
+
+describe('moving baselines from before browsers were declared', () => {
+  it('finds where the old layout kept a baseline the per-browser layout expects', () => {
+    assert.equal(
+      legacyPathOf('/p/tests/__screenshots__/linux/webkit/visual.spec.ts/a.png'),
+      '/p/tests/__screenshots__/linux/visual.spec.ts/a.png',
+    );
+    assert.equal(legacyPathOf('/p/tests/__screenshots__/linux/visual.spec.ts/a.png'), undefined);
+    assert.equal(legacyPathOf('/p/tests/other/webkit/a.png'), undefined);
+  });
+
+  it('the documented move command puts every old baseline in <platform>/chromium/, subfolders and *.test.ts included', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vgate-move-'));
+    try {
+      const shots = join(dir, 'tests', '__screenshots__');
+      const files = [
+        'darwin/visual.spec.ts/a.png',
+        'darwin/nested/deep/page.test.ts/b.png',
+        'linux/visual.spec.ts/a.png',
+      ];
+      for (const f of files) {
+        mkdirSync(join(shots, f, '..'), { recursive: true });
+        writeFileSync(join(shots, f), f);
+      }
+      // A browser directory that is already there stays where it is.
+      mkdirSync(join(shots, 'darwin', 'webkit', 'visual.spec.ts'), { recursive: true });
+      writeFileSync(join(shots, 'darwin', 'webkit', 'visual.spec.ts', 'a.png'), 'webkit');
+      const run = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', LEGACY_MOVE_COMMAND], {
+        cwd: shots,
+        encoding: 'utf8',
+      });
+      assert.equal(run.status, 0, run.stderr);
+      for (const f of files) {
+        const [platform, ...rest] = f.split('/');
+        assert.equal(readFileSync(join(shots, platform, 'chromium', ...rest), 'utf8'), f);
+        assert.ok(!existsSync(join(shots, f)), `${f} moved`);
+      }
+      assert.equal(readFileSync(join(shots, 'darwin', 'webkit', 'visual.spec.ts', 'a.png'), 'utf8'), 'webkit');
+      // And the coverage step has nothing left to call legacy.
+      assert.deepEqual(
+        committedBaselines(dir, 'darwin').filter((p) => legacyBaseline(dir, p, 'darwin')),
+        [],
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

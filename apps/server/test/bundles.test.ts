@@ -388,6 +388,51 @@ describe('signed bundles', () => {
     assert.deepEqual(honestRun.body.consistency, []);
   });
 
+  test('quality checks: load, dast and invariants bundles are runs of their own kind, judged by checkVerdict', async () => {
+    const report = (kind: string, over: Record<string, unknown> = {}) => ({
+      schema: `vgate.${kind}/1`,
+      kind,
+      service: 'orders',
+      environment: 'local',
+      sealed: true,
+      verdict: 'pass',
+      reasons: ['ok'],
+      findings: [],
+      details: {},
+      ...over,
+    });
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ['pass', {}, 'passed'],
+      ['pass', { findings: [{ severity: 'block', id: 'checkout.p95', detail: 'p95 412 ms > 300 ms' }] }, 'failed'],
+      ['pass', { findings: undefined }, 'attention'],
+      [
+        'dast',
+        { verdict: 'needs-review', findings: [{ severity: 'approve', id: '10202:/login', detail: 'x' }] },
+        'attention',
+      ],
+      [
+        'invariants',
+        { verdict: 'breach', findings: [{ severity: 'block', id: 'ledger.balanced', detail: 'x' }] },
+        'failed',
+      ],
+    ];
+    for (const [which, over, expected] of cases) {
+      const kind = which === 'pass' ? 'load' : which;
+      const claim = { kind: kind as 'load', outcome: 'passed' as const, verdict: 'pass' };
+      const { runId } = await push(w, runner, [doc(`${kind}.json`, report(kind, over), `vgate.${kind}/1`)], claim);
+      const run = await w.admin.get(`/runs/${runId}`);
+      assert.equal(run.body.kind, kind);
+      assert.equal(run.body.outcome, expected, `${kind} ${JSON.stringify(over)}`);
+    }
+  });
+
+  test('quality checks: a load bundle without its report document is attention, even when it claims passed', async () => {
+    const { runId } = await push(w, runner, [], { kind: 'load', outcome: 'passed', verdict: 'pass' });
+    const run = await w.admin.get(`/runs/${runId}`);
+    assert.equal(run.body.outcome, 'attention');
+    assert.match(run.body.consistency.join('\n'), /must carry exactly one vgate\.load\/1 document \(found 0\)/);
+  });
+
   test('pending bundles older than 24 hours and unreferenced blobs are collected', async () => {
     const bytes = Buffer.from(`abandoned ${randomUUID()}`);
     const files = [artifact('abandoned.txt', bytes, 'text/plain', 'log')];

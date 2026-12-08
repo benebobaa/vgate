@@ -139,6 +139,294 @@ describe('the verdict sums the browser findings', () => {
   });
 });
 
+describe('guard: browsers are expectations', () => {
+  const yaml = (browsers: string) => `name: web\nui:\n  browsers: ${browsers}\n`;
+  const details = (base: string, head: string) =>
+    uiConfigRule('service.yaml', base, head).findings.map((f) => f.detail);
+
+  it('sends a browser dropped from ui.browsers to a human, naming it', () => {
+    assert.deepEqual(details(yaml('[chromium, firefox, webkit]'), yaml('[chromium]')), [
+      'ui.browsers: firefox is no longer checked',
+      'ui.browsers: webkit is no longer checked',
+    ]);
+  });
+
+  it('counts removing the list as dropping every browser but the default chromium', () => {
+    assert.deepEqual(details(yaml('[chromium, webkit]'), 'name: web\nui: {}\n'), [
+      'ui.browsers: webkit is no longer checked',
+    ]);
+    assert.deepEqual(details(yaml('[firefox]'), 'name: web\nui: {}\n'), ['ui.browsers: firefox is no longer checked']);
+  });
+
+  it('lets a browser be added, and a reorder, without a human', () => {
+    assert.deepEqual(details(yaml('[chromium]'), yaml('[chromium, webkit]')), []);
+    assert.deepEqual(details(yaml('[chromium, webkit]'), yaml('[webkit, chromium]')), []);
+  });
+
+  it('sees every browser' + "'" + 's baselines: a changed or deleted firefox or webkit image needs a human too', () => {
+    const base = (browser: string) =>
+      `regression/web/tests/__screenshots__/linux/${browser}/visual.spec.ts/signin-desktop.png`;
+    const result = visualRule(
+      new Map([
+        [base('chromium'), 'a'],
+        [base('firefox'), 'b'],
+        [base('webkit'), 'c'],
+      ]),
+      new Map([
+        [base('chromium'), 'a'],
+        [base('firefox'), 'changed'],
+      ]),
+    );
+    assert.deepEqual(
+      result.findings.map((f) => [f.file, f.detail]),
+      [
+        [base('firefox'), 'a visual baseline changed: check the image diff'],
+        [base('webkit'), 'a visual baseline was deleted'],
+      ],
+    );
+    assert.ok(isBaseline(base('webkit')));
+  });
+
+  it('sends moving a baseline into the per-browser layout to a human: a move is a deletion plus a new image', () => {
+    const old = 'regression/web/tests/__screenshots__/linux/visual.spec.ts/signin-desktop.png';
+    const moved = 'regression/web/tests/__screenshots__/linux/chromium/visual.spec.ts/signin-desktop.png';
+    const result = visualRule(new Map([[old, 'a']]), new Map([[moved, 'a']]));
+    assert.deepEqual(
+      result.findings.map((f) => [f.file, f.detail]),
+      [
+        [
+          old,
+          `a visual baseline was deleted: moved unchanged to ${moved} (the move into the per-browser layout needs a human)`,
+        ],
+      ],
+    );
+    assert.deepEqual(
+      result.info.map((f) => f.file),
+      [moved],
+    );
+  });
+});
+
+describe('guard: a test or support file that picks the engine', () => {
+  const run = (before: string, after: string) =>
+    testsRule(new Map([['svc/tests/a.spec.ts', before]]), new Map([['svc/tests/a.spec.ts', after]])).findings.map(
+      (f) => f.detail,
+    );
+  const flagged = 'a test or support file now sets the browser engine (browserName, channel, launchOptions, ...)';
+
+  it('sends every way of setting the engine to a human', () => {
+    for (const line of [
+      "test.use({ browserName: 'chromium' });",
+      "test.use({ defaultBrowserType: 'chromium' });",
+      "test.use({ channel: 'chrome' });",
+      'test.use({ launchOptions: { args: [] } });',
+      "test.use({ connectOptions: { wsEndpoint: 'ws://x' } });",
+      "options.browserName = 'chromium';",
+    ])
+      assert.deepEqual(run('expect(1).toBe(1);', `expect(1).toBe(1);\n${line}`), [flagged], line);
+  });
+
+  it('lets a test read the fixture, and leaves an unchanged file or a comment alone', () => {
+    assert.deepEqual(
+      run('expect(1).toBe(1);', 'expect(1).toBe(1);\ntest("x", async ({ browserName }) => { log(browserName); });'),
+      [],
+    );
+    assert.deepEqual(
+      run(
+        "test.use({ browserName: 'chromium' }); expect(1).toBe(1);",
+        "test.use({ browserName: 'chromium' }); expect(1).toBe(1);",
+      ),
+      [],
+    );
+    assert.deepEqual(run('expect(1).toBe(1);', "expect(1).toBe(1);\n// test.use({ browserName: 'firefox' });"), []);
+  });
+});
+
+describe('guard: a move into the per-browser layout says whether the image changed on the way', () => {
+  const old = (name: string) => `regression/web/tests/__screenshots__/darwin/visual.spec.ts/${name}`;
+  const chromium = (name: string) => `regression/web/tests/__screenshots__/darwin/chromium/visual.spec.ts/${name}`;
+
+  it('names an image that came through unchanged, and one that changed during the move, each plainly', () => {
+    const result = visualRule(
+      new Map([
+        [old('a.png'), 'same'],
+        [old('b.png'), 'before'],
+        [old('c.png'), 'gone'],
+      ]),
+      new Map([
+        [chromium('a.png'), 'same'],
+        [chromium('b.png'), 'after'],
+      ]),
+    );
+    assert.deepEqual(
+      result.findings.map((f) => [f.file, f.detail]),
+      [
+        [
+          old('a.png'),
+          `a visual baseline was deleted: moved unchanged to ${chromium('a.png')} (the move into the per-browser layout needs a human)`,
+        ],
+        [
+          old('b.png'),
+          `a visual baseline CHANGED while it was moved to ${chromium('b.png')}: the image there is not the one that was moved, check the image diff`,
+        ],
+        [old('c.png'), 'a visual baseline was deleted'],
+      ],
+    );
+  });
+
+  it('pairs only a legacy path with its chromium counterpart: a deleted firefox baseline is just deleted', () => {
+    const firefox = 'regression/web/tests/__screenshots__/darwin/firefox/visual.spec.ts/a.png';
+    const result = visualRule(new Map([[firefox, 'x']]), new Map([[chromium('a.png'), 'x']]));
+    assert.deepEqual(
+      result.findings.map((f) => f.detail),
+      ['a visual baseline was deleted'],
+    );
+  });
+});
+
+describe('the verdict sums the browser findings per browser', () => {
+  const finding = (browser: string, over: object = {}) => ({
+    test: 'notes › [UI-A] t',
+    browser,
+    project: browser,
+    pages: ['http://localhost:8094/'],
+    outbound: [],
+    consoleErrors: [],
+    pageErrors: [],
+    failedRequests: [],
+    a11y: [],
+    budgetBreaches: [],
+    vitals: { lcpMs: 900, cls: 0 },
+    ...over,
+  });
+  const declared = { browsers: ['chromium', 'firefox', 'webkit'], budgets: { lcpMs: 2500, cls: 0.1 } };
+
+  it('is clean when every declared browser reported, on the same pages, and the budgets were measured', () => {
+    const facts = uiFacts(
+      [finding('chromium'), finding('firefox', { vitals: { lcpMs: 800, unsupported: ['cls'] } }), finding('webkit')],
+      declared,
+    );
+    assert.equal(facts.browserGaps, undefined);
+    assert.deepEqual(facts.browsers, {
+      chromium: { tests: 1, pages: ['/'] },
+      firefox: { tests: 1, pages: ['/'] },
+      webkit: { tests: 1, pages: ['/'] },
+    });
+  });
+
+  it('says which browser reached an outside host or broke an accessibility rule', () => {
+    const facts = uiFacts(
+      [
+        finding('chromium'),
+        finding('webkit', {
+          outbound: [{ method: 'GET', url: 'https://example.com/beacon' }],
+          a11y: [{ id: 'label', impact: 'critical', help: 'h', url: 'u', targets: ['#key'] }],
+        }),
+      ],
+      { browsers: ['chromium', 'webkit'] },
+    );
+    assert.deepEqual(facts.outbound, ['example.com [webkit]']);
+    assert.deepEqual(facts.a11y, ['label (critical) [webkit]']);
+  });
+
+  it('fails a declared browser no test reported from: nothing was verified there', () => {
+    const facts = uiFacts([finding('chromium')], declared);
+    assert.deepEqual(facts.browserGaps, [
+      'no test ran in firefox: nothing was verified there',
+      'no test ran in webkit: nothing was verified there',
+    ]);
+    // A run with no findings at all is every browser missing, not an absence of facts.
+    assert.equal(uiFacts([], declared).browserGaps?.length, 3 + 2, 'three browsers and two budgets');
+  });
+
+  it('fails tests that ran in a browser service.yaml does not declare', () => {
+    const facts = uiFacts([finding('chromium'), finding('webkit')], { browsers: ['chromium'] });
+    assert.deepEqual(facts.browserGaps, ['tests ran in webkit, which service.yaml does not declare']);
+  });
+
+  it('fails a test that did not run in every declared browser (a skipped test writes no finding)', () => {
+    const facts = uiFacts(
+      [
+        finding('chromium'),
+        finding('chromium', { test: 'notes › [UI-B] u' }),
+        finding('webkit'),
+        finding('webkit', { test: 'notes › [UI-C] v' }),
+      ],
+      { browsers: ['chromium', 'webkit'] },
+    );
+    assert.deepEqual(facts.browserGaps, [
+      'notes › [UI-B] u did not run in webkit',
+      'notes › [UI-C] v did not run in chromium',
+    ]);
+  });
+
+  it('does not compare pages: an app with a generated id in its URLs is not a gap', () => {
+    const facts = uiFacts(
+      [
+        finding('chromium', { pages: ['http://localhost:8094/orders/ord-111'] }),
+        finding('webkit', { pages: ['http://localhost:8094/orders/ord-222'] }),
+      ],
+      { browsers: ['chromium', 'webkit'] },
+    );
+    assert.equal(facts.browserGaps, undefined);
+  });
+
+  it('rejects a finding whose engine is not the one its project stands for (a spec overrode browserName)', () => {
+    const facts = uiFacts([finding('chromium'), finding('chromium', { project: 'webkit' })], {
+      browsers: ['chromium', 'webkit'],
+    });
+    assert.ok(facts.browserGaps?.includes('notes › [UI-A] t ran in chromium under the webkit project'));
+    // webkit then has no finding of its own: it was not verified either.
+    assert.ok(facts.browserGaps?.includes('no test ran in webkit: nothing was verified there'));
+    // The faults project of a browser is that browser.
+    assert.equal(
+      uiFacts([finding('webkit', { project: 'faults-webkit' })], { browsers: ['webkit'] }).browserGaps,
+      undefined,
+    );
+  });
+
+  it('fails a budget no browser could measure, instead of reading the missing number as a pass', () => {
+    const noCls = [
+      finding('firefox', { vitals: { lcpMs: 700, unsupported: ['cls'] } }),
+      finding('webkit', { vitals: { lcpMs: 700, unsupported: ['cls'] } }),
+    ];
+    const facts = uiFacts(noCls, { browsers: ['firefox', 'webkit'], budgets: { cls: 0.1, lcpMs: 2500 } });
+    assert.equal(facts.browserGaps?.length, 1);
+    assert.match(facts.browserGaps?.[0] ?? '', /ui\.budgets\.cls was measured by no browser \(firefox, webkit\)/);
+    // Findings without any vitals (the page was gone when they were read) measured nothing either.
+    const none = uiFacts([finding('chromium', { vitals: undefined })], {
+      browsers: ['chromium'],
+      budgets: { lcpMs: 2500 },
+    });
+    assert.match(none.browserGaps?.[0] ?? '', /ui\.budgets\.lcpMs was measured by no browser/);
+  });
+
+  it('reads like before for one browser, and a failing browser run never passes the summary', () => {
+    const verdict = (ui: object) =>
+      ({
+        service: 'web',
+        environment: 'local',
+        verdict: 'fail',
+        complete: true,
+        durationMs: 1,
+        steps: [{ name: 'test', status: 'pass', durationMs: 1, log: 'l' }],
+        sandbox: { kind: 'script', sealed: false, outbound: [] },
+        ui,
+      }) as unknown as Verdict;
+    assert.match(
+      summarise(verdict(uiFacts([finding('chromium')], { browsers: ['chromium'] }))),
+      /browser: 1 page, accessible, no outbound call/,
+    );
+    const three = uiFacts([finding('chromium'), finding('firefox'), finding('webkit')], declared);
+    assert.match(
+      summarise(verdict(three)),
+      /browser \(chromium, firefox, webkit\): 1 page, accessible, no outbound call/,
+    );
+    const broken = uiFacts([finding('chromium')], declared);
+    assert.match(summarise(verdict(broken)), /browser: no test ran in firefox: nothing was verified there/);
+  });
+});
+
 describe('gate: a run that writes visual baselines', () => {
   it('names every baseline the run added or changed, and never passes', () => {
     const dir = mkdtempSync(join(tmpdir(), 'vgate-baselines-'));

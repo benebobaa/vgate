@@ -36,6 +36,7 @@ import { loadService, type ServiceConfig } from '../framework/config.ts';
 import { kindOf } from '../framework/env/catalog/index.ts';
 import { readState, runLabels } from '../framework/env/lifecycle.ts';
 import { readProject, type ProjectConfig } from '../framework/project.ts';
+import { mainProjectArgs } from '../framework/ui/projects.ts';
 import { analyze, analyzeExtra } from '../framework/resources/analyze.ts';
 import { resolveBudgets } from '../framework/resources/budgets.ts';
 import { containerProber, emptySample, hostProber, removeProbes, type Prober } from '../framework/resources/probe.ts';
@@ -662,6 +663,12 @@ async function listWorkload(
   if (!existsSync(join(scratch.servicesDir, service))) return { error: `it has no ${service} service` };
   const ready = prepare(scratch, runtime, false);
   if (!ready.ok) return { error: ready.error ?? 'the vgate runtime is not ready' };
+  let projects: string[];
+  try {
+    projects = mainProjectArgs(join(scratch.servicesDir, service));
+  } catch (error) {
+    return { error: `the service's test projects cannot be determined: ${(error as Error).message}` };
+  }
   const listed = await run(
     join(runtime.root, 'node_modules', '.bin', 'playwright'),
     [
@@ -669,8 +676,7 @@ async function listWorkload(
       '--list',
       '--config',
       join(runtime.root, 'playwright.config.ts'),
-      '--project',
-      'api',
+      ...projects,
       '--pass-with-no-tests',
       ...(grep !== undefined ? ['--grep', grep] : []),
     ],
@@ -969,7 +975,7 @@ export async function resources(project: ProjectConfig, runtime: Runtime, option
     running = false;
     await sampler;
     if (tests.timedOut) return 'timeout';
-    if (!tests.summary)
+    if (!tests.summary || tests.error)
       progress(`resources ${state.side} round ${index}: the tests did not run:\n${tail(tests.out, 8)}`);
     peak = higher(peak, (await sample(state)).rssBytes);
     const idle = await settle(state);
@@ -980,9 +986,11 @@ export async function resources(project: ProjectConfig, runtime: Runtime, option
       peakRssBytes: peak,
       cpuSeconds: idle.cpuSeconds !== null && before.cpuSeconds !== null ? idle.cpuSeconds - before.cpuSeconds : null,
       latencies: latenciesFrom(observedOf(state.project.reportsDir, tests.runId)),
-      tests: tests.summary
-        ? { total: tests.summary.total, failed: tests.summary.failed, skipped: tests.summary.skipped }
-        : { total: 0, failed: tests.code === 0 ? 0 : 1 },
+      // An empty or unreported run measured nothing: never a round of zero failures.
+      tests:
+        tests.summary && !tests.error
+          ? { total: tests.summary.total, failed: tests.summary.failed, skipped: tests.summary.skipped }
+          : { total: 0, failed: tests.code === 0 ? 0 : 1 },
       durationMs: tests.durationMs,
     };
     progress(

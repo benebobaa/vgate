@@ -34,7 +34,10 @@ environment:
       PAYMENTS_ACQUIRER_URL: '{acquirer.url}'
       PAYMENTS_ACQUIRER_TIMEOUT_MS: '1200'
   dependencies:
-    postgres: { kind: postgres, options: { database: payments, user: payments, password: payments } }
+    postgres:
+      kind: postgres
+      options: { database: payments, user: payments, password: payments }
+      seed: load/seed.sql # ten customers with twenty charges each: the rows `vgate load` reads
     events: { kind: kafka, topics: { payments.captured: { partitions: 3 } } }
     acquirer: { kind: wiremock, faults: true }
 

@@ -9,3 +9,14 @@ d662c67efd100e8787c29c2dfdaf3ce2b8a35ccc:cli/testrail.test.ts:generic-api-key:42
 # Reviewed false positive in 1ec25f9 (curl-auth-user): IBM MQ's health check reads the password from its secret file at
 # run time ($(cat /run/secrets/mqAppPassword)); no secret is in the line. The line carries `gitleaks:allow` from the next commit on.
 1ec25f90d2a5a749d44d636d6c0e9c86b38a9741:framework/env/catalog/ibmmq.ts:curl-auth-user:131
+# Reviewed false positives in M7 (2026-12-08): invented test keys and passwords (buyer-key-*, tok-*, an AKIA example,
+# a sample JWT, remit:nope), and ActiveMQ health checks that read the password from $ACTIVEMQ_WEB_PASSWORD at run time.
+79e5f95cf6f9882a50632deaa148aa71944f26e3:framework/deps/ftp-docker.test.ts:curl-auth-user:328
+1a698bfc72e8bc925e59131e6e0eb27349a36efc:framework/grpc/proto.test.ts:jwt:203
+f14cc5fb60d4387d28905b3e62a753363c666991:cli/load.test.ts:generic-api-key:22
+9e0e0227344d41f609ca585d16b13d8dadefa26d:cli/dast-docker.test.ts:generic-api-key:27
+9e0e0227344d41f609ca585d16b13d8dadefa26d:cli/dast-run.test.ts:generic-api-key:31
+9e0e0227344d41f609ca585d16b13d8dadefa26d:cli/dast-run.test.ts:generic-api-key:408
+83569dc6316d7394f6db6cf10362e47f4163b7eb:framework/env/catalog/activemq-classic.ts:curl-auth-user:127
+83569dc6316d7394f6db6cf10362e47f4163b7eb:framework/env/catalog/activemq-classic.ts:curl-auth-user:136
+8f8a011e8a680168ffadc8b5a3c093d7272d68c6:framework/invariants/runner.test.ts:aws-access-token:249

@@ -3,6 +3,8 @@ import { resolve } from 'node:path';
 import { loadService, reportsDir } from './config.ts';
 import { newRunId } from './data/unique.ts';
 import { Db } from './db/postgres.ts';
+import { loadInvariants } from './invariants/config.ts';
+import { resolveTarget } from './invariants/runner.ts';
 import { checkRegistry, describeEntry, loadRegistry, registryPath, today } from './known-failures.ts';
 
 async function probe(what: string, check: () => Promise<void>, hint: string): Promise<void> {
@@ -24,7 +26,9 @@ async function expectOk(url: string): Promise<void> {
  * Runs once before any worker: fixes the run id (workers inherit it), clears the observed-coverage feed of earlier
  * runs, and fails fast with a hint when the stack is down instead of letting every test time out. Invocations that
  * share a RUN_ID (the api and faults suites of one `task test`) keep each other's feed. A malformed known-failures
- * registry stops the run here, before any test, rather than silently tolerating nothing (or the wrong thing).
+ * registry stops the run here, before any test, rather than silently tolerating nothing (or the wrong thing). The same
+ * goes for an invariants.yaml that does not parse or names a database the service does not have: the gate evaluates
+ * the invariants after the tests (cli/invariants.ts), and a broken file is better reported before them.
  */
 export default async function globalSetup(): Promise<void> {
   const svc = loadService();
@@ -36,6 +40,16 @@ export default async function globalSetup(): Promise<void> {
         expired.map((entry) => `\n  EXPIRED ${describeEntry(entry)} (its test runs as a normal test)`).join('') +
         '\n',
     );
+  }
+  // Only where the gate evaluates them (a disposable environment): a shared one (smoke, canary) is not held up by them.
+  for (const invariant of (svc.env.disposable ? loadInvariants(svc.dir) : undefined) ?? []) {
+    try {
+      resolveTarget(svc, invariant.dependency);
+    } catch (error) {
+      // An environment that is not up is reported by the health probe below, with its hint.
+      if (!(error as { notUp?: boolean }).notUp)
+        throw new Error(`invariants.yaml ${invariant.id}: ${(error as Error).message}`, { cause: error });
+    }
   }
   const runId = (process.env.RUN_ID ??= newRunId());
   // The observed-call feed and the browser findings (framework/ui) of earlier runs never count for this one.

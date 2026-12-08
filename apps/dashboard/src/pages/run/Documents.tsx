@@ -3,6 +3,7 @@
  * mutation report; anything else as data. Every value is rendered as text. Every field is checked before use:
  * documents are untrusted JSON from any vgate version.
  */
+import { checkVerdict } from '@vgate/schema/checks';
 import { useQuery } from '@tanstack/react-query';
 import { useState, type ReactNode } from 'react';
 import { fileUrl } from '../../api/client.ts';
@@ -11,6 +12,8 @@ import { Icon } from '../../components/Icon.tsx';
 import { JsonViewer } from '../../components/JsonViewer.tsx';
 import { ErrorState, Mono, Skeleton } from '../../components/ui.tsx';
 import {
+  checkTables,
+  factKey,
   documentKind,
   list,
   MAX_DOCUMENT_RENDER,
@@ -21,6 +24,8 @@ import {
   strings,
   survivors,
   truncatedDocuments,
+  type CheckDocument,
+  type CheckFinding,
   type Decision,
   type GateVerdict,
   type GuardReport,
@@ -33,6 +38,7 @@ import {
   testFinding,
   gateVerdicts,
   isObject,
+  own,
   elementText,
   mobileDeviceGroups,
   mobileFindings,
@@ -547,7 +553,7 @@ export function DecisionView({ doc, path }: { doc: Decision; path: string }) {
     if (value === 'needs-human') return t.decision.needsHuman;
     return value;
   };
-  const words = (names: Record<string, string>) => (state: string) => names[state] ?? word2(state);
+  const words = (names: Record<string, string>) => (state: string) => own(names, state) ?? word2(state);
   const extra: Array<{
     title: string;
     label: (state: string) => string;
@@ -560,6 +566,8 @@ export function DecisionView({ doc, path }: { doc: Decision; path: string }) {
     },
     { title: t.decision.mutation, label: words(t.mutation.verdict), rows: list(doc.mutation) },
     { title: t.decision.resources, label: words(t.resources.verdict), rows: list(doc.resources) },
+    { title: t.decision.load, label: words(t.checks.verdict), rows: list(doc.load) },
+    { title: t.decision.dast, label: words(t.checks.verdict), rows: list(doc.dast) },
   ];
   return (
     <DocCard title={t.decision.title} verdict={word ? { word, label } : undefined} path={path} doc={doc}>
@@ -713,7 +721,7 @@ export function ResourcesView({ doc, path }: { doc: ResourcesReport; path: strin
   return (
     <DocCard
       title={t.resources.title(str(doc.service) ?? '?')}
-      verdict={verdict ? { word: verdict, label: names[verdict] ?? verdict } : undefined}
+      verdict={verdict ? { word: verdict, label: own(names, verdict) ?? verdict } : undefined}
       path={path}
       doc={doc}
     >
@@ -759,7 +767,7 @@ export function ResourcesView({ doc, path }: { doc: ResourcesReport; path: strin
                         </ToneBadge>
                       </td>
                       <td>
-                        {signals[str(f.signal) ?? ''] ?? str(f.signal)}
+                        {own(signals, str(f.signal)) ?? str(f.signal)}
                         {f.operation && (
                           <>
                             <br />
@@ -784,6 +792,146 @@ export function ResourcesView({ doc, path }: { doc: ResourcesReport; path: strin
           {t.resources.mergeBase} <Mono title={doc.mergeBase}>{shortSha(doc.mergeBase)}</Mono>
         </p>
       )}
+    </DocCard>
+  );
+}
+
+/**
+ * A load test, security scan or invariants report (packages/schema/checks.ts): the verdict as the evidence stands for
+ * it (checkVerdict is fail-closed: an unknown word or a dropped findings list is never a pass), what it found, and the
+ * kind's own measurements as tables.
+ */
+export function CheckView({ doc, path }: { doc: CheckDocument; path: string }) {
+  const { t, fmt } = useI18n();
+  const verdict = checkVerdict(doc);
+  const names = t.checks.verdict as Record<string, string>;
+  // Not list(): a finding that is not an object still counts as a breach (checkVerdict), so it is shown, not dropped.
+  const findings: unknown[] = Array.isArray(doc.findings) ? doc.findings : [];
+  const { facts, tables } = checkTables(doc.details);
+  const columns = t.checks.columns;
+  const kind = doc.schema === 'vgate.load/1' ? 'load' : doc.schema === 'vgate.dast/1' ? 'dast' : 'invariants';
+  return (
+    <DocCard
+      title={t.checks.title(kind, str(doc.service) ?? '?')}
+      verdict={{ word: verdict, label: own(names, verdict) ?? verdict }}
+      path={path}
+      doc={doc}
+    >
+      {strings(doc.reasons).length > 0 && (
+        <Block
+          title={t.decision.reasons}
+          tone={
+            verdict === 'breach'
+              ? 'failed'
+              : verdict === 'pass' || verdict === 'not-applicable'
+                ? undefined
+                : 'attention'
+          }
+        >
+          <Lines items={strings(doc.reasons)} />
+        </Block>
+      )}
+      <Block title={t.checks.findings}>
+        {findings.length === 0 ? (
+          <p className="muted">{t.checks.noFindings}</p>
+        ) : (
+          <div className="table-wrap" tabIndex={0}>
+            <table className="table table--compact">
+              <thead>
+                <tr>
+                  <th scope="col">{t.checks.severity}</th>
+                  <th scope="col">{t.checks.id}</th>
+                  <th scope="col">{t.checks.detail}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {findings.map((raw, i) => {
+                  if (!isObject(raw))
+                    return (
+                      <tr key={i}>
+                        <td>
+                          <ToneBadge tone={severityTone('block')} size="sm">
+                            {t.checks.severityWord.block}
+                          </ToneBadge>
+                        </td>
+                        <td colSpan={2} className="wrap">
+                          {t.checks.unreadableFinding}
+                        </td>
+                      </tr>
+                    );
+                  const f = raw as CheckFinding;
+                  const sev = isSeverity(f.severity) ? f.severity : 'block';
+                  return (
+                    <tr key={i}>
+                      <td>
+                        <ToneBadge tone={severityTone(sev)} size="sm">
+                          {t.checks.severityWord[sev]}
+                        </ToneBadge>
+                      </td>
+                      <td>
+                        <Mono>{str(f.id) ?? '?'}</Mono>
+                      </td>
+                      <td className="wrap">{str(f.detail)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Block>
+      {(tables.length > 0 || facts.length > 0) && (
+        <Block title={t.checks.details}>
+          {facts.length > 0 && (
+            <dl className="facts facts--inline">
+              {facts.map(([key, value], i) => (
+                <div key={factKey(i, key)}>
+                  <dt>{key}</dt>
+                  <dd className="wrap">{value}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          {tables.map((table) => (
+            <div className="table-wrap" tabIndex={0} key={table.name}>
+              <table className="table table--compact">
+                <caption>{table.name}</caption>
+                <thead>
+                  <tr>
+                    {table.columns.map((c) => (
+                      <th scope="col" key={c}>
+                        {own(columns, c) ?? c}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {table.rows.map((row, i) => (
+                    <tr key={i}>
+                      {table.columns.map((c) => (
+                        <td className="wrap" key={c}>
+                          {row[c]}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {table.more > 0 && <p className="muted">{t.checks.more(table.more)}</p>}
+            </div>
+          ))}
+        </Block>
+      )}
+      <p className="doc__meta">
+        {t.checks.environment} <Mono>{str(doc.environment) ?? '?'}</Mono>:{' '}
+        {doc.sealed === true ? t.checks.sealed : t.checks.shared}
+        {num(doc.durationMs) !== undefined && (
+          <>
+            {' · '}
+            {t.checks.duration} {fmt.number((doc.durationMs as number) / 1000, 1)} s
+          </>
+        )}
+      </p>
     </DocCard>
   );
 }
@@ -855,7 +1003,7 @@ export function MutationView({ doc, path }: { doc: MutationReport; path: string 
   return (
     <DocCard
       title={t.mutation.title(str(doc.service) ?? '?')}
-      verdict={verdict ? { word: verdict, label: names[verdict] ?? verdict } : undefined}
+      verdict={verdict ? { word: verdict, label: own(names, verdict) ?? verdict } : undefined}
       path={path}
       doc={doc}
     >
@@ -984,12 +1132,12 @@ export function VerificationView({ doc, path }: { doc: Verification; path: strin
   const base = str(doc.baseSha);
   const resultWord = (value: unknown) => {
     const v = str(value);
-    return v ? (results[v] ?? v) : results.missing;
+    return v ? (own(results, v) ?? v) : results.missing;
   };
   return (
     <DocCard
       title={t.verification.title(pr !== undefined ? t.verification.pr(pr) : t.verification.aChange)}
-      verdict={word ? { word, label: names[word] ?? word } : undefined}
+      verdict={word ? { word, label: own(names, word) ?? word } : undefined}
       path={path}
       doc={doc}
     >
@@ -1169,7 +1317,7 @@ export function ReproductionView({ doc, path }: { doc: Reproduction; path: strin
               return (
                 <li key={i}>
                   {str(r.title) ?? str(r.file)}
-                  {word && <span className="muted"> · {results[word] ?? word}</span>}
+                  {word && <span className="muted"> · {own(results, word) ?? word}</span>}
                 </li>
               );
             })}
@@ -1187,7 +1335,7 @@ export function ReproductionView({ doc, path }: { doc: Reproduction; path: strin
             <dt>{t.reproduction.result}</dt>
             <dd>
               <ToneBadge tone={verdictTone(result)} size="sm">
-                {results[result] ?? result}
+                {own(results, result) ?? result}
               </ToneBadge>
             </dd>
           </div>
@@ -1233,6 +1381,8 @@ export function DocumentView({ doc, path }: { doc: unknown; path: string }) {
       return <DecisionView doc={doc as Decision} path={path} />;
     case 'resources':
       return <ResourcesView doc={doc as ResourcesReport} path={path} />;
+    case 'check':
+      return <CheckView doc={doc as CheckDocument} path={path} />;
     case 'guard':
       return <GuardView doc={doc as GuardReport} path={path} />;
     case 'mutation':

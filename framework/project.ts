@@ -10,6 +10,8 @@
  *     autoMerge: low        # the highest risk tier a PR may merge at without a human (default: none)
  *     mutationScore: 0.7    # the share of planted bugs the tests must catch in changed code (default: not enforced)
  *     resources: required   # a change to a service's source needs current `vgate resources` evidence (default: off)
+ *     load: required        # ... needs current `vgate load` evidence from a sealed environment (default: off)
+ *     dast: required        # ... needs current `vgate dast` evidence from a sealed environment (default: off)
  *   mutation:               # `vgate mutate` (docs/mutation.md)
  *     budget: 20            # the most mutants per run
  *     timeout: 10m          # the most time per run
@@ -63,6 +65,14 @@ export interface Policy {
    * `off` in vgate.yaml): evidence that is present still counts, but none is required.
    */
   resources?: 'required';
+  /**
+   * `required`: a change to a service's source needs that service's current `vgate load` evidence, measured in a sealed
+   * environment on this very tree (docs/load.md); without it the decision is blocked. Absent (or `off`): evidence that
+   * is present still counts, but none is required.
+   */
+  load?: 'required';
+  /** The same for `vgate dast` (docs/dast.md): a scan of the change's own app in a sealed environment. */
+  dast?: 'required';
 }
 
 /** `mutation:` in vgate.yaml: how much `vgate mutate` may do per run (its flags override). */
@@ -265,10 +275,20 @@ function parsePolicy(value: unknown, file: string): Policy {
   const resources = raw.resources;
   if (resources !== undefined && resources !== null && resources !== 'required' && resources !== 'off')
     throw new Error(`${file}: policy.resources must be required or off`);
+  const requiredOrOff = (name: 'load' | 'dast'): 'required' | undefined => {
+    const word = raw[name];
+    if (word !== undefined && word !== null && word !== 'required' && word !== 'off')
+      throw new Error(`${file}: policy.${name} must be required or off`);
+    return word === 'required' ? 'required' : undefined;
+  };
+  const load = requiredOrOff('load');
+  const dast = requiredOrOff('dast');
   return {
     autoMerge: autoMerge as Policy['autoMerge'],
     ...(typeof score === 'number' ? { mutationScore: score } : {}),
     ...(resources === 'required' ? { resources: 'required' as const } : {}),
+    ...(load ? { load } : {}),
+    ...(dast ? { dast } : {}),
   };
 }
 

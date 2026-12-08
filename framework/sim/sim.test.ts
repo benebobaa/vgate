@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -168,6 +168,35 @@ describe('simulator import graph & native Node execution (no tsx, no node_module
     const visitedRelative = [...visited].map((abs) => relative(frameworkDir, abs).replaceAll('\\', '/')).sort();
     const expectedRelative = [...SIMULATOR_SOURCE_FILES].sort();
     assert.deepEqual(visitedRelative, expectedRelative);
+  });
+
+  it('reads the simulator sources from VGATE_RUNTIME, the runtime vgate extracted (not from next to its own code)', () => {
+    // In the standalone binary this module's directory holds no sources; `vgate up` sets VGATE_RUNTIME in its process.
+    const runtime = makeTempDir('vgate-iso-runtime-');
+    for (const rel of SIMULATOR_SOURCE_FILES) {
+      const target = join(runtime, 'framework', rel);
+      mkdirSync(dirname(target), { recursive: true });
+      cpSync(resolve(import.meta.dirname, '..', rel), target);
+      writeFileSync(target, `${readFileSync(target, 'utf8')}\n// from-runtime-copy\n`);
+    }
+    const specPath = writeSpecYaml(makeTempDir('vgate-iso-spec-'));
+    const ctx = {
+      name: 'corebank',
+      options: { spec: specPath },
+      external: { host: '127.0.0.1', ports: { main: 0, admin: 0 } },
+      internal: { host: 'corebank', ports: { main: 8583, admin: 8080 } },
+      envDir: makeTempDir('vgate-iso-env-'),
+    };
+    const before = process.env.VGATE_RUNTIME;
+    try {
+      process.env.VGATE_RUNTIME = runtime;
+      assert.match(iso8583Sim.files!(ctx)['iso8583/rules.ts'], /from-runtime-copy/);
+      process.env.VGATE_RUNTIME = makeTempDir('vgate-iso-empty-'); // unusable: ignored
+      assert.doesNotMatch(iso8583Sim.files!(ctx)['iso8583/rules.ts'], /from-runtime-copy/);
+    } finally {
+      if (before === undefined) delete process.env.VGATE_RUNTIME;
+      else process.env.VGATE_RUNTIME = before;
+    }
   });
 
   it('spawns node on iso8583Sim.files(ctx) written to an isolated temp dir outside the repo (no node_modules)', async () => {

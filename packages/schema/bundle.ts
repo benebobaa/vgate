@@ -15,6 +15,9 @@ export const BUNDLE_KINDS = [
   'guard',
   'decision',
   'resources',
+  'load',
+  'dast',
+  'invariants',
   'mutation',
   'migrations',
   'smoke',
@@ -30,7 +33,7 @@ export type BundleKind = (typeof BUNDLE_KINDS)[number];
 /**
  * What the evidence concluded, normalised across kinds so a dashboard can colour and count it:
  * passed (gate pass, decision merge, resources pass), failed (gate fail, decision blocked, resources breach),
- * attention (a person must look: needs-approval, regressed, inconclusive, below a mutation threshold),
+ * attention (a person must look: needs-approval, regressed, needs-review, inconclusive, below a mutation threshold),
  * neutral (nothing to judge: not-applicable, informational).
  */
 export const OUTCOMES = ['passed', 'failed', 'attention', 'neutral'] as const;

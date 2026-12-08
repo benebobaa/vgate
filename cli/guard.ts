@@ -11,9 +11,10 @@ import { existsSync, readdirSync, readFileSync, realpathSync, rmSync } from 'nod
 import { join, posix, relative } from 'node:path';
 import { parse } from 'yaml';
 import { OpenApiContract, type DocumentedPair } from '../framework/http/openapi.ts';
+import { effectiveBudgets, LOAD_FILE, parseLoadConfig, statusOk, type LoadConfig } from '../framework/load/config.ts';
 import { readProject } from '../framework/project.ts';
 import { budgetsLoosened } from '../framework/resources/budgets.ts';
-import { impactLoosening, parseUi } from '../framework/ui/config.ts';
+import { BROWSERS, impactLoosening, parseUi } from '../framework/ui/config.ts';
 import {
   GUARDRAILS_FILE,
   RATCHET_FILE,
@@ -24,12 +25,14 @@ import { QUARANTINE_FILE, quarantineGuardRule } from '../packages/verification/f
 import { formalGuardRule, formalModelRule, type FormalSpecConfig } from '../packages/verification/formal.ts';
 import { writeSignedOrPlainJson } from '../packages/verification/signing.ts';
 import { treeState, type TreeState } from './commit.ts';
+import { dastRule } from '../framework/dast/guard.ts';
 import { criteriaRule } from './criteria-guard.ts';
+import { invariantsRule } from './invariants-guard.ts';
 import { providerContractFiles, providerContractsRule } from './provider-contracts.ts';
 import { withoutJudgeSecrets } from '../packages/verification/secrets.ts';
 import { CLI, EXIT, UsageError, type Result } from './output.ts';
 
-export { criteriaRule, providerContractFiles, providerContractsRule };
+export { criteriaRule, dastRule, invariantsRule, providerContractFiles, providerContractsRule };
 
 export const GUARD_FILE = 'reports/guard.json';
 
@@ -43,6 +46,9 @@ export type Rule =
   | 'criteria-changed'
   | 'journey-changed'
   | 'provider-contract-changed'
+  | 'invariants-changed'
+  | 'load-budget-loosened'
+  | 'dast-acceptance-changed'
   | 'visual-changed'
   | 'guardrails-loosened'
   | 'quarantine-added'
@@ -674,6 +680,181 @@ export function journeyRule(file: string, base: string | undefined, head: string
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// load.yaml (docs/load.md): the scenarios `vgate load` drives and the budgets they must hold
+
+/**
+ * Where the k6 scripts of a load.yaml live, as paths relative to the service directory: the script's directory, or the
+ * script itself when it sits in the service root (a directory there would be the whole service). The whole directory
+ * counts: a script imports its helpers from it, and a helper decides what is measured as much as the script does.
+ */
+export function loadScriptPaths(config: LoadConfig | undefined): Array<{ path: string; file: boolean }> {
+  if (!config) return [];
+  const places = new Map<string, boolean>();
+  for (const s of config.scenarios) {
+    const dir = posix.dirname(s.script);
+    if (dir === '.') places.set(s.script, true);
+    else places.set(dir, false);
+  }
+  return [...places].sort(([a], [b]) => (a < b ? -1 : 1)).map(([path, file]) => ({ path, file }));
+}
+
+/**
+ * `load.yaml` loosened (needs a human): a scenario removed, a raised `p95Ms`, `p99Ms` or `errorRate` (or one removed:
+ * the declared budget is gone), a lowered `rate`, a shorter `duration`, a changed `script` path or `user`, a deleted
+ * load.yaml, or a head file that no longer loads. A script file (or anything in its directory) that was there at the
+ * base and is changed or deleted needs a human too: it decides what is measured. Tightening, adding a scenario and
+ * adding a new script file are info. `scripts`: path -> text of the files under each script location, at the base and
+ * at the head (read with the BASE's locations, so the same set of files is compared).
+ */
+export function loadRule(
+  file: string,
+  base: string | undefined,
+  head: string | undefined,
+  scripts: { base: ReadonlyMap<string, string>; head: ReadonlyMap<string, string> } = {
+    base: new Map(),
+    head: new Map(),
+  },
+): RuleOutcome {
+  const result = outcome();
+  const find = (detail: string) => result.findings.push({ rule: 'load-budget-loosened', file, detail });
+  const note = (detail: string) => result.info.push({ rule: 'load-budget-loosened', file, detail });
+  if (base === undefined && head === undefined) return result;
+  if (head === undefined) {
+    find(`${LOAD_FILE} was deleted: no load budget applies any more`);
+    return result;
+  }
+  let after: LoadConfig;
+  try {
+    after = parseLoadConfig(head, LOAD_FILE);
+  } catch (error) {
+    find(`${LOAD_FILE} no longer loads: ${(error as Error).message}`);
+    return result;
+  }
+  if (base === undefined) {
+    note(`new ${LOAD_FILE} (no base version)`);
+    return result;
+  }
+  let before: LoadConfig;
+  try {
+    before = parseLoadConfig(base, LOAD_FILE);
+  } catch (error) {
+    find(`the base ${LOAD_FILE} did not load (${(error as Error).message}): nothing to compare with`);
+    return result;
+  }
+
+  const now = new Map(after.scenarios.map((s) => [s.name, s]));
+  for (const was of before.scenarios) {
+    const is = now.get(was.name);
+    if (!is) {
+      find(`scenario ${was.name} removed`);
+      continue;
+    }
+    if (is.script !== was.script) find(`scenario ${was.name}: script ${was.script} -> ${is.script}`);
+    if ((is.user ?? null) !== (was.user ?? null))
+      find(`scenario ${was.name}: user ${was.user ?? 'none'} -> ${is.user ?? 'none'}`);
+    if (is.rate < was.rate) find(`scenario ${was.name}: rate lowered ${was.rate} -> ${is.rate}`);
+    else if (is.rate > was.rate) note(`scenario ${was.name}: rate raised ${was.rate} -> ${is.rate}`);
+    if (is.durationS < was.durationS)
+      find(`scenario ${was.name}: duration shortened ${was.duration} -> ${is.duration}`);
+    else if (is.durationS > was.durationS) note(`scenario ${was.name}: duration lengthened`);
+    // The budgets the run judges by, not the ones written down: an error rate left out is the implicit ceiling, so
+    // `errorRate: 1` added over nothing is a loosening and `errorRate: 0.005` over nothing is a tightening.
+    const [effectiveWas, effectiveIs] = [effectiveBudgets(was.budgets), effectiveBudgets(is.budgets)];
+    for (const key of ['p95Ms', 'p99Ms', 'errorRate'] as const) {
+      const [b, h] = [effectiveWas[key], effectiveIs[key]];
+      const implicit = key === 'errorRate' && (was.budgets[key] === undefined || is.budgets[key] === undefined);
+      const said = (n: number | undefined, declared: number | undefined) =>
+        implicit && declared === undefined ? `${n} (the implicit ceiling)` : `${n}`;
+      if (b === undefined) {
+        if (h !== undefined) note(`scenario ${was.name}: budget ${key} added`);
+      } else if (h === undefined) find(`scenario ${was.name}: budget ${key} removed (was ${b})`);
+      else if (h > b)
+        find(`scenario ${was.name}: budget ${key} raised ${said(b, was.budgets[key])} -> ${said(h, is.budgets[key])}`);
+      else if (h < b)
+        note(
+          `scenario ${was.name}: budget ${key} tightened ${said(b, was.budgets[key])} -> ${said(h, is.budgets[key])}`,
+        );
+    }
+    // What counts as a success: a status accepted that was not before turns a failing answer into a passing one.
+    const widened: number[] = [];
+    for (let status = 100; status <= 599; status++)
+      if (statusOk(status, is.expectStatus) && !statusOk(status, was.expectStatus)) widened.push(status);
+    if (widened.length > 0)
+      find(
+        `scenario ${was.name}: expectStatus accepts ${widened.length > 6 ? `${widened.length} more statuses` : widened.join(', ')} that were errors`,
+      );
+  }
+  for (const name of now.keys()) if (!before.scenarios.some((s) => s.name === name)) note(`scenario ${name} added`);
+
+  for (const [path, text] of [...scripts.base].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    const changed = scripts.head.get(path);
+    if (changed === undefined) find(`k6 script ${path} was deleted: it decides what is measured`);
+    else if (changed !== text) find(`k6 script ${path} changed: it decides what is measured`);
+  }
+  for (const path of [...scripts.head.keys()].sort()) if (!scripts.base.has(path)) note(`k6 script file ${path} added`);
+  return result;
+}
+
+/** The users the scenarios of a load.yaml run as (every scenario of the text; none when it does not load). */
+function loadUsers(text: string | undefined): Set<string> {
+  try {
+    return new Set(
+      text === undefined
+        ? []
+        : parseLoadConfig(text, LOAD_FILE).scenarios.flatMap((s) => (s.user === undefined ? [] : [s.user])),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+/**
+ * The users a load scenario runs as live in service.yaml (`environments.<env>.users.<user>`), outside load.yaml, so
+ * changing one changes what is measured without touching the budget file: a cheaper role, a token that is refused, a
+ * user with no data. A scenario user's entry that is changed or removed needs a human (the values are never printed);
+ * a new entry is info. Only when the service has a load.yaml, at the base or the head. The `environment:` block is not
+ * guarded here: it is the change under test (docs/load.md), reviewed like any change to the service.
+ */
+export function loadUsersRule(
+  file: string,
+  baseService: string | undefined,
+  headService: string | undefined,
+  baseLoad: string | undefined,
+  headLoad: string | undefined,
+): RuleOutcome {
+  const result = outcome();
+  if (baseLoad === undefined && headLoad === undefined) return result;
+  const users = new Set([...loadUsers(baseLoad), ...loadUsers(headLoad)]);
+  const [before, after] = [yamlSafe(baseService), yamlSafe(headService)];
+  const entries = (doc: unknown) => (isObject(at(doc, 'environments')) ? (at(doc, 'environments') as Json) : {});
+  const [beforeEnvs, afterEnvs] = [entries(before), entries(after)];
+  for (const env of [...new Set([...Object.keys(beforeEnvs), ...Object.keys(afterEnvs)])].sort())
+    for (const user of [...users].sort()) {
+      const [was, is] = [at(beforeEnvs[env], 'users', user), at(afterEnvs[env], 'users', user)];
+      const find = (detail: string) => result.findings.push({ rule: 'load-budget-loosened', file, detail });
+      if (was === undefined && is === undefined) continue;
+      if (was === undefined)
+        result.info.push({
+          rule: 'load-budget-loosened',
+          file,
+          detail: `environments.${env}.users.${user}: added (a user a load scenario runs as)`,
+        });
+      else if (is === undefined)
+        find(`environments.${env}.users.${user} was removed: a load scenario runs as this user`);
+      else if (stable(was) !== stable(is)) {
+        const [a, b] = [isObject(was) ? was : {}, isObject(is) ? is : {}];
+        const fields = [...new Set([...Object.keys(a), ...Object.keys(b)])]
+          .filter((key) => stable(a[key]) !== stable(b[key]))
+          .sort();
+        find(
+          `environments.${env}.users.${user} changed (${fields.join(', ') || 'its value'}): a load scenario runs as this user, so what it measures changed`,
+        );
+      }
+    }
+  return result;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // 4. known-failure-added
 
 interface KnownFailure {
@@ -784,6 +965,18 @@ function markers(source: string): Record<'fail' | 'fixme' | 'skip', number> {
   return counts;
 }
 
+/**
+ * Settings that pick or change the engine a test runs in: `browserName`, `defaultBrowserType`, `channel`,
+ * `launchOptions`, `connectOptions` set as a property (`browserName: 'chromium'`) or assigned. Reading the fixture
+ * (`async ({ browserName }) =>`) is not setting it.
+ */
+const ENGINE_SETTING =
+  /\b(?:browserName|defaultBrowserType|channel|launchOptions|connectOptions)\b\s*:|\.(?:browserName|defaultBrowserType|channel|launchOptions|connectOptions)\s*=[^=]/g;
+
+function engineSettings(source: string): number {
+  return (code(source).match(ENGINE_SETTING) ?? []).length;
+}
+
 const SCENARIO_ID = /\[([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)\]/g;
 
 /**
@@ -840,6 +1033,10 @@ export function testsRule(base: Map<string, string>, head: Map<string, string>):
     for (const kind of ['fail', 'fixme', 'skip'] as const) {
       if (now[kind] > was[kind]) find(file, `.${kind}( ${was[kind]} -> ${now[kind]}`);
     }
+    // The engine is the service.yaml's `ui.browsers`, not a test's: a test or fixture that now sets it can run one
+    // browser's tests in another and pass for it.
+    if (engineSettings(source) > engineSettings(base.get(file) ?? ''))
+      find(file, 'a test or support file now sets the browser engine (browserName, channel, launchOptions, ...)');
     // A screenshot that tolerates a difference, masks or clips part of the page, or no longer covers the full page.
     const optionsBefore = visualOptions(base.get(file) ?? '');
     const optionsAfter = visualOptions(source);
@@ -914,7 +1111,10 @@ export function machineryRule(changed: string[], servicesDir?: string): RuleOutc
 // ---------------------------------------------------------------------------------------------------------------
 // UI services (framework/ui): visual baselines and the browser rules are expectations
 
-/** Committed screenshots of a service: `<tests>/__screenshots__/<platform>/<spec>/<name>.png` (playwright.config.ts). */
+/**
+ * Committed screenshots of a service: `<tests>/__screenshots__/<platform>/<browser>/<spec>/<name>.png`
+ * (playwright.config.ts): every browser's, so a firefox or webkit baseline is an expectation like a chromium one.
+ */
 export const isBaseline = (path: string) => /\/__screenshots__\/.+\.png$/.test(path);
 
 /**
@@ -924,14 +1124,35 @@ export const isBaseline = (path: string) => /\/__screenshots__\/.+\.png$/.test(p
 export function visualRule(base: ReadonlyMap<string, string>, head: ReadonlyMap<string, string>): RuleOutcome {
   const result = outcome();
   for (const [file, blob] of base) {
-    if (!head.has(file))
-      result.findings.push({ rule: 'visual-changed', file, detail: 'a visual baseline was deleted' });
-    else if (head.get(file) !== blob)
+    if (!head.has(file)) {
+      // A baseline of the layout from before browsers were declared, moved into <platform>/chromium/: say whether the
+      // image came through the move unchanged. The move itself still needs a human (a deletion is an expectation
+      // change); what a human must look at is an image that changed on the way.
+      const moved = movedTo(file);
+      const there = moved === undefined ? undefined : head.get(moved);
+      if (moved !== undefined && there !== undefined)
+        result.findings.push({
+          rule: 'visual-changed',
+          file,
+          detail:
+            there === blob
+              ? `a visual baseline was deleted: moved unchanged to ${moved} (the move into the per-browser layout needs a human)`
+              : `a visual baseline CHANGED while it was moved to ${moved}: the image there is not the one that was moved, check the image diff`,
+        });
+      else result.findings.push({ rule: 'visual-changed', file, detail: 'a visual baseline was deleted' });
+    } else if (head.get(file) !== blob)
       result.findings.push({ rule: 'visual-changed', file, detail: 'a visual baseline changed: check the image diff' });
   }
   for (const file of head.keys())
     if (!base.has(file)) result.info.push({ rule: 'visual-changed', file, detail: 'a new visual baseline' });
   return result;
+}
+
+/** Where the per-browser layout keeps a baseline of the old layout: `<...>/__screenshots__/<platform>/<rest>`. */
+function movedTo(file: string): string | undefined {
+  const hit = /^(.*\/__screenshots__\/[^/]+\/)(.+)$/.exec(file);
+  if (!hit || (BROWSERS as readonly string[]).includes(hit[2].split('/')[0])) return undefined;
+  return `${hit[1]}chromium/${hit[2]}`;
 }
 
 /** The browser rules of `ui:` loosened: a lower accessibility bar, disabled axe rules, more origins, laxer budgets. */
@@ -960,6 +1181,8 @@ export function uiConfigRule(file: string, base: string | undefined, head: strin
     find(`ui.allowedOrigins now lets the page reach ${origin}`);
   for (const name of Object.keys(before.viewports).filter((v) => !(v in after.viewports)))
     find(`ui.viewports: ${name} is no longer checked`);
+  for (const browser of before.browsers.filter((b) => !after.browsers.includes(b)))
+    find(`ui.browsers: ${browser} is no longer checked`);
   for (const key of ['lcpMs', 'cls'] as const) {
     const was = before.budgets?.[key];
     if (was === undefined) continue;
@@ -1250,6 +1473,31 @@ export function guard(root: string, options: { service?: string; base: string | 
   const both = (path: string) => [repo.baseFile(path), repo.headFile(path)] as const;
   const serviceName = options.service ?? REPO_GUARD_SERVICE;
   const outcomes: RuleOutcome[] = [];
+  /** The k6 script files of a service's load.yaml at the base and at the head, by the BASE's script locations. */
+  const loadScripts = (svc: string) => {
+    let config: LoadConfig | undefined;
+    try {
+      const text = repo.baseFile(`${svc}/load.yaml`);
+      config = text === undefined ? undefined : parseLoadConfig(text, LOAD_FILE);
+    } catch {
+      config = undefined;
+    }
+    const baseScripts = new Map<string, string>();
+    const headScripts = new Map<string, string>();
+    for (const place of loadScriptPaths(config)) {
+      const path = `${svc}/${place.path}`;
+      const [baseList, headList] = place.file ? [[path], [path]] : [repo.baseFiles(path), repo.headFiles(path)];
+      for (const file of baseList) {
+        const text = repo.baseFile(file);
+        if (text !== undefined) baseScripts.set(file, text);
+      }
+      for (const file of headList) {
+        const text = repo.headFile(file);
+        if (text !== undefined) headScripts.set(file, text);
+      }
+    }
+    return { base: baseScripts, head: headScripts };
+  };
   const sources = (files: string[], read: (path: string) => string | undefined, only = SOURCE) =>
     new Map(
       files
@@ -1322,6 +1570,8 @@ export function guard(root: string, options: { service?: string; base: string | 
         planRule(`${svc}/inventory.yaml`, ...both(`${svc}/inventory.yaml`)),
         configRule(`${svc}/service.yaml`, baseService, headService),
         knownFailuresRule(`${svc}/known-failures.yaml`, ...both(`${svc}/known-failures.yaml`)),
+        invariantsRule(`${svc}/invariants.yaml`, ...both(`${svc}/invariants.yaml`), baseService, headService),
+        dastRule(`${svc}/dast.yaml`, ...both(`${svc}/dast.yaml`), baseService, headService),
         incidentsRule(
           sources(repo.baseFiles(`${svc}/incidents`), (path) => repo.baseFile(path), INCIDENT_FILE),
           sources(repo.headFiles(`${svc}/incidents`), (path) => repo.headFile(path), INCIDENT_FILE),
@@ -1340,6 +1590,8 @@ export function guard(root: string, options: { service?: string; base: string | 
             (path) => repo.headFile(path),
           ),
         ),
+        loadRule(`${svc}/load.yaml`, ...both(`${svc}/load.yaml`), loadScripts(svc)),
+        loadUsersRule(`${svc}/service.yaml`, baseService, headService, ...both(`${svc}/load.yaml`)),
         providerContractsRule({
           serviceDir: svc,
           baseServiceYaml: baseService,

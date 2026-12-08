@@ -106,6 +106,27 @@ service, in Bahasa Indonesia or English. Webhooks carry `X-Vgate-Signature: sha2
 rule's secret, shown once when the rule is created. Targets that resolve to private, loopback or link-local addresses
 are refused unless `VGATE_ALLOW_PRIVATE_WEBHOOKS=1`.
 
+## Load, security scan and invariants
+
+`vgate load`, `vgate dast` and `vgate invariants` write one report shape, so the server and the dashboard treat them
+alike. Each is a run of its own kind (`load`, `dast`, `invariants`), filterable like any other.
+
+The server never trusts the word a report wrote. It reads the report the way `vgate decide` does: an unknown verdict,
+a missing `findings` list, a payload that is not an object or a `block` finding is `attention` at best and `failed`
+when a finding blocks. A manifest that calls such a report `passed` is raised to what the report says, and the run
+keeps the claim and the correction (`consistency`). A report that is not valid JSON is `attention`, never a pass.
+
+The run page shows the verdict, the headline, the findings with their severity, and the kind's own measurements as
+tables: load scenarios with their percentiles, error rate and rate against budget; DAST alerts with risk, confidence,
+URL and whether an accepted alert covers them; invariants with their state, violations and sample rows. It also says
+whether the report ran in a sealed environment. Only a sealed report counts toward a pull request's decision; a report
+from a shared environment (the invariants of production, a scan of staging) is shown and never counted there.
+
+A load, dast or invariants bundle must carry exactly one document with its kind's schema. With none (or only
+unrelated ones), or with two, its outcome is `attention` at most, whatever it claims.
+
+Nothing needs migrating: the kind is not constrained in the database.
+
 ## Changes and KPIs
 
 Every run whose manifest names the same change (`change.id`: `pr-123`, `mr-45` or a branch's id, which `vgate push`

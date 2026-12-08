@@ -136,7 +136,10 @@ export function parseDependencies(
           'real dependencies); set disposable: true or remove it',
       );
     if (
-      (dep.kind === 'http-stub' || dep.kind === 'soap-stub' || dep.kind === 'iso8583-stub') &&
+      (dep.kind === 'http-stub' ||
+        dep.kind === 'soap-stub' ||
+        dep.kind === 'iso8583-stub' ||
+        dep.kind === 'grpc-stub') &&
       dep.proxy &&
       proxies.length !== 1
     )

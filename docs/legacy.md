@@ -43,9 +43,11 @@ reach it and which contract holds it.
 | Test-side kind | Container kind | Contract (vendored in the service's `deps/`) | Fixture          |
 | -------------- | -------------- | -------------------------------------------- | ---------------- |
 | `soap-stub`    | `wiremock`     | WSDL 1.1 with its XSDs                       | `soap.<name>`    |
+| `grpc-stub`    | `grpc-sim`     | a `.proto` with the files it imports         | `grpc.<name>`    |
 | `iso8583-stub` | `iso8583-sim`  | an ISO 8583 specification (`*.iso8583.yaml`) | `iso8583.<name>` |
 | `ibmmq`        | `ibmmq`        | a schema per queue: JSON Schema or XSD       | `mq`             |
 | `sftp`         | `sftp`         | a file format per folder (`*.format.yaml`)   | `files`          |
+| `ftp`          | `ftp`          | a file format per folder (`*.format.yaml`)   | `files`          |
 
 Tests take them from `createLegacyTest<paths>()` (framework/deps/legacy-fixtures.ts), which adds them to
 `createCatalogTest`'s. The test side of each kind is parsed by framework/deps/legacy-config.ts.
@@ -97,6 +99,23 @@ environments:
   headers and input element. A matching request that is not well-formed XML is an error, never skipped.
 - XSD validation runs libxml2 compiled to WebAssembly (`xmllint-wasm`), the same engine `xmllint --schema` uses: no
   native addon, the same answer on every platform. WSDL and payloads are parsed with `@xmldom/xmldom`.
+
+### gRPC: `grpc-sim`, `grpc-stub`
+
+A gRPC provider's contract is its `.proto` and every file it imports (resolved only inside the service's `deps/`).
+`grpc-sim` is vgate's own simulator, built like `iso8583-sim`: a real gRPC server (HTTP/2, plain text) and a JSON admin
+API, running in the pinned Node image from files vgate writes into the environment directory (the `.proto` files and one
+bundled JavaScript file) and mounts read-only. It has to be a container: an app on the sealed network cannot reach a
+server in the test process. `grpc-stub` is the test side: `adminUrl: '{<name>.adminUrl}'`, `contract: deps/<p>/<f>.proto`,
+optional `service` and `proxy`; the `grpc.<name>` fixture (automatic: a session is open in every test) registers
+expectations (`on('pkg.Service/Method', { request, metadata?, reply | error })`; `request` names at least one field,
+and a gRPC error status is `error`, never `reply`), reads `calls()` and removes what the test created. Differences from the ISO 8583 simulator, which
+share its rules (a stand-in answers only what the contract documents; a request that breaks the contract is journaled and
+fails the test): an unmatched call is answered `FAILED_PRECONDITION` (there is no silent host in gRPC) and journaled, never
+answered with a default; a call is filed under the session whose expectation answered it, so `calls()` needs no match
+filter, and a violation fails every session that was open (it is never guessed onto one); request predicate functions are not supported (the admin API is JSON). Unary and server-streaming methods are
+supported; client and bidirectional streaming are refused at registration and answered `UNIMPLEMENTED`. The full
+reference (admin API, matching, deadlines, masking, coverage rows, limits) is [grpc.md](grpc.md).
 
 ### ISO 8583: `iso8583-sim`, `iso8583-stub`
 
@@ -205,7 +224,7 @@ environments:
 - Queue schemas are compiled when the fixture connects: an XSD that does not compile, or a JSON Schema with an
   unknown keyword or format (Ajv strict mode), stops the run instead of validating nothing.
 
-### SFTP and batch files: `sftp`
+### SFTP, FTP and batch files: `sftp`, `ftp`
 
 ```yaml
 environment:
@@ -270,6 +289,77 @@ as records (`[{ type: 'detail', transferId, amount }]`), rendered by the format,
   characters they hold.
 - Field positions (`at`, `length`) count bytes in the file's encoding.
 
+**FTP** is the same fixture over a second transport. `kind: ftp` takes the same `folders` (format, `direction`) and
+the `files` fixture behaves identically on either (an environment has one file server, SFTP or FTP): the folder,
+format, direction, atomic-drop and cleanup rules are one implementation (framework/deps/batch-files.ts) behind a small
+transport interface (list, read, write, rename, remove), and coverage rows are the same. The FTP transport is
+framework/deps/ftp.ts, on `basic-ftp` (pure JavaScript, MIT).
+
+```yaml
+environment:
+  dependencies:
+    legacy: { kind: ftp, user: remit, folders: [outbound, inbound], tls: true } # tls: explicit FTPS, optional
+environments:
+  local:
+    dependencies:
+      legacy:
+        kind: ftp
+        url: '{legacy.url}' # ftp://user:password@host:port, or ftps:// with tls
+        ca: '{legacy.certificate}' # ftps only: the one certificate that is trusted (see below)
+        passivePorts: '{legacy.passivePorts}' # announced=reachable,...: how data connections get through the edge
+        folders:
+          outbound: { format: deps/files/settlement.format.yaml, direction: out }
+          inbound: { format: deps/files/recon.format.yaml, direction: in }
+```
+
+- **The server** is `fclairamb/ftpserver:0.16.8-alpine` (MIT, amd64 and arm64), configured by a file vgate writes into
+  the run's environment directory. Options `user`, `password`, `folders` as for `sftp`, and `tls`; any other option is
+  an error (a mistyped `tsl: true` must not leave a server unencrypted). Folders are directories under the server's
+  root; the user logs in at the root.
+- **Passive mode through the edge.** A data connection goes to a port the server announces. The server announces its
+  own (a fixed range, 2122-2131, all ten published like any other port), but the edge publishes each on a host port
+  chosen for the run, so the announced number is not the one that reaches the server from the host. The kind exports
+  the map as `passivePorts` (`2122=54001,2123=54002,...`) and the helper applies it. Inside the environment the app
+  connects to `<name>:2121` and the announced ports are reached directly (the export is the identity there). Any other
+  client on the host (a host-command app) must apply the same map.
+- **`faults: true` is refused for `ftp`.** The fault proxy (the edge) would stand in front of the control port only, so
+  an app behind it would log in through the edge but its data connections would go to the edge's passive ports, where
+  nothing listens: every listing and transfer would fail, which no test could tell from a fault it injected on purpose.
+  `plan` stops with "faults on FTP would cut the data connections ... remove faults: true".
+- **Passive ports are a whitelist.** When `passivePorts` is set, the helper connects only to a port that is in the map
+  (as an announced port). A server that announces any other port is refused with a message naming it, and nothing is
+  connected to it, so a server cannot steer the helper to another listener on the same host. Without `passivePorts`
+  the announced port is used as it is.
+- **Only the port of a passive answer is used.** The host is always the control connection's (EPSV, with PASV as the
+  fallback), so a server that points the data connection at another address cannot make the helper connect to it.
+- **FTPS** is explicit (`AUTH TLS` on the same port, before the user and password are sent), never implicit. With
+  `tls: true` the server REQUIRES it and refuses a plain connection, with a self-signed certificate made for the run
+  (ECDSA P-256, 30 days, for the dependency's name, `localhost` and `127.0.0.1`). `{name.certificate}` exports it as PEM;
+  `ca:` makes it the only certificate the helper trusts (a pin). Certificates are always checked, for this
+  connection only; nothing is switched off for the process. Without `ca:` the platform's roots are used. `ca:` with a
+  plain `ftp://` url is refused.
+- **A plain `ftp://` connection** sends the password in the clear, so the helper accepts it only to a loopback address
+  (the sealed environment's server); any other host must use `ftps://`.
+- **One command at a time.** FTP has one control connection that cannot be shared, so the helper queues its calls and
+  opens the connection again when the server closed it.
+- **A drop never overwrites**, but most FTP servers replace a file on rename, so the helper looks for the target first
+  (a drop folder has one writer: the test). Names are compared without regard to case, because a case-insensitive
+  server (IIS, for one) would let `a.csv` replace `A.csv`; a drop of `a.csv` beside `A.csv` is refused on every
+  server. Between that check and the rename another writer could create the same name, and FTP has no rename that
+  refuses to replace. For a folder with a `direction: in` that writer is only the test, so the window is closed; a folder
+  **without a direction** is one the service may also write, and there the race is real (rare, and it replaces a file
+  that the service just wrote). Give every FTP folder a `direction`. Listing times come from `MLSD` to the second; a server limited to `LIST`
+  gives a coarser time, and completion of a file the service writes then rests on its size staying the same.
+- The password never appears in an error, a log line or a report; it is scrubbed from messages the server or the socket
+  supply.
+- **What is on disk.** The kind's files are written into the run's environment directory,
+  `reports/env/<service>/<dependency>/`: `ftpserver.json` holds the server's password in the clear (it is the
+  environment's own throwaway credential, `vgate-dev-password` unless set), and with `tls` the private key
+  `server.key` sits beside the certificate. If a CI job uploads `reports/` as an artifact, leave `reports/env` out of
+  it, or anyone who can download the artifact can read them.
+- Not covered: implicit FTPS, active mode, `sandbox:` drift and record for `ftp` (SFTP only; both are a later step).
+  The guard `provider-contract-changed` holds the file formats of `ftp` folders like the `sftp` ones.
+
 ## Provider coverage
 
 `reports/coverage/providers.json` (framework/deps/coverage.ts) gains a row per documented answer of each new kind:
@@ -328,7 +418,8 @@ validator quotes in its message.
 Any change to a file a service's dependencies name as a provider's contract needs a human: an OpenAPI file of an
 `http-stub`, a Kafka topic or MQ queue schema (with an XSD's imports), a WSDL and every file it pulls in
 (`wsdl:import`, `xs:import`/`include`/`redefine`, recursively), an ISO 8583 specification on the test side **and**
-the simulator's own `spec` in `environment.dependencies`, a file format and its XML schema. Unlike the service's own
+the simulator's own `spec` in `environment.dependencies`, a `.proto` and the files it imports (a `grpc-stub`'s and a
+`grpc-sim`'s `contract`), a file format and its XML schema. Unlike the service's own
 contract, a provider's copy cannot be judged additive: a provider "adding" a status or a response code is exactly
 what makes a new stub legal. This also closes a gap older than M6: vendored HTTP provider contracts and Kafka
 schemas were not guarded.
@@ -337,10 +428,12 @@ schemas were not guarded.
   contract path changed is a finding even when the new file is byte-identical.
 - A file the base or head cannot read or parse, a URL import, an import that leaves its folder, and a service.yaml
   that fails to parse are findings, never skipped.
-- A simulator and an `iso8583-stub` that point at each other (`{<sim>.adminUrl}`) but read different
-  specifications is a finding.
+- A simulator and an `iso8583-stub` (or a `grpc-sim` and a `grpc-stub`) that point at each other (`{<sim>.adminUrl}`)
+  but read different specifications or `.proto` files is a finding.
 - A provider contract outside the service's own directory is a finding: CI runs the guard per affected service, so
   a shared contract would escape it. Vendor it under the service.
+- A `grpc-sim` or `grpc-stub` `contract` outside `<service>/deps/` is a finding: that directory is the one sandbox the
+  test side, the simulator and the guard all use.
 - Recordings (`deps/recordings/**`) are example data, listed as info; a stub that uses one is still checked against
   the contract.
 
@@ -363,7 +456,8 @@ An invented domestic transfer service, in TypeScript like the other examples:
 - A service that is itself an ISO 8583 host (the tests as the acquirer): a sealed environment publishes one app
   port, the HTTP one. The client exists (drift uses it); a second published app port comes later.
 - EBCDIC encodings, BCD lengths and ISO 8583 TPDU headers: the specification format leaves room for them.
-- JMS brokers other than IBM MQ (ActiveMQ Artemis, in M7's catalog breadth), native MQ clients in the test helper.
+- JMS brokers other than IBM MQ (ActiveMQ Artemis and Classic are in M7's catalog breadth, docs/catalog.md), native MQ
+  clients in the test helper.
 - Server and dashboard: drift and provider coverage stay CI artifacts in M6; pushing them as evidence is a later step.
 - Recording through the service (a proxy between the service and a real provider while the suite runs): recordings
   come from the sandbox requests only, so a recording never contains another team's live traffic.

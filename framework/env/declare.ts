@@ -124,6 +124,12 @@ export function parseEnvironment(
       if (typeof value !== 'string' || value === '') throw new Error(`${at}.${key} must be a file path`);
       options[key] = isAbsolute(value) ? value : resolve(dirs.service, value);
     }
+    const serviceDirOption = kindOf(kind)?.serviceDirOption;
+    if (serviceDirOption !== undefined) {
+      if (options[serviceDirOption] !== undefined)
+        throw new Error(`${at}.${serviceDirOption} is set by vgate (the service's directory); remove it`);
+      options[serviceDirOption] = dirs.service;
+    }
     if (value.faults !== undefined && typeof value.faults !== 'boolean')
       throw new Error(`${at}.faults must be true or false`);
     dependencies[name] = {
@@ -132,6 +138,19 @@ export function parseEnvironment(
       options,
       faults: value.faults === true,
     };
+  }
+
+  // Options that name another dependency (the Service Bus emulator's SQL Server) are checked against the others now,
+  // when the whole block is known.
+  const siblings = Object.fromEntries(
+    Object.entries(dependencies).map(([name, dep]) => [name, { kind: dep.kind, options: dep.options }]),
+  );
+  for (const [name, dep] of Object.entries(dependencies)) {
+    try {
+      kindOf(dep.kind)?.validate?.({ name, options: dep.options, dependencies: siblings });
+    } catch (error) {
+      throw new Error(`${where}.dependencies.${name}: ${(error as Error).message}`, { cause: error });
+    }
   }
 
   const health = app.health === undefined ? '/' : text(app.health, `${where}.app.health`);

@@ -1,0 +1,22 @@
+diff --git a/services/example-ledger/app/server.ts b/services/example-ledger/app/server.ts
+index b3c13f2..240fcf3 100644
+--- a/services/example-ledger/app/server.ts
++++ b/services/example-ledger/app/server.ts
+@@ -182,7 +182,7 @@ async function tryBook(chargeId: string): Promise<void> {
+         await client.query(
+           `INSERT INTO ledger_entries (id, order_id, charge_id, acquirer_ref, account, side, amount, currency, captured_at)
+            VALUES ($1, $2, $3, $4, 'customer_receivable', 'debit', $5, $6, $7),
+-                  ($8, $2, $3, $4, 'revenue', 'credit', $5, $6, $7)
++                  ($8, $2, $3, $4, 'revenue', 'credit', $9, $6, $7)
+            ON CONFLICT (charge_id, side) DO NOTHING`,
+           [
+             randomUUID(),
+@@ -193,6 +193,8 @@ async function tryBook(chargeId: string): Promise<void> {
+             payment.currency,
+             payment.captured_at,
+             randomUUID(),
++            // Re-applies a 1% gross-up through floating point: off by one for some amounts.
++            Math.floor((Number(payment.amount) / 1.01) * 1.01),
+           ],
+         );
+       }

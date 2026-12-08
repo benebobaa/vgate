@@ -1,6 +1,6 @@
 # Pushing evidence to a vgate server
 
-`vgate push` sends what vgate already proved (the verdict, guard, decision, resources, mutation, migrations, smoke
+`vgate push` sends what vgate already proved (the verdict, guard, decision, resources, load, dast, invariants, mutation, migrations, smoke
 and canary reports, with their screenshots, videos, Playwright traces, logs and JUnit) to a self-hosted vgate server,
 where the team sees it, searches it and signs it off. The CLI stays the judge: push uploads evidence that is already
 written and changes none of it. See [platform.md](platform.md) to run the server and
@@ -338,11 +338,22 @@ Push reads only the files vgate's commands write, at the places they write them,
 | `guard.json` (`vgate guard`)               | `guard`        | none (a repository-wide guard, `_repo`, is pushed without a service)                                                                                                                                                                                                                                                         |
 | `decision.json` (`vgate decide`)           | `decision`     | `decision.md`                                                                                                                                                                                                                                                                                                                |
 | `resources.json` (`vgate resources`)       | `resources`    | `resources.md`                                                                                                                                                                                                                                                                                                               |
+| `load.json` (`vgate load`)                 | `load`         | `load.md`                                                                                                                                                                                                                                                                                                                    |
+| `dast.json` (`vgate dast`)                 | `dast`         | `dast.md`                                                                                                                                                                                                                                                                                                                    |
+| `invariants.json` (`vgate invariants`)     | `invariants`   | `invariants.md`                                                                                                                                                                                                                                                                                                              |
 | `mutation.json` (`vgate mutate`)           | `mutation`     | none                                                                                                                                                                                                                                                                                                                         |
 | `migrations.json` (`vgate migrations`)     | `migrations`   | none                                                                                                                                                                                                                                                                                                                         |
 | `canary.json` (`vgate canary`)             | `canary`       | none                                                                                                                                                                                                                                                                                                                         |
 | `verification.json` (`vgate runner serve`) | `verification` | `agent/**` (the agent's tests as `report`, `agent/transcript.log` and the re-check's logs as `log`, its JUnit as `junit`); the `junit/*.xml`, `test-results/**` and `gate/*.log` written since it started                                                                                                                    |
 | `reproduction.json` (`vgate runner serve`) | `reproduction` | as `verification.json`                                                                                                                                                                                                                                                                                                       |
+
+`load.json`, `dast.json` and `invariants.json` share one report shape (`packages/schema/checks.ts`, `CheckReport`). Push
+records the verdict a report stands for, not only the word it wrote: an unknown verdict, a report without its
+`findings` list, or one with a `block` finding is never `passed` (`checkVerdict`, fail-closed). The bundle's outcome is
+`passed` for `pass`, `failed` for `breach`, `attention` for `needs-review` and `inconclusive`, `neutral` for
+`not-applicable`; its summary reads `LOAD BREACH orders: checkout p95 412 ms > 300 ms`. The server judges the same way
+and raises a manifest that claims better. Reports from a shared environment (`sealed: false`, such as the invariants of
+production) are pushed like any other; only `vgate decide` leaves them out of a pull request's decision.
 
 A file of that name anywhere else (`reports/api/verdict.json`) is not read. A file git tracks is never pushed and is
 listed as skipped: evidence is what this run wrote, not what the pull request committed. A document is also checked

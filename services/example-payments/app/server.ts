@@ -71,8 +71,17 @@ class Reject extends Error {
   }
 }
 
+/** Browser-facing hardening a JSON API still sends: nothing it answers is a page, a frame or cacheable. */
+const HARDENING: Record<string, string> = {
+  'X-Content-Type-Options': 'nosniff',
+  'Cache-Control': 'no-store',
+  'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+  'Cross-Origin-Resource-Policy': 'same-origin',
+};
+
 function send(res: ServerResponse, status: number, body?: unknown, headers: Record<string, string> = {}): void {
   res.setHeader('X-Request-Id', randomUUID());
+  for (const [name, value] of Object.entries(HARDENING)) res.setHeader(name, value);
   for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
   if (body === undefined) {
     res.writeHead(status).end();

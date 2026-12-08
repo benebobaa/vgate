@@ -60,7 +60,7 @@ describe('parseEnvironment', () => {
       /chosen per run/,
     );
     assert.throws(
-      () => parseEnvironment({ app, dependencies: { db: { kind: 'oracle' } } }, dirs),
+      () => parseEnvironment({ app, dependencies: { db: { kind: 'no-such-kind' } } }, dirs),
       /not in the catalog/,
     );
     assert.throws(() => parseEnvironment({ app, dependencies: { edge: { kind: 'redis' } } }, dirs), /reserved/);

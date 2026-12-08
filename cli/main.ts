@@ -16,7 +16,10 @@ import { compat } from './compat.ts';
 import { configCheck } from './config-check.ts';
 import { migrations } from './migrations.ts';
 import { mutate } from './mutate.ts';
+import { load } from './load.ts';
+import { dast } from './dast.ts';
 import { resources } from './resources.ts';
+import { invariants, parseOnly } from './invariants.ts';
 import { drift } from './drift.ts';
 import { record } from './record.ts';
 import { push } from './push.ts';
@@ -207,6 +210,24 @@ const CATALOGUE = {
       usage: `${CLI} resources --service <name> --base <git ref> [--rounds 5] [--timeout 20m]`,
       about:
         "Does the change make the service slower, hungrier or leaky? Runs the service's API tests (or budgets.workload.grep) against the merge base's app and the change's, side by side in scratch copies, one warm-up and then alternating measured rounds, and samples each app's processes: file descriptors, outbound TCP connections, threads, memory, CPU, and p95 latency per operation. Judges by the stricter of the base's and the change's `budgets:` in service.yaml. Writes reports/resources.json for decide (policy.resources). Exit 1 regressed, breach or inconclusive; 0 pass or the change touches none of the service's code.",
+    },
+    {
+      name: 'invariants',
+      usage: `${CLI} invariants --service <name> [--env <environment>] [--only ID,...] [--json]`,
+      about:
+        "Do the service's data rules hold? Evaluates <service dir>/invariants.yaml: each invariant is a read-only SQL query over the service's own database that returns the rows violating a rule (zero rows = holds). Every query runs on its own connection in a READ ONLY transaction the database enforces and always rolls back; outside a sealed environment the report shows counts only, never row values (use a SELECT-only role, ideally on a replica). An error or timeout is inconclusive, never a pass. Writes reports/invariants.json and invariants.md for decide. Exit 0 pass or no invariants; 1 violated, inconclusive or a partial run (--only); 3 the sealed environment is not up.",
+    },
+    {
+      name: 'load',
+      usage: `${CLI} load --service <name> [--scenario a,b] [--env <environment>]`,
+      about:
+        "Does the service hold its latency and error budget at the traffic it must carry? Runs the scenarios of the service's load.yaml with k6 (the pinned official image, as a separate container on a private network next to the app only): each at its declared arrival rate for its declared window after a 10 s warm-up, against its p95, p99 and error-rate budgets, judged only from what k6 measured. Starts a sealed environment of its own and removes it; a shared environment needs allowLoad: true and is recorded as not sealed. Writes reports/load.json (and load.md) for decide. Exit 1 on a breach or an inconclusive run (the load could not be produced, a scenario was not run); 0 pass or no load.yaml; 3 not ready.",
+    },
+    {
+      name: 'dast',
+      usage: `${CLI} dast --service <name> [--json]`,
+      about:
+        "Does the running service give an attacker anything OWASP ZAP can find? Starts the service's sealed environment, runs ZAP (pinned image) on its network only: the API scan from the vendored OpenAPI contract, anonymous and as each user of dast.yaml, plus the baseline scan of a ui: service's pages. A High or Medium alert not accepted in dast.yaml (with a reason and an end date) is a breach; a cut, crashed or empty scan is inconclusive. Active attacks run only in a disposable sealed environment: any other is refused. Writes reports/dast.json (and ZAP's own reports under reports/dast/) for decide. Exit 1 unless pass or not-applicable.",
     },
     {
       name: 'incident',
@@ -985,6 +1006,31 @@ async function run(argv: string[]): Promise<Result> {
       live,
     });
   }
+  if (command === 'invariants') {
+    if (args.only === true)
+      throw new UsageError('--only needs invariant ids separated by commas, e.g. LEDGER-BALANCED');
+    return invariants(project, {
+      service: resolveService(root, serviceFlag),
+      env: envName,
+      only: parseOnly(str(args.only)),
+    });
+  }
+  if (command === 'load') {
+    if (args.scenario === true || str(args.scenario) === '')
+      throw new UsageError('--scenario needs scenario names, e.g. --scenario checkout,refund');
+    const scenarios = str(args.scenario)
+      ?.split(',')
+      .map((name) => name.trim());
+    if (scenarios?.some((name) => name === '')) throw new UsageError('--scenario: an empty scenario name');
+    return load(project, {
+      service: resolveService(root, serviceFlag),
+      scenarios,
+      env: envName,
+      live,
+    });
+  }
+  if (command === 'dast')
+    return dast(project, runtime, { service: resolveService(root, serviceFlag), env: envName, live });
   if (command === 'migrations') {
     if (args.base === true) throw new UsageError('--base needs a git ref, e.g. origin/main');
     return migrations(project, runtime, {

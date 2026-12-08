@@ -12,12 +12,24 @@ export interface Endpoint {
   ports: Record<string, number>;
 }
 
+/** What a kind may read of another dependency of the same environment. */
+export interface SiblingDependency {
+  kind: string;
+  /** `options:` of that dependency, as written. */
+  options: Record<string, unknown>;
+}
+
 /** Options given to every hook of a kind. */
 export interface KindContext {
   /** The dependency's name in service.yaml, which is also its host name inside the environment. */
   name: string;
   /** `options:` of the dependency in service.yaml, as written. */
   options: Record<string, unknown>;
+  /**
+   * Every dependency of the environment by name, this one included, for a kind that names another (the Service Bus
+   * emulator names its SQL Server). Set when an environment is declared and planned; absent in a hook called on its own.
+   */
+  dependencies?: Record<string, SiblingDependency>;
   /** How the tests on the host reach the dependency (through the edge). Known before any container starts. */
   external: Endpoint;
   /** How the app reaches the dependency inside the environment. */
@@ -48,6 +60,11 @@ export interface DependencyKind {
   ports: Record<string, number>;
   /** The port names the tests need from the host. Default: all of them. */
   published?: string[];
+  /**
+   * Checks this dependency against the others of its environment, when the environment is declared (before anything is
+   * planned or started): throw to refuse it. For options that name another dependency.
+   */
+  validate?(ctx: Pick<KindContext, 'name' | 'options'> & { dependencies: Record<string, SiblingDependency> }): void;
   /** Container environment variables. */
   environment?(ctx: KindContext): Record<string, string>;
   /** Container command (overrides the image's). */
@@ -57,6 +74,11 @@ export interface DependencyKind {
    * directory before any hook sees them, so hooks always get absolute paths. Default: none.
    */
   pathOptions?: string[];
+  /**
+   * The option that vgate fills with the absolute path of the service directory, for a kind whose file options must stay
+   * inside a directory of the service (grpc-sim: `<service>/deps`). Writing that option in service.yaml is refused.
+   */
+  serviceDirOption?: string;
   /** Files mounted read-only into the container: absolute host path -> container path. */
   mounts?(ctx: KindContext): Record<string, string>;
   /**

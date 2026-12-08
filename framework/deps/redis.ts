@@ -10,8 +10,25 @@ export interface CachedEntry {
   ttlSeconds: number;
 }
 
+/**
+ * Accepts `redis://`, `rediss://`, `valkey://` and `valkeys://` URLs, normalising `valkey(s)://` to `redis(s)://` so
+ * node-redis connects to Valkey as well as Redis. Never echoes the input URL in an error (it may carry credentials).
+ */
+export function normalizeRedisUrl(url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error('Redis/Valkey URL is not a valid URL');
+  }
+  if (parsed.protocol === 'redis:' || parsed.protocol === 'rediss:') return url;
+  if (parsed.protocol === 'valkey:') return `redis:${url.slice('valkey:'.length)}`;
+  if (parsed.protocol === 'valkeys:') return `rediss:${url.slice('valkeys:'.length)}`;
+  throw new Error(`Redis/Valkey URL must use redis, rediss, valkey or valkeys scheme (got ${parsed.protocol})`);
+}
+
 function newClient(url: string) {
-  return createClient({ url });
+  return createClient({ url: normalizeRedisUrl(url) });
 }
 
 export class RedisCache {

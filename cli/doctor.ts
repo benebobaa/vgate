@@ -6,12 +6,14 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { loadService, type ServiceConfig } from '../framework/config.ts';
+import { BROWSERS, type BrowserName } from '../framework/ui/config.ts';
 import { PROJECT_FILE, type ProjectConfig } from '../framework/project.ts';
 import { CLI, EXIT, type Result } from './output.ts';
 import { detectInstaller, dockerInstallHint, installCommand, onPath, pnpmInstallHint } from './packages.ts';
 import { capture, listServices } from './project.ts';
 import {
   ensureRuntime,
+  installBrowsers,
   linkProject,
   runtimeState,
   stepEnv,
@@ -370,16 +372,6 @@ async function serviceChecks(
 const AUTOFIX: Record<string, (project: ProjectConfig, runtime: Runtime) => boolean> = {
   runtime: (_project, runtime) => ensureRuntime(runtime, (line) => process.stderr.write(`${line}\n`)).ok,
   links: (project, runtime) => linkProject(project, runtime).ok,
-  // Chromium only (no other browser), through the runtime's own Playwright; on Linux CI the system libraries come
-  // from `playwright install-deps chromium` (ci/github/vgate.yml).
-  browser: (_project, runtime) =>
-    capture(
-      join(runtime.root, 'node_modules', '.bin', 'playwright'),
-      ['install', 'chromium'],
-      runtime.root,
-      900_000,
-      toolEnv(),
-    ).code === 0,
   types: (project, runtime) =>
     capture(
       join(runtime.root, 'node_modules', '.bin', 'task'),
@@ -392,17 +384,35 @@ const AUTOFIX: Record<string, (project: ProjectConfig, runtime: Runtime) => bool
 /** Repairs depend on each other: the runtime first, then what leads to it, then what it generates. */
 const FIX_ORDER = ['runtime', 'links', 'types', 'browser', 'maestro', 'android-sdk', 'android-images'];
 
-/** The Chromium the runtime's Playwright drives, as it reports it; undefined when the runtime cannot say. */
-function chromiumPath(runtime: Runtime): string | undefined {
+/** A browser the runtime's Playwright drives, as it reports its executable; undefined when the runtime cannot say. */
+function browserPath(runtime: Runtime, browser: BrowserName): string | undefined {
   const run = capture(
     process.execPath,
-    ['-e', "process.stdout.write(require('@playwright/test').chromium.executablePath())"],
+    ['-e', `process.stdout.write(require('@playwright/test')[${JSON.stringify(browser)}].executablePath())`],
     runtime.root,
     30_000,
     toolEnv(),
   );
   return run.code === 0 && run.out.trim() !== '' ? run.out.trim() : undefined;
 }
+
+const BROWSER_LABEL: Record<BrowserName, string> = { chromium: 'Chromium', firefox: 'Firefox', webkit: 'WebKit' };
+
+/** A UI service and the browsers its service.yaml declares (`ui.browsers`). */
+export interface UiBrowsers {
+  service: string;
+  browsers: readonly BrowserName[];
+}
+
+/** The browsers any of the UI services declares, each once, in the order vgate lists them. */
+export function declaredBrowsers(uiServices: readonly UiBrowsers[]): BrowserName[] {
+  return BROWSERS.filter((browser) => uiServices.some((s) => s.browsers.includes(browser)));
+}
+
+const names = (browsers: readonly BrowserName[]): string => {
+  const labels = browsers.map((b) => BROWSER_LABEL[b]);
+  return labels.length <= 1 ? (labels[0] ?? '') : `${labels.slice(0, -1).join(', ')} and ${labels.at(-1)}`;
+};
 
 /**
  * Does any service run the contract step (Schemathesis through uvx)? Every service with a contract does, a UI service
@@ -413,10 +423,21 @@ export function uvNeeded(services: Array<ServiceConfig | undefined>): boolean {
   return services.length === 0 || services.some((svc) => !svc || (!svc.ui && !svc.mobile) || existsSync(svc.specPath));
 }
 
-/** UI services drive a real browser: Chromium must be installed for the runtime's Playwright (docs/frontend.md). */
-export function browserCheck(runtime: Runtime, uiServices: string[], find = chromiumPath): Check | undefined {
+/**
+ * UI services drive real browsers: every browser any of them declares must be installed for the runtime's Playwright
+ * (docs/frontend.md). `--fix` installs exactly those, not the others.
+ */
+export function browserCheck(
+  runtime: Runtime,
+  uiServices: readonly UiBrowsers[],
+  find: (runtime: Runtime, browser: BrowserName) => string | undefined = browserPath,
+): Check | undefined {
   if (uiServices.length === 0) return undefined;
-  const who = `needed by the UI service${uiServices.length === 1 ? '' : 's'} ${uiServices.join(', ')}`;
+  const who = `needed by the UI service${uiServices.length === 1 ? '' : 's'} ${uiServices
+    .map((s) =>
+      s.browsers.length > 1 || s.browsers[0] !== 'chromium' ? `${s.service} (${s.browsers.join(', ')})` : s.service,
+    )
+    .join(', ')}`;
   if (!existsSync(join(runtime.root, 'node_modules', '@playwright', 'test')))
     return {
       id: 'browser',
@@ -425,14 +446,79 @@ export function browserCheck(runtime: Runtime, uiServices: string[], find = chro
       fix: `${CLI} doctor --fix`,
       autofix: true,
     };
-  const path = find(runtime);
-  if (path && existsSync(path)) return { id: 'browser', status: 'ok', detail: `Chromium at ${path}` };
+  const needed = declaredBrowsers(uiServices);
+  const found = needed.map((browser) => ({ browser, path: find(runtime, browser) }));
+  const missing = found.filter(({ path }) => !path || !existsSync(path)).map(({ browser }) => browser);
+  if (missing.length === 0)
+    return {
+      id: 'browser',
+      status: 'ok',
+      detail: found.map(({ browser, path }) => `${BROWSER_LABEL[browser]} at ${path}`).join('; '),
+    };
   return {
     id: 'browser',
     status: 'fail',
-    detail: `Chromium is not installed for the runtime's Playwright (${who})`,
+    detail: `${names(missing)} ${missing.length === 1 ? 'is' : 'are'} not installed for the runtime's Playwright (${who})`,
     fix: `${CLI} doctor --fix`,
     autofix: true,
+  };
+}
+
+/** Launches a browser headless and closes it: what a test run does first. Returns the failure's text, if any. */
+function launchBrowser(runtime: Runtime, browser: BrowserName): string | undefined {
+  const run = capture(
+    process.execPath,
+    [
+      '-e',
+      `const pw = require('@playwright/test');
+       pw[${JSON.stringify(browser)}].launch().then((b) => b.close()).catch((e) => { process.stderr.write(String(e && e.message || e)); process.exit(1); });`,
+    ],
+    runtime.root,
+    90_000,
+    toolEnv(),
+  );
+  return run.code === 0 ? undefined : run.out || 'the browser did not start (no output)';
+}
+
+/** The shared libraries a failed Linux launch says are missing (`libgtk-4.so.1`, ...), each once. */
+export function missingLibraries(text: string): string[] {
+  return [...new Set([...text.matchAll(/\b(lib[\w.+-]*\.so(?:\.\d+)*)\b/g)].map((m) => m[1]))];
+}
+
+/**
+ * Every declared browser that is installed must also start: WebKit and Firefox on Linux need system libraries that
+ * `playwright install` does not bring. Says exactly what is missing and the one command that installs it. Not
+ * autofixable: the libraries need root, and doctor never changes the system.
+ */
+export function browserLaunchCheck(
+  runtime: Runtime,
+  browsers: readonly BrowserName[],
+  launch: (runtime: Runtime, browser: BrowserName) => string | undefined = launchBrowser,
+): Check {
+  const failures = browsers.flatMap((browser) => {
+    const error = launch(runtime, browser);
+    return error === undefined ? [] : [{ browser, error }];
+  });
+  if (failures.length === 0)
+    return {
+      id: 'browser-launch',
+      status: 'ok',
+      detail: `${names(browsers)} start${browsers.length === 1 ? 's' : ''}`,
+    };
+  const bin = join(runtime.root, 'node_modules', '.bin', 'playwright');
+  const detail = failures.map(({ browser, error }) => {
+    const libs = missingLibraries(error);
+    const why =
+      libs.length > 0
+        ? `missing system libraries ${libs.join(', ')}`
+        : (error.split('\n').find((line) => line.trim() !== '' && !/^\W+$/.test(line)) ?? error).trim().slice(0, 200);
+    return `${BROWSER_LABEL[browser]} does not start: ${why}`;
+  });
+  return {
+    id: 'browser-launch',
+    status: 'fail',
+    detail: detail.join('; '),
+    fix: `On Linux install the browsers' system libraries (needs root): sudo ${bin} install-deps ${failures.map((f) => f.browser).join(' ')}`,
   };
 }
 
@@ -446,16 +532,19 @@ async function collect(
   const perService = await Promise.all(services.map((name) => serviceChecks(project, name, envName, mobile)));
   const dockerNeededBy = perService.flatMap(({ svc }) => (svc?.env.compose ? [svc.name] : []));
   const links = linksCheck(project, runtime);
-  const browser = browserCheck(
-    runtime,
-    perService.flatMap(({ svc }) => (svc?.ui ? [svc.name] : [])),
+  const uiServices = perService.flatMap(({ svc }) =>
+    svc?.ui ? [{ service: svc.name, browsers: svc.ui.browsers }] : [],
   );
+  const browser = browserCheck(runtime, uiServices);
+  // Installed is not enough: each declared browser must start (a Linux WebKit without its libraries does not).
+  const launch = browser?.status === 'ok' ? browserLaunchCheck(runtime, declaredBrowsers(uiServices)) : undefined;
   return [
     ...toolChecks(runtime, dockerNeededBy, uvNeeded(perService.map(({ svc }) => svc))),
     projectCheck(project),
     runtimeCheck(runtime),
     ...(links ? [links] : []),
     ...(browser ? [browser] : []),
+    ...(launch ? [launch] : []),
     ...perService.flatMap(({ checks }) => checks),
   ];
 }
@@ -497,9 +586,20 @@ export async function doctor(project: ProjectConfig, runtime: Runtime, options: 
           return [];
         }
       });
+    // The browsers of the UI services whose config loads: only those are installed.
+    const uiBrowsers = (): UiBrowsers[] =>
+      services.flatMap((name) => {
+        try {
+          const svc = loadService(name, options.env, project.root);
+          return svc.ui ? [{ service: name, browsers: svc.ui.browsers }] : [];
+        } catch {
+          return [];
+        }
+      });
     const log = (line: string) => process.stderr.write(`${line}\n`);
     const fixes: Record<string, () => Promise<boolean> | boolean> = {
       ...Object.fromEntries(Object.entries(AUTOFIX).map(([kind, fix]) => [kind, () => fix(project, runtime)] as const)),
+      browser: () => installBrowsers(runtime, declaredBrowsers(uiBrowsers()), log).ok,
       maestro: () => fixMaestro(mobile, log),
       'android-images': () => fixAndroidImages(mobileServices(), mobile, log),
       // The same sdkmanager run installs missing SDK packages (platform-tools, emulator) before the images.

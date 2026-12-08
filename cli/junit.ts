@@ -247,7 +247,10 @@ export function parseJunit(xml: string): TestSummary {
     summary.total++;
     const file = el.attrs.classname ?? '';
     const title = el.attrs.name ?? '';
-    const id = /\[([A-Z][A-Z0-9-]*)\]/.exec(title)?.[1];
+    const tag = /\[([A-Z][A-Z0-9-]*)\]/.exec(title)?.[1];
+    // A data invariant's case is `[INV] <ID> <description>` (framework/invariants/runner.ts): its id is `INV:<ID>`.
+    const invariant = tag === 'INV' ? /\[INV\]\s+([A-Z][A-Z0-9-]{2,63})(?:\s|$)/.exec(title)?.[1] : undefined;
+    const id = invariant === undefined ? tag : `INV:${invariant}`;
     // Playwright embeds each annotation as a <property> under <properties>; the registry's carries `<id> <ticket> ...`.
     const known = el.children
       .filter((c) => c.tag === 'properties')

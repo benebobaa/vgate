@@ -15,10 +15,14 @@
  *   - web vitals: LCP and CLS against `ui.budgets`, when set;
  *   - determinism for screenshots: fixed clock, locale, time zone, colour scheme, reduced motion, scale 1.
  *
+ * Every test runs once per browser of `ui.browsers` (a Playwright project each, playwright.config.ts) and each run is
+ * held to all of the above in its own browser: a request only WebKit makes, or an error only Firefox logs, fails the
+ * test of that browser. Each finding says which browser it is from.
+ *
  * Findings go to <reports>/ui/<run>-w<worker>.jsonl (the gate summarises them in the verdict) and, when the test
  * fails, to its `ui-findings.json` attachment. Docs: docs/frontend.md.
  */
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { AxeBuilder } from '@axe-core/playwright';
 import type { Page, Request, Response } from '@playwright/test';
@@ -26,6 +30,8 @@ import { reportsDir, type ServiceConfig } from '../config.ts';
 import { createTest } from '../fixtures.ts';
 import type { DataPath } from '../http/client.ts';
 import { impactFails, originAllowed, type UiConfig } from './config.ts';
+import { browserOfProject } from './projects.ts';
+import { legacyPathOf } from './baselines.ts';
 
 export interface A11yFinding {
   id: string;
@@ -37,6 +43,12 @@ export interface A11yFinding {
 
 export interface UiFindings {
   test: string;
+  /** The engine this test actually ran in (a test runs once per declared browser). Absent in older findings: chromium. */
+  browser?: string;
+  /** The Playwright project it ran under: `webkit`, `faults-webkit`. Its engine must be `browser`. */
+  project?: string;
+  /** Set when the running engine is not the one the project stands for (a spec overrode `browserName`). */
+  engineProblem?: string;
   pages: string[];
   /** `via`: the URL that redirected there (a redirect cannot be blocked, only recorded). */
   outbound: Array<{ method: string; url: string; via?: string }>;
@@ -44,10 +56,17 @@ export interface UiFindings {
   pageErrors: string[];
   failedRequests: Array<{ method: string; url: string; status: number }>;
   a11y: A11yFinding[];
-  vitals?: { lcpMs?: number; cls?: number };
+  vitals?: {
+    lcpMs?: number;
+    cls?: number;
+    /** Metrics this browser cannot measure (Firefox and WebKit have no layout-shift entries): never read as zero. */
+    unsupported?: Array<'lcp' | 'cls'>;
+  };
   budgetBreaches: string[];
   /** The visual baselines (absolute paths) the test's `toHaveScreenshot` calls compared against. */
   screenshots?: string[];
+  /** Baselines missing in the per-browser layout but present in the old one (docs/frontend.md): the move to make. */
+  legacyBaselines?: Array<{ missing: string; found: string }>;
   /** Pages of the app (origin + path) reached without `page.goto` and never checked for accessibility. */
   uncheckedPages?: string[];
   /** Dialogs shown (a view change on the same URL) and never checked for accessibility while open. */
@@ -192,6 +211,8 @@ export class Ui {
           ? `the page was redirected from ${o.via} to ${o.method} ${o.url}, outside ui.allowedOrigins (a redirect cannot be blocked)`
           : `the page tried to reach ${o.method} ${o.url}, outside ui.allowedOrigins (blocked)`,
       ),
+      ...(f.engineProblem ? [f.engineProblem] : []),
+      ...(f.legacyBaselines ?? []).map((b) => legacyMessage(b.missing, b.found)),
       ...f.pageErrors.map((e) => `uncaught error in the page: ${e}`),
       ...unexpectedConsole.map((e) => `console error: ${e}`),
       ...unexpectedRequests.map((r) => `request failed: ${r.method} ${r.url} -> ${r.status}`),
@@ -211,17 +232,26 @@ export class Ui {
   }
 }
 
+function legacyMessage(missing: string, found: string): string {
+  return `the visual baseline ${missing} is missing, but the old layout (before browsers were declared) has it at ${found}: move the old baselines into <platform>/chromium/ once (docs/frontend.md, "Moving baselines from before browsers were declared")`;
+}
+
 // Runs in the page before any of its scripts: the web-vitals entries the budget is judged on.
+// A browser that has no such entry type (Firefox and WebKit have no layout-shift) cannot measure it: that is recorded as
+// unsupported, never as a zero that would pass any budget.
 const VITALS_SCRIPT = `(() => {
-  const v = (window.__vgateVitals = { lcp: undefined, cls: 0 });
-  try {
-    new PerformanceObserver((list) => {
-      for (const e of list.getEntries()) v.lcp = e.renderTime || e.loadTime || e.startTime;
-    }).observe({ type: 'largest-contentful-paint', buffered: true });
-    new PerformanceObserver((list) => {
-      for (const e of list.getEntries()) if (!e.hadRecentInput) v.cls += e.value;
-    }).observe({ type: 'layout-shift', buffered: true });
-  } catch {}
+  const v = (window.__vgateVitals = { lcp: undefined, cls: 0, unsupported: [] });
+  const types = (window.PerformanceObserver && PerformanceObserver.supportedEntryTypes) || [];
+  const watch = (type, key, onEntry) => {
+    if (!types.includes(type)) return v.unsupported.push(key);
+    try {
+      new PerformanceObserver((list) => list.getEntries().forEach(onEntry)).observe({ type, buffered: true });
+    } catch {
+      v.unsupported.push(key);
+    }
+  };
+  watch('largest-contentful-paint', 'lcp', (e) => { v.lcp = e.renderTime || e.loadTime || e.startTime; });
+  watch('layout-shift', 'cls', (e) => { if (!e.hadRecentInput) v.cls += e.value; });
 })();`;
 
 // Runs in every page and popup before its scripts: reports each time a dialog becomes visible (role=dialog or
@@ -298,11 +328,26 @@ export function createUiTest<P = unknown, D extends DataPath = undefined>() {
       await use(config.viewports.desktop ?? Object.values(config.viewports)[0]);
     },
     uiWatch: [
-      async ({ page, svc }, use, testInfo) => {
+      async ({ page, svc, browserName }, use, testInfo) => {
         const { config, base } = uiOf(svc);
         const appOrigin = new URL(base).origin;
+        // The engine that really runs this page, against the one the project stands for: a spec that sets
+        // `test.use({ browserName })` would otherwise run another engine under this project's name and pass for it.
+        const engine = page.context().browser()?.browserType().name();
+        const expected = testInfo.project.use.browserName ?? browserOfProject(testInfo.project.name);
+        const engineProblem =
+          expected === undefined
+            ? `the project ${testInfo.project.name} stands for no browser (service.yaml ui.browsers): the page's engine cannot be checked`
+            : engine !== expected
+              ? `the test ran in ${engine ?? 'an unknown engine'} under the ${testInfo.project.name} project, which is ${expected}: a test cannot change its browser (test.use({ browserName }))`
+              : browserName !== expected
+                ? `the test asked for ${browserName} under the ${testInfo.project.name} project, which is ${expected}: a test cannot change its browser`
+                : undefined;
         const findings: UiFindings = {
           test: testInfo.titlePath.slice(1).join(' › '),
+          browser: engine ?? browserName,
+          project: testInfo.project.name,
+          ...(engineProblem ? { engineProblem } : {}),
           pages: [],
           outbound: [],
           consoleErrors: [],
@@ -328,7 +373,18 @@ export function createUiTest<P = unknown, D extends DataPath = undefined>() {
         findings.screenshots = [];
         info._resolveSnapshotPaths = function (this: unknown, kind: string, ...rest: unknown[]) {
           const paths = resolveSnapshot.call(this, kind, ...rest);
-          if (kind === 'screenshot') findings.screenshots?.push(paths.absoluteSnapshotPath);
+          if (kind === 'screenshot') {
+            findings.screenshots?.push(paths.absoluteSnapshotPath);
+            // Missing here but present in the layout from before browsers were declared: say which move to make.
+            const old = legacyPathOf(paths.absoluteSnapshotPath);
+            if (old && !existsSync(paths.absoluteSnapshotPath) && existsSync(old)) {
+              (findings.legacyBaselines ??= []).push({ missing: paths.absoluteSnapshotPath, found: old });
+              // The failure text itself names the move, not only Playwright's "snapshot doesn't exist". A run that
+              // writes baselines on purpose (VGATE_UPDATE_SNAPSHOTS=1) is not stopped.
+              if (testInfo.config.updateSnapshots === 'none')
+                throw new Error(legacyMessage(paths.absoluteSnapshotPath, old));
+            }
+          }
           return paths;
         };
 
@@ -424,17 +480,22 @@ export function createUiTest<P = unknown, D extends DataPath = undefined>() {
         if (!page.isClosed()) {
           await ui.checkA11y().catch(() => undefined);
           if (config.budgets) {
+            type Vitals = { lcp?: number; cls: number; unsupported?: Array<'lcp' | 'cls'> };
             const vitals = (await page
-              .evaluate(
-                () => (globalThis as unknown as { __vgateVitals?: { lcp?: number; cls: number } }).__vgateVitals,
-              )
-              .catch(() => undefined)) ?? { cls: 0 };
-            findings.vitals = { lcpMs: vitals.lcp === undefined ? undefined : Math.round(vitals.lcp), cls: vitals.cls };
+              .evaluate(() => (globalThis as unknown as { __vgateVitals?: Vitals }).__vgateVitals)
+              // Could not read (the page is gone): nothing was measured, which is not a pass (the gate says so).
+              .catch(() => undefined)) ?? { cls: 0, unsupported: ['lcp', 'cls'] };
+            const unsupported = vitals.unsupported ?? [];
+            findings.vitals = {
+              lcpMs: vitals.lcp === undefined ? undefined : Math.round(vitals.lcp),
+              cls: unsupported.includes('cls') ? undefined : vitals.cls,
+              ...(unsupported.length > 0 ? { unsupported } : {}),
+            };
             if (config.budgets.lcpMs !== undefined && vitals.lcp !== undefined && vitals.lcp > config.budgets.lcpMs)
               findings.budgetBreaches.push(
                 `LCP ${Math.round(vitals.lcp)} ms above the budget ${config.budgets.lcpMs} ms`,
               );
-            if (config.budgets.cls !== undefined && vitals.cls > config.budgets.cls)
+            if (config.budgets.cls !== undefined && !unsupported.includes('cls') && vitals.cls > config.budgets.cls)
               findings.budgetBreaches.push(`CLS ${vitals.cls.toFixed(3)} above the budget ${config.budgets.cls}`);
           }
         }
