@@ -133,7 +133,7 @@ jobs:
 
   # Mobile services gate on real devices: an Android emulator needs KVM (Linux), an iOS simulator needs macOS, so
   # example-mobile is gated in one job per platform (docs/mobile.md "CI"). Each uploads its own reports artifact.
-  # M6's legacy kinds against their real images: WireMock for SOAP, the ISO 8583 simulator in its pinned Node image,
+  # M6's legacy kinds against their real images: WireMock for SOAP, the ISO 8583 and gRPC (M7) simulators in their pinned Node image,
   # IBM MQ and OpenSSH (docs/legacy.md). IBM's developer licence is accepted here by the operator's decision of
   # 2026-12-07 for vgate's own CI; vgate never accepts it for a user.
   legacy-containers:
@@ -151,7 +151,7 @@ jobs:
           VGATE_IBMMQ_ACCEPT_LICENSE: '1'
         run: >-
           pnpm exec tsx --test framework/soap/soap-stub.test.ts framework/sim/sim.test.ts framework/deps/ibmmq.test.ts
-          framework/deps/sftp-docker.test.ts
+          framework/deps/sftp-docker.test.ts framework/grpc/sim-docker.test.ts
 
   # M7's catalog kinds and quality checks against their real images (docs/catalog.md, docs/load.md, docs/dast.md,
   # docs/invariants.md), one group per runner so each stays inside a runner's memory and disk. The Docker tests of
