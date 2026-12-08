@@ -131,11 +131,30 @@ vgate:gate:$[[ inputs.service ]]:
       set +e
       vgate doctor --root "$CI_PROJECT_DIR" --service "$SERVICE" --env "$TEST_ENV" --fix
       status=$?
-      # A UI service drives a real Chromium (docs/frontend.md): doctor --fix installed it; its system libraries come
-      # from the runtime's own Playwright (the job runs as root in the vgate image).
-      if [ $status -eq 0 ] && grep -qE '^ui:' "$CI_PROJECT_DIR/$services_dir/$SERVICE/service.yaml"; then
+      # A UI service drives real browsers (docs/frontend.md), the ones its service.yaml declares in `ui.browsers`
+      # (Chromium when it declares none): doctor --fix installed them; their system libraries come from the runtime's
+      # own Playwright (the job runs as root in the vgate image), and a second doctor checks that they start. Only the
+      # three names vgate knows reach the command: service.yaml comes from the merge request.
+      if grep -qE '^ui:' "$CI_PROJECT_DIR/$services_dir/$SERVICE/service.yaml"; then
         runtime=$(find "${VGATE_HOME:-$HOME/.cache/vgate}" -maxdepth 2 -type d -name runtime | head -1)
-        "$runtime/node_modules/.bin/playwright" install-deps chromium || status=3
+        browsers=$(node -e '
+          const { parse } = require(require("node:path").join(process.argv[1], "node_modules", "yaml"));
+          const ui = parse(require("node:fs").readFileSync(process.argv[2], "utf8"))?.ui ?? {};
+          const known = ["chromium", "firefox", "webkit"];
+          process.stdout.write((Array.isArray(ui.browsers) ? ui.browsers : ["chromium"]).filter((b) => known.includes(b)).join(" "));
+        ' "$runtime" "$CI_PROJECT_DIR/$services_dir/$SERVICE/service.yaml") || browsers=
+        # Only "not ready" (exit 3: a browser that cannot start yet is one) is decided again here; any other status of
+        # the first doctor (a failed verification, a wrong call) stands and is never overwritten by the second.
+        if [ $status -eq 0 ] || [ $status -eq 3 ]; then
+          if [ -n "$runtime" ]; then
+            # Its failure is final only through the doctor that follows: it names what still does not start.
+            "$runtime/node_modules/.bin/playwright" install-deps ${browsers:-chromium} || echo "install-deps failed" >&2
+            vgate doctor --root "$CI_PROJECT_DIR" --service "$SERVICE" --env "$TEST_ENV"
+            status=$?
+          else
+            status=3
+          fi
+        fi
       fi
       started=false
       if [ $status -eq 0 ]; then

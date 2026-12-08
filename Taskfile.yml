@@ -116,8 +116,10 @@ tasks:
         # The registry check reads these: a report left by an earlier run must not stand in for this one.
         rm -f "{{.REPORTS}}/junit/playwright-api.xml" "{{.REPORTS}}/junit/playwright-faults.xml"
         status=0
-        PW_SUITE=api "{{.BIN}}/playwright" test --project api {{.CLI_ARGS}} || status=1
-        PW_SUITE=faults "{{.BIN}}/playwright" test --project faults --no-deps --pass-with-no-tests {{.CLI_ARGS}} || status=1
+        # `api`, or for a UI service one project per browser it declares (chromium, firefox, webkit): the wildcards match
+        # whichever of them the service has (framework/ui/projects.ts).
+        PW_SUITE=api "{{.BIN}}/playwright" test --project 'api*' --project 'chromium*' --project 'firefox*' --project 'webkit*' {{.CLI_ARGS}} || status=1
+        PW_SUITE=faults "{{.BIN}}/playwright" test --project 'faults*' --no-deps --pass-with-no-tests {{.CLI_ARGS}} || status=1
         "{{.BIN}}/tsx" framework/cli/known-failures.ts {{if .CLI_ARGS}}--partial{{end}} || status=1
         exit $status
 

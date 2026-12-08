@@ -14,6 +14,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { loadService, type ServiceConfig } from '../framework/config.ts';
 import { envDown, envUp, type EnvState } from '../framework/env/lifecycle.ts';
 import type { ProjectConfig } from '../framework/project.ts';
+import { mainProjectArgs } from '../framework/ui/projects.ts';
 import type { ChangeSet } from './affected.ts';
 import { git } from './guard.ts';
 import { parseJunit, testcases, type TestSummary } from './junit.ts';
@@ -350,6 +351,11 @@ export interface TestRun {
   out: string;
   /** The RUN_ID the tests ran with: their observed-call feed is <reports>/observed/<runId>-w*.jsonl. */
   runId?: string;
+  /**
+   * Set when the run proved nothing: the projects could not be named, Playwright wrote no JUnit report, or no test
+   * ran. A caller that gets one must fail closed, never read the empty result as a pass.
+   */
+  error?: string;
 }
 
 const escapeRegex = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -383,14 +389,21 @@ export async function runTests(
   const junit = join(scratch.reportsDir, 'junit', 'playwright-api.xml');
   rmSync(junit, { force: true });
   const runId = randomBytes(3).toString('hex');
+  // The service's own projects (`api`, or one per declared browser): never a literal name that may not exist.
+  let projects: string[];
+  try {
+    projects = mainProjectArgs(join(scratch.servicesDir, service));
+  } catch (error) {
+    const message = `the service's test projects cannot be determined: ${(error as Error).message}`;
+    return { cases: [], code: null, timedOut: false, durationMs: 0, out: message, runId, error: message };
+  }
   const ran = await run(
     join(runtime.root, 'node_modules', '.bin', 'playwright'),
     [
       'test',
       '--config',
       join(runtime.root, 'playwright.config.ts'),
-      '--project',
-      'api',
+      ...projects,
       '--pass-with-no-tests',
       ...(options.stopAtFirstFailure ? ['--max-failures', '1'] : []),
       ...(options.only ? filtersFor(options.only) : []),
@@ -413,5 +426,20 @@ export async function runTests(
   const xml = existsSync(junit) ? readFileSync(junit, 'utf8') : undefined;
   const summary = xml === undefined ? undefined : parseJunit(xml);
   const cases = xml === undefined ? [] : testcases(xml);
-  return { summary, cases, code: ran.code, timedOut: ran.timedOut, durationMs: ran.durationMs, out: ran.out, runId };
+  const error =
+    xml === undefined
+      ? `Playwright wrote no JUnit report (projects ${projects.filter((a) => a !== '--project').join(', ')}): ${ran.out.slice(-300)}`
+      : cases.length === 0
+        ? 'no test ran: an empty run proves nothing'
+        : undefined;
+  return {
+    summary,
+    cases,
+    code: ran.code,
+    timedOut: ran.timedOut,
+    durationMs: ran.durationMs,
+    out: ran.out,
+    runId,
+    ...(error ? { error } : {}),
+  };
 }

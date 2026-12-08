@@ -255,7 +255,8 @@ export async function judgeMutant(
   const outcome = async (ran: TestRun, caught: TestFailure[]): Promise<MutantJudgement['result']> => {
     if (ran.timedOut) return { status: 'timeout', detail: `the tests ran past ${Math.round(perMutant / 1000)}s` };
     if (caught.length > 0) return confirm(caught);
-    if (!ran.summary) return { status: 'build-error', detail: `the tests did not run: ${tail(ran.out, 4)}` };
+    if (!ran.summary || ran.error)
+      return { status: 'build-error', detail: `the tests did not run: ${ran.error ?? tail(ran.out, 4)}` };
     return { status: 'survived' };
   };
   const full = async () => {
@@ -447,8 +448,11 @@ export async function mutate(project: ProjectConfig, runtime: Runtime, options: 
 
     // The unmutated code first: a mutant is caught only by a test that passes without it.
     const baseline = await runTests(scratch, runtime, options.service, options.env, { stopAtFirstFailure: false });
-    if (!baseline.summary || baseline.summary.total === 0)
-      return notReady(options.service, `the tests did not run on the unmutated code:\n${tail(baseline.out, 8)}`);
+    if (!baseline.summary || baseline.summary.total === 0 || baseline.error)
+      return notReady(
+        options.service,
+        `the tests did not run on the unmutated code:\n${baseline.error ?? tail(baseline.out, 8)}`,
+      );
     const failingBefore = baseline.summary.failures;
     report.baseline = {
       total: baseline.summary.total,

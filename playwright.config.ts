@@ -2,6 +2,7 @@ import { defineConfig } from '@playwright/test';
 import { join } from 'node:path';
 import { loadService, reportsDir } from './framework/config.ts';
 import { project } from './framework/project.ts';
+import { apiProjects, faultsProjects, snapshotPathTemplate } from './framework/ui/projects.ts';
 
 // The runtime's config, for any project: the tests are the project's (VGATE_PROJECT), the evidence goes to the
 // project's reports directory, and everything else (global setup, retries, reporters) is the judge's.
@@ -32,15 +33,23 @@ export default defineConfig({
     // no animation or caret.
     toHaveScreenshot: { animations: 'disabled', caret: 'hide', scale: 'css', maxDiffPixels: 0, threshold: 0 },
   },
-  // Baselines live next to the tests, one set per platform: fonts render differently on macOS and Linux.
-  snapshotPathTemplate: '{testDir}/__screenshots__/{platform}/{testFilePath}/{arg}{ext}',
+  // Baselines live next to the tests, one set per platform (fonts render differently on macOS and Linux) and, for a UI
+  // service, one per browser (docs/frontend.md).
+  snapshotPathTemplate: snapshotPathTemplate(),
   // A missing or different baseline fails; only an explicit `VGATE_UPDATE_SNAPSHOTS=1` run writes new ones, and the
   // guard sends a changed baseline to a human.
   updateSnapshots: process.env.VGATE_UPDATE_SNAPSHOTS === '1' ? 'all' : 'none',
   reporter: [
     ['list'],
     ['html', { outputFolder: join(reportsDir, 'html', suite), open: 'never' }],
-    ['junit', { outputFile: join(reportsDir, 'junit', `playwright-${suite}.xml`) }],
+    [
+      'junit',
+      {
+        outputFile: join(reportsDir, 'junit', `playwright-${suite}.xml`),
+        // A UI service's test runs once per browser: its name says where (`[webkit] [UI-SIGNIN-200] ...`).
+        includeProjectInTestName: svc?.ui !== undefined,
+      },
+    ],
     [
       'allure-playwright',
       {
@@ -57,10 +66,12 @@ export default defineConfig({
   projects: journey
     ? [{ name: 'journey' }]
     : [
-        { name: 'api', testIgnore: '**/faults/**' },
+        // `api`, or for a UI service one project per browser it declares (framework/ui/projects.ts).
+        ...apiProjects(svc?.ui),
         // Dependency faults pause shared containers, so they must never run beside other tests. A plain
-        // `playwright test` orders them after `api` (and skips them when `api` fails); `task test` runs them as a
-        // separate invocation with --no-deps, so a failing api suite never hides a fault result.
-        { name: 'faults', testMatch: '**/faults/**/*.spec.ts', dependencies: ['api'], fullyParallel: false },
+        // `playwright test` orders them after the main suite (and skips them when it fails); `task test` runs them as
+        // a separate invocation with --no-deps, so a failing api suite never hides a fault result. A UI service has
+        // one per declared browser (faults-<browser>).
+        ...faultsProjects(svc?.ui),
       ],
 });

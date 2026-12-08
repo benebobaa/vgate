@@ -41,9 +41,9 @@ jobs:
       fail-fast: false
       matrix:
         # example needs nothing; example-orders, example-payments, example-ledger and example-migrations start sealed
-        # environments in Docker; example-web drives a real browser (doctor --fix installs Chromium); example-remit
-        # (M6, docs/legacy.md) starts IBM MQ, whose developer licence its service.yaml accepts (operator decision,
-        # 2026-12-07, for vgate's own reference only).
+        # environments in Docker; example-web drives Chromium, Firefox and WebKit (doctor --fix installs them, a step
+        # below installs their libraries); example-remit (M6, docs/legacy.md) starts IBM MQ, whose developer licence
+        # its service.yaml accepts (operator decision, 2026-12-07, for vgate's own reference only).
         service:
           [example, example-orders, example-payments, example-ledger, example-migrations, example-web, example-remit]
     steps:
@@ -54,9 +54,34 @@ jobs:
       - run: corepack enable pnpm && pnpm install --frozen-lockfile
       - name: uv (Schemathesis runs through uvx)
         run: pipx install uv
+      # example-web's three browsers need their system libraries before doctor can start them (docs/frontend.md); the
+      # libraries come through the checkout's own Playwright, the version vgate pins.
+      - name: Browser system libraries (example-web)
+        if: matrix.service == 'example-web'
+        run: sudo ./node_modules/.bin/playwright install-deps chromium firefox webkit
       - run: pnpm vgate doctor --service ${{ matrix.service }} --fix
       - run: pnpm vgate up --service ${{ matrix.service }}
       - run: pnpm vgate gate --service ${{ matrix.service }}
+      # example-web only, and only after a failed gate: Playwright writes no screenshot for a baseline that does not
+      # exist (it fails first), so the Linux baselines of a browser never committed cannot be read from the failed run.
+      # This run writes them (VGATE_UPDATE_SNAPSHOTS=1; the gate already failed and this run is never judged), and the
+      # next step uploads them, to be reviewed and committed from the first CI run (docs/frontend.md). The run writes
+      # into reports/ (Playwright takes the directory from the project, not from the environment), so the gate's own
+      # evidence is set aside first and put back after: the reports artifact stays the failed gate's.
+      - name: Write the Linux baselines for review (after a failed gate)
+        if: failure() && matrix.service == 'example-web'
+        run: |
+          cp -R reports "$RUNNER_TEMP/gate-reports"
+          VGATE_UPDATE_SNAPSHOTS=1 SERVICE=example-web pnpm task test -- --grep UI-VISUAL || true
+          rm -rf reports
+          mv "$RUNNER_TEMP/gate-reports" reports
+      - if: failure() && matrix.service == 'example-web'
+        uses: actions/upload-artifact@v7
+        with:
+          name: example-web-linux-baselines
+          path: services/example-web/tests/__screenshots__/linux/
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Verdict
         if: always()
         run: |

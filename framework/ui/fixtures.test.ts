@@ -183,7 +183,7 @@ test('screenshot-recorded', async ({ page, ui }) => {
     const run = await new Promise<{ stdout: string; stderr: string }>((done, failed) => {
       const child = spawn(
         join(runtime, 'node_modules', '.bin', 'playwright'),
-        ['test', '--config', join(runtime, 'playwright.config.ts'), '--project', 'api', '--reporter', 'json'],
+        ['test', '--config', join(runtime, 'playwright.config.ts'), '--project', 'chromium', '--reporter', 'json'],
         {
           cwd: runtime,
           env: {
@@ -296,6 +296,6 @@ test('screenshot-recorded', async ({ page, ui }) => {
     failsWith('screenshot-recorded', /home\.png/);
     const shots = findings.find((f) => f.test.endsWith('screenshot-recorded'))?.screenshots ?? [];
     assert.equal(shots.length, 1);
-    assert.match(shots[0], /__screenshots__\/[a-z0-9]+\/page\.spec\.ts\/home\.png$/);
+    assert.match(shots[0], /__screenshots__\/[a-z0-9]+\/chromium\/page\.spec\.ts\/home\.png$/);
   });
 });

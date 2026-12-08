@@ -13,7 +13,7 @@ import { parse } from 'yaml';
 import { OpenApiContract, type DocumentedPair } from '../framework/http/openapi.ts';
 import { readProject } from '../framework/project.ts';
 import { budgetsLoosened } from '../framework/resources/budgets.ts';
-import { impactLoosening, parseUi } from '../framework/ui/config.ts';
+import { BROWSERS, impactLoosening, parseUi } from '../framework/ui/config.ts';
 import {
   GUARDRAILS_FILE,
   RATCHET_FILE,
@@ -784,6 +784,18 @@ function markers(source: string): Record<'fail' | 'fixme' | 'skip', number> {
   return counts;
 }
 
+/**
+ * Settings that pick or change the engine a test runs in: `browserName`, `defaultBrowserType`, `channel`,
+ * `launchOptions`, `connectOptions` set as a property (`browserName: 'chromium'`) or assigned. Reading the fixture
+ * (`async ({ browserName }) =>`) is not setting it.
+ */
+const ENGINE_SETTING =
+  /\b(?:browserName|defaultBrowserType|channel|launchOptions|connectOptions)\b\s*:|\.(?:browserName|defaultBrowserType|channel|launchOptions|connectOptions)\s*=[^=]/g;
+
+function engineSettings(source: string): number {
+  return (code(source).match(ENGINE_SETTING) ?? []).length;
+}
+
 const SCENARIO_ID = /\[([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)\]/g;
 
 /**
@@ -840,6 +852,10 @@ export function testsRule(base: Map<string, string>, head: Map<string, string>):
     for (const kind of ['fail', 'fixme', 'skip'] as const) {
       if (now[kind] > was[kind]) find(file, `.${kind}( ${was[kind]} -> ${now[kind]}`);
     }
+    // The engine is the service.yaml's `ui.browsers`, not a test's: a test or fixture that now sets it can run one
+    // browser's tests in another and pass for it.
+    if (engineSettings(source) > engineSettings(base.get(file) ?? ''))
+      find(file, 'a test or support file now sets the browser engine (browserName, channel, launchOptions, ...)');
     // A screenshot that tolerates a difference, masks or clips part of the page, or no longer covers the full page.
     const optionsBefore = visualOptions(base.get(file) ?? '');
     const optionsAfter = visualOptions(source);
@@ -914,7 +930,10 @@ export function machineryRule(changed: string[], servicesDir?: string): RuleOutc
 // ---------------------------------------------------------------------------------------------------------------
 // UI services (framework/ui): visual baselines and the browser rules are expectations
 
-/** Committed screenshots of a service: `<tests>/__screenshots__/<platform>/<spec>/<name>.png` (playwright.config.ts). */
+/**
+ * Committed screenshots of a service: `<tests>/__screenshots__/<platform>/<browser>/<spec>/<name>.png`
+ * (playwright.config.ts): every browser's, so a firefox or webkit baseline is an expectation like a chromium one.
+ */
 export const isBaseline = (path: string) => /\/__screenshots__\/.+\.png$/.test(path);
 
 /**
@@ -924,14 +943,35 @@ export const isBaseline = (path: string) => /\/__screenshots__\/.+\.png$/.test(p
 export function visualRule(base: ReadonlyMap<string, string>, head: ReadonlyMap<string, string>): RuleOutcome {
   const result = outcome();
   for (const [file, blob] of base) {
-    if (!head.has(file))
-      result.findings.push({ rule: 'visual-changed', file, detail: 'a visual baseline was deleted' });
-    else if (head.get(file) !== blob)
+    if (!head.has(file)) {
+      // A baseline of the layout from before browsers were declared, moved into <platform>/chromium/: say whether the
+      // image came through the move unchanged. The move itself still needs a human (a deletion is an expectation
+      // change); what a human must look at is an image that changed on the way.
+      const moved = movedTo(file);
+      const there = moved === undefined ? undefined : head.get(moved);
+      if (moved !== undefined && there !== undefined)
+        result.findings.push({
+          rule: 'visual-changed',
+          file,
+          detail:
+            there === blob
+              ? `a visual baseline was deleted: moved unchanged to ${moved} (the move into the per-browser layout needs a human)`
+              : `a visual baseline CHANGED while it was moved to ${moved}: the image there is not the one that was moved, check the image diff`,
+        });
+      else result.findings.push({ rule: 'visual-changed', file, detail: 'a visual baseline was deleted' });
+    } else if (head.get(file) !== blob)
       result.findings.push({ rule: 'visual-changed', file, detail: 'a visual baseline changed: check the image diff' });
   }
   for (const file of head.keys())
     if (!base.has(file)) result.info.push({ rule: 'visual-changed', file, detail: 'a new visual baseline' });
   return result;
+}
+
+/** Where the per-browser layout keeps a baseline of the old layout: `<...>/__screenshots__/<platform>/<rest>`. */
+function movedTo(file: string): string | undefined {
+  const hit = /^(.*\/__screenshots__\/[^/]+\/)(.+)$/.exec(file);
+  if (!hit || (BROWSERS as readonly string[]).includes(hit[2].split('/')[0])) return undefined;
+  return `${hit[1]}chromium/${hit[2]}`;
 }
 
 /** The browser rules of `ui:` loosened: a lower accessibility bar, disabled axe rules, more origins, laxer budgets. */
@@ -960,6 +1000,8 @@ export function uiConfigRule(file: string, base: string | undefined, head: strin
     find(`ui.allowedOrigins now lets the page reach ${origin}`);
   for (const name of Object.keys(before.viewports).filter((v) => !(v in after.viewports)))
     find(`ui.viewports: ${name} is no longer checked`);
+  for (const browser of before.browsers.filter((b) => !after.browsers.includes(b)))
+    find(`ui.browsers: ${browser} is no longer checked`);
   for (const key of ['lcpMs', 'cls'] as const) {
     const was = before.budgets?.[key];
     if (was === undefined) continue;

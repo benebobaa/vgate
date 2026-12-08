@@ -37,6 +37,7 @@ import { mobileCoverageStep, mobileKit, mobilePreflight, mobileTestStep, type Mo
 import { runStreamed, type Streamed } from './stack.ts';
 import { envOutbound, type Outbound } from '../framework/env/lifecycle.ts';
 import type { UiFindings } from '../framework/ui/fixtures.ts';
+import { browserOfProject } from '../framework/ui/projects.ts';
 import { writeSignedOrPlainJson } from '../packages/verification/index.ts';
 
 export const STEPS = ['selftest', 'typecheck', 'lint', 'test', 'contract', 'coverage'] as const;
@@ -140,18 +141,85 @@ export interface UiFacts {
    * that ran before the gate in the same CI job): such a run compared nothing visual, so it never passes.
    */
   baselinesWritten?: string[];
+  /** The browsers the service declares and what each one ran: tests, and the pages (paths) its tests visited. */
+  browsers?: Record<string, { tests: number; pages: string[] }>;
+  /**
+   * What stops the run from passing although every test did: a declared browser no test reported from (nothing was
+   * verified in it), a page some browsers visited and others did not, a budget no browser could measure.
+   */
+  browserGaps?: string[];
 }
 
-/** Sums the browser findings this run's tests wrote (<reports>/ui/*.jsonl, framework/ui/fixtures.ts). */
-export function uiFacts(findings: UiFindings[]): UiFacts {
-  return {
+/** What a UI service declares, as far as the browser facts need it (`ui:` of its service.yaml). */
+export interface UiDeclared {
+  browsers: readonly string[];
+  budgets?: { lcpMs?: number; cls?: number };
+}
+
+/**
+ * Sums the browser findings this run's tests wrote (<reports>/ui/*.jsonl, framework/ui/fixtures.ts). With the service's
+ * declaration it also judges the browsers: each one must have reported, every page must have been visited in all of
+ * them, and each budget must have been measured by some browser (`browserGaps`, which fail the run).
+ */
+export function uiFacts(findings: UiFindings[], declared?: UiDeclared): UiFacts {
+  const browserOf = (f: UiFindings) => f.browser ?? 'chromium';
+  const ran = [...new Set(findings.map(browserOf))];
+  // Which browser a finding came from is said only when there is a choice, so a one-browser summary reads as before.
+  const several = (declared?.browsers.length ?? 0) > 1 || ran.length > 1;
+  const at = (text: string, f: UiFindings) => (several ? `${text} [${browserOf(f)}]` : text);
+  const pathsOf = (f: UiFindings) => f.pages.map((url) => new URL(url).pathname);
+  const facts: UiFacts = {
     tests: findings.length,
-    pages: new Set(findings.flatMap((f) => f.pages.map((url) => new URL(url).pathname))).size,
-    outbound: [...new Set(findings.flatMap((f) => f.outbound.map((o) => new URL(o.url).host)))],
+    pages: new Set(findings.flatMap(pathsOf)).size,
+    outbound: [...new Set(findings.flatMap((f) => f.outbound.map((o) => at(new URL(o.url).host, f))))],
     consoleErrors: findings.reduce((sum, f) => sum + f.consoleErrors.length + f.pageErrors.length, 0),
-    a11y: [...new Set(findings.flatMap((f) => f.a11y.map((a) => `${a.id} (${a.impact})`)))],
-    budgetBreaches: [...new Set(findings.flatMap((f) => f.budgetBreaches))],
+    a11y: [...new Set(findings.flatMap((f) => f.a11y.map((a) => at(`${a.id} (${a.impact})`, f))))],
+    budgetBreaches: [...new Set(findings.flatMap((f) => f.budgetBreaches.map((b) => at(b, f))))],
   };
+  if (!declared) return facts;
+
+  facts.browsers = Object.fromEntries(
+    [...new Set([...declared.browsers, ...ran])].map((browser) => {
+      const own = findings.filter((f) => browserOf(f) === browser);
+      return [browser, { tests: own.length, pages: [...new Set(own.flatMap(pathsOf))].sort() }];
+    }),
+  );
+  const gaps: string[] = [];
+  const reported = declared.browsers.filter((browser) => ran.includes(browser));
+  for (const browser of declared.browsers.filter((b) => !ran.includes(b)))
+    gaps.push(`no test ran in ${browser}: nothing was verified there`);
+  for (const browser of ran.filter((b) => !declared.browsers.includes(b)))
+    gaps.push(`tests ran in ${browser}, which service.yaml does not declare`);
+  // A finding whose engine is not the one its project stands for ran in a browser it was not declared for.
+  for (const f of findings) {
+    const expected = f.project === undefined ? undefined : browserOfProject(f.project);
+    if (f.project !== undefined && expected !== browserOf(f))
+      gaps.push(`${f.test} ran in ${browserOf(f)} under the ${f.project} project`);
+  }
+  // Every UI test must have run in every declared browser (a skipped test writes no finding): the tests of the
+  // browsers that reported, by title without the browser, are compared. Generated ids in URLs never matter here.
+  const testsOf = (browser: string) => new Set(findings.filter((f) => browserOf(f) === browser).map((f) => f.test));
+  const allTests = [...new Set(reported.flatMap((b) => [...testsOf(b)]))].sort();
+  for (const test of allTests) {
+    const without = reported.filter((b) => !testsOf(b).has(test));
+    if (without.length > 0) gaps.push(`${test} did not run in ${without.join(', ')}`);
+  }
+  const measured = (metric: 'lcp' | 'cls') =>
+    findings.some((f) =>
+      metric === 'lcp'
+        ? f.vitals?.lcpMs !== undefined
+        : f.vitals?.cls !== undefined && !f.vitals.unsupported?.includes('cls'),
+    );
+  for (const [key, metric] of [
+    ['lcpMs', 'lcp'],
+    ['cls', 'cls'],
+  ] as const)
+    if (declared.budgets?.[key] !== undefined && !measured(metric))
+      gaps.push(
+        `ui.budgets.${key} was measured by no browser (${declared.browsers.join(', ')}): a budget nobody measured judges nothing`,
+      );
+  if (gaps.length > 0) facts.browserGaps = gaps;
+  return facts;
 }
 
 /** Content hashes of a service's committed visual baselines, every platform (path relative to the service). */
@@ -175,19 +243,21 @@ export function baselinesChanged(before: Map<string, string>, after: Map<string,
   return [...paths].filter((path) => before.get(path) !== after.get(path)).sort();
 }
 
-function readUi(reports: string, since: number): UiFacts | undefined {
+function readUi(reports: string, since: number, declared?: UiDeclared): UiFacts | undefined {
   const dir = join(reports, 'ui');
-  if (!existsSync(dir)) return undefined;
-  const findings = readdirSync(dir)
-    .map((name) => join(dir, name))
-    .filter((file) => file.endsWith('.jsonl') && fresh(file, since))
-    .flatMap((file) =>
-      readFileSync(file, 'utf8')
-        .split('\n')
-        .filter(Boolean)
-        .map((line) => JSON.parse(line) as UiFindings),
-    );
-  return findings.length === 0 ? undefined : uiFacts(findings);
+  const findings = existsSync(dir)
+    ? readdirSync(dir)
+        .map((name) => join(dir, name))
+        .filter((file) => file.endsWith('.jsonl') && fresh(file, since))
+        .flatMap((file) =>
+          readFileSync(file, 'utf8')
+            .split('\n')
+            .filter(Boolean)
+            .map((line) => JSON.parse(line) as UiFindings),
+        )
+    : [];
+  // A UI service that reported nothing verified nothing in any of its browsers: that is a fact, not an absence.
+  return findings.length === 0 && !declared ? undefined : uiFacts(findings, declared);
 }
 
 export interface EnvironmentFacts {
@@ -452,12 +522,14 @@ export function summarise(verdict: Verdict): string {
   if (verdict.ui) {
     const ui = verdict.ui;
     const written = ui.baselinesWritten ?? [];
+    const browserNames = Object.keys(ui.browsers ?? {});
     const problems = [
       ...(written.length > 0
         ? [
             `the run wrote ${written.length} visual baseline${written.length === 1 ? '' : 's'} instead of comparing them`,
           ]
         : []),
+      ...(ui.browserGaps ?? []),
       ...(ui.outbound.length > 0 ? [`the page tried to reach ${ui.outbound.join(', ')}`] : []),
       ...(ui.a11y.length > 0 ? [`accessibility: ${ui.a11y.join(', ')}`] : []),
       ...(ui.consoleErrors > 0 ? [`${ui.consoleErrors} console errors`] : []),
@@ -466,7 +538,7 @@ export function summarise(verdict: Verdict): string {
     parts.push(
       problems.length > 0
         ? `browser: ${problems.join(', ')}`
-        : `browser: ${ui.pages} page${ui.pages === 1 ? '' : 's'}, accessible, no outbound call`,
+        : `browser${browserNames.length > 1 ? ` (${browserNames.join(', ')})` : ''}: ${ui.pages} page${ui.pages === 1 ? '' : 's'}, accessible, no outbound call`,
     );
   }
   if (verdict.mobile) {
@@ -540,6 +612,7 @@ export function render(verdict: Verdict): string[] {
     );
   }
   for (const path of verdict.ui?.baselinesWritten ?? []) lines.push(`BASELINE WRITTEN  ${path}`);
+  for (const gap of verdict.ui?.browserGaps ?? []) lines.push(`BROWSER  ${gap}`);
   const mobile = verdict.mobile;
   if (mobile) {
     for (const d of mobile.devices.filter((d) => !d.ran))
@@ -696,13 +769,20 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
   const buildFile = join(reports, 'stack', `${service}.build`);
   const failed = results.filter((result) => result.status === 'fail').map((result) => result.name);
   const baselinesWritten = baselinesBefore ? baselinesChanged(baselinesBefore, baselineHashes(svc.dir)) : [];
-  let ui = svc.ui && steps.includes('test') ? readUi(reports, started) : undefined;
+  let ui =
+    svc.ui && steps.includes('test')
+      ? readUi(reports, started, { browsers: svc.ui.browsers, budgets: svc.ui.budgets })
+      : undefined;
   if (baselinesWritten.length > 0)
     ui = {
       ...(ui ?? uiFacts([])),
       baselinesWritten: baselinesWritten.map((path) => relative(root, join(svc.dir, path))),
     };
-  const pass = failed.length === 0 && escaped.length === 0 && baselinesWritten.length === 0;
+  const pass =
+    failed.length === 0 &&
+    escaped.length === 0 &&
+    baselinesWritten.length === 0 &&
+    (ui?.browserGaps ?? []).length === 0;
   const verdict: Verdict = {
     schema: 'vgate.verdict/1',
     service,
@@ -736,7 +816,8 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
 
   const next = failed.length === 0 ? [] : [`${CLI} gate --service ${service} --steps ${failed.join(',')}`];
   // The summary names the hosts; the fix is in the app's configuration, after which the gate runs again.
-  if (escaped.length > 0 && next.length === 0) next.push(`${CLI} gate --service ${service}`);
+  if ((escaped.length > 0 || (ui?.browserGaps ?? []).length > 0) && next.length === 0)
+    next.push(`${CLI} gate --service ${service}`);
   if (baselinesWritten.length > 0)
     next.push(
       `review the written baselines (git diff), commit them if they are right, and run ${CLI} gate --service ${service} without VGATE_UPDATE_SNAPSHOTS`,

@@ -5,6 +5,8 @@
  *   EXAMPLE_WEB_PORT=8094 EXAMPLE_WEB_API=http://localhost:8093 tsx services/example-web/server.ts
  *
  * EXAMPLE_WEB_CALL_HOME=1 plants a call to a third party in the page, to prove the sealed browser blocks it.
+ * EXAMPLE_WEB_CALL_HOME=chromium|firefox|webkit plants it for that engine only (decided by the page's user agent),
+ * to prove each browser is judged on its own: the other two pass.
  */
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -66,11 +68,15 @@ const server = createServer((req, res) => {
   const content = file(path);
   if (!content) return done(404, 'not found');
   let out = content;
-  if (path === '/index.html' && process.env.EXAMPLE_WEB_CALL_HOME === '1') {
+  const callHome = process.env.EXAMPLE_WEB_CALL_HOME;
+  if (path === '/index.html' && callHome) {
+    const only = ['chromium', 'firefox', 'webkit'].includes(callHome) ? callHome : undefined;
+    const engine = `/Firefox\\//.test(navigator.userAgent) ? 'firefox' : /Chrome\\//.test(navigator.userAgent) ? 'chromium' : 'webkit'`;
+    const call = `fetch('https://example.com/beacon').catch(() => {});`;
     out = Buffer.from(
       content
         .toString('utf8')
-        .replace('<!--CALL_HOME-->', `<script>fetch('https://example.com/beacon').catch(() => {});</script>`),
+        .replace('<!--CALL_HOME-->', `<script>${only ? `if ((${engine}) === '${only}') ` : ''}${call}</script>`),
     );
   }
   res.writeHead(200, { 'Content-Type': TYPES[extname(path)] ?? 'application/octet-stream' });
