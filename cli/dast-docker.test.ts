@@ -147,7 +147,7 @@ function tinyProject(vulnerable: boolean, dastYaml?: string): ProjectConfig {
   return readProject(root);
 }
 
-async function scan(vulnerable: boolean, options: { maxMs?: number } = {}) {
+async function scan(vulnerable: boolean, options: { maxMs?: number; minScanMs?: number } = {}) {
   const project = tinyProject(vulnerable);
   process.env.RUN_ID = PREFIX.replace(/[^a-z0-9]/gi, '').slice(0, 8);
   const started = Date.now();
@@ -157,7 +157,7 @@ async function scan(vulnerable: boolean, options: { maxMs?: number } = {}) {
       env: 'local',
       live: true,
       namePrefix: PREFIX,
-      seams: { maxMs: options.maxMs },
+      seams: { maxMs: options.maxMs, minScanMs: options.minScanMs },
     });
     const report = JSON.parse(readFileSync(join(project.reportsDir, 'dast.json'), 'utf8')) as CheckReport<DastDetails>;
     if (process.env.VGATE_DAST_TEST_KEEP)
@@ -214,7 +214,9 @@ describe('vgate dast with real ZAP', { skip: !RUN_DOCKER && 'set VGATE_DOCKER_TE
   );
 
   it('a scan cut by the time limit is inconclusive', { timeout: 10 * 60_000 }, async () => {
-    const { result, report } = await scan(false, { maxMs: 25_000 });
+    // 5 s cannot hold a scan (ZAP alone takes longer to start), so the first scan is always cut; minScanMs below it makes
+    // that scan start rather than be skipped. A 25 s limit was not enough: on a fast runner both scans finished in 24 s.
+    const { result, report } = await scan(false, { maxMs: 5_000, minScanMs: 1_000 });
     assert.equal(report.verdict, 'inconclusive', result.summary);
     assert.equal(result.exitCode, 1);
     // The scan was running when the limit came (not skipped for lack of time): the reason says it was stopped.
