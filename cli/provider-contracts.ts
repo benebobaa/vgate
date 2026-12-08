@@ -29,7 +29,7 @@ export const CONTAINER_CONTRACT_OPTIONS: Readonly<Record<string, readonly string
 };
 
 /** Container-side catalog path options that are explicitly not provider contracts. */
-export const NON_CONTRACT_PATH_OPTIONS: ReadonlySet<string> = new Set(['seed', 'init', 'realmFile']);
+export const NON_CONTRACT_PATH_OPTIONS: ReadonlySet<string> = new Set(['seed', 'init', 'realmFile', 'ldif']);
 
 export interface Iso8583StubSpecRef {
   env: string;

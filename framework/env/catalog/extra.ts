@@ -19,6 +19,13 @@ import { rabbitmq } from './rabbitmq.ts';
 import { s3 } from './s3.ts';
 import { sftp } from './sftp.ts';
 import type { DependencyKind } from './types.ts';
+// M7 catalog breadth (docs/catalog.md).
+import { ldap } from './ldap.ts';
+import { memcached } from './memcached.ts';
+import { nats } from './nats.ts';
+import { openbao } from './openbao.ts';
+import { valkey } from './valkey.ts';
+import { vault } from './vault.ts';
 
 export const CATALOG_EXTRA: DependencyKind[] = [
   mysql,
@@ -39,4 +46,10 @@ export const CATALOG_EXTRA: DependencyKind[] = [
   pubsub,
   elasticsearch,
   opensearch,
+  valkey,
+  memcached,
+  nats,
+  ldap,
+  vault,
+  openbao,
 ];

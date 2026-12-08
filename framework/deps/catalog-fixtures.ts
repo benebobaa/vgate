@@ -13,9 +13,19 @@
  *   pulsar    the pulsar dependency                         (framework/deps/pulsar.ts)
  *   pubsub    the pubsub dependency                         (framework/deps/pubsub.ts)
  *   search    the elasticsearch or opensearch dependency    (framework/deps/search.ts)
+ *   streams   the redis or valkey dependency's streams      (framework/deps/streams.ts)
+ *   memcached the memcached dependency                      (framework/deps/memcached.ts)
+ *   nats      the nats dependency (core NATS & JetStream)   (framework/deps/nats.ts)
+ *   directory the ldap dependency                           (framework/deps/ldap.ts)
+ *   secrets   the vault or openbao dependency (KV v2)       (framework/deps/vault.ts)
+ *
+ * `cache` is createDepsTest's fixture, overridden here so that it also accepts a `valkey` dependency: it connects to the
+ * sole `redis` OR `valkey` dependency (a service whose cache is Valkey builds its `test` from createCatalogTest, not
+ * createDepsTest, which only knows `redis`). `streams` accepts the same two kinds.
  *
  * Each is created on first use, once per worker, and fails with what the environment lacks when it has no such
- * dependency (or several). In a non-disposable environment every operation that changes a dependency is refused
+ * dependency (or several). Spies (`streams.spy`, `nats.spy`) live until `spy.stop()` or until the worker ends, when
+ * the fixture closes the client and with it every spy: call `stop()` on one a long test no longer needs. In a non-disposable environment every operation that changes a dependency is refused
  * unless `allowWrites` lists `<dependency>:<operation>`, and a MySQL session is read-only (docs/after-deploy.md).
  */
 import { AmqpBroker } from './amqp.ts';
@@ -32,6 +42,13 @@ import { S3Store } from './s3.ts';
 import { SearchIndex } from './search.ts';
 import { SqsQueues } from './sqs.ts';
 import type { DataPath } from '../http/client.ts';
+// M7 catalog breadth: key-value, streams, NATS, directory, secrets.
+import { Directory } from './ldap.ts';
+import { Memcached } from './memcached.ts';
+import { Nats } from './nats.ts';
+import { RedisCache } from './redis.ts';
+import { RedisStreams } from './streams.ts';
+import { Secrets } from './vault.ts';
 
 export interface CatalogWorkerFixtures {
   inbox: Inbox;
@@ -45,6 +62,12 @@ export interface CatalogWorkerFixtures {
   pulsar: PulsarTopics;
   pubsub: PubSub;
   search: SearchIndex;
+  // M7 catalog breadth: key-value, streams, NATS, directory, secrets.
+  streams: RedisStreams;
+  memcached: Memcached;
+  nats: Nats;
+  directory: Directory;
+  secrets: Secrets;
 }
 
 // The environment's dependencies, with the catalog's kinds among them (parsed by deps/config.ts).
@@ -156,5 +179,76 @@ export function createCatalogTest<P, D extends DataPath = undefined>() {
       },
       { scope: 'worker' },
     ],
+    // M7 catalog breadth: key-value, streams, NATS, directory, secrets.
+    cache: [
+      async ({ svc }, use) => {
+        const [, dep] = soleRedisLike(svc.env.dependencies ?? {}, 'cache', svc.env.name);
+        const cache = await RedisCache.connect(dep.url);
+        await use(cache);
+        await cache.close();
+      },
+      { scope: 'worker' },
+    ],
+    streams: [
+      async ({ svc }, use) => {
+        const [name, dep] = soleRedisLike(svc.env.dependencies ?? {}, 'streams', svc.env.name);
+        const streams = await RedisStreams.connect(dep.url, guardDependency(svc.env, name));
+        await use(streams);
+        await streams.close();
+      },
+      { scope: 'worker' },
+    ],
+    memcached: [
+      async ({ svc }, use) => {
+        const [name, dep] = soleEntryOf((svc.env.dependencies ?? {}) as Deps, ['memcached'], 'memcached', svc.env.name);
+        const client = await Memcached.connect(dep.url, guardDependency(svc.env, name));
+        await use(client);
+        await client.close();
+      },
+      { scope: 'worker' },
+    ],
+    nats: [
+      async ({ svc }, use) => {
+        const [name, dep] = soleEntryOf((svc.env.dependencies ?? {}) as Deps, ['nats'], 'nats', svc.env.name);
+        const client = await Nats.connect(dep.url, {
+          streams: dep.streams,
+          guard: guardDependency(svc.env, name),
+        });
+        await use(client);
+        await client.close();
+      },
+      { scope: 'worker' },
+    ],
+    directory: [
+      async ({ svc }, use) => {
+        const [name, dep] = soleEntryOf((svc.env.dependencies ?? {}) as Deps, ['ldap'], 'directory', svc.env.name);
+        const dir = await Directory.connect(dep, guardDependency(svc.env, name));
+        await use(dir);
+        await dir.close();
+      },
+      { scope: 'worker' },
+    ],
+    secrets: [
+      async ({ svc }, use) => {
+        const [name, dep] = soleEntryOf(
+          (svc.env.dependencies ?? {}) as Deps,
+          ['vault', 'openbao'],
+          'secrets',
+          svc.env.name,
+        );
+        await use(new Secrets(dep, guardDependency(svc.env, name)));
+      },
+      { scope: 'worker' },
+    ],
   });
+}
+
+function soleRedisLike(deps: Deps, fixture: string, environment: string): [string, { kind: string; url: string }] {
+  const found = Object.entries(deps).filter(([, dep]) => dep.kind === 'redis' || dep.kind === 'valkey');
+  if (found.length !== 1)
+    throw new Error(
+      `The ${fixture} fixture needs exactly one redis or valkey dependency in environment ${environment} ` +
+        `(found ${found.length}${found.length ? `: ${found.map(([name]) => name).join(', ')}` : ''})`,
+    );
+  return [found[0][0], found[0][1] as { kind: string; url: string }];
 }
