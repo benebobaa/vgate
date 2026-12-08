@@ -30,6 +30,7 @@ import {
 } from '../packages/schema/criteria.ts';
 import { treeState, type TreeState } from './commit.ts';
 import { stackUp } from './doctor.ts';
+import { clearInvariantsJunit, gateInvariants } from './invariants.ts';
 import { mergeSummaries, parseJunit, testcaseNames, type TestSummary } from './junit.ts';
 import { CLI, EXIT, UsageError, tail, type Result } from './output.ts';
 import { prepare, stepEnv, withoutJudgeSecrets, type Runtime } from './runtime.ts';
@@ -47,7 +48,9 @@ const NEEDS_STACK: readonly Step[] = ['test', 'contract'];
 
 /** The verdict, in the project's reports directory (vgate.yaml's reportsDir; `reports` by default). */
 export const VERDICT_FILE = 'reports/verdict.json';
-const JUNIT_FILES = ['junit/playwright-api.xml', 'junit/playwright-faults.xml'];
+/** The invariants' JUnit (cli/invariants.ts gateInvariants) is a test report like the others: its cases are tests. */
+const INVARIANTS_JUNIT_FILE = 'junit/invariants.xml';
+const JUNIT_FILES = ['junit/playwright-api.xml', 'junit/playwright-faults.xml', INVARIANTS_JUNIT_FILE];
 
 export interface StepResult {
   name: Step;
@@ -259,12 +262,14 @@ function readTests(
           .map((name) => `junit/${name}`)
       : []
     : JUNIT_FILES;
+  // The invariants of a mobile service's backend are judged as tests too; their file is this run's or absent.
+  if (mobile) names.push(INVARIANTS_JUNIT_FILE);
   // A mobile run deletes every maestro-*.xml before its first flow (framework/mobile/run.ts), so each one there is
   // this run's. Its age is not checked: Linux stamps files with a coarse clock that can trail Date.now() by a few
   // milliseconds, and the first flow's report would be dropped.
   const files = names
     .map((file) => join(reports, file))
-    .filter((file) => (mobile ? existsSync(file) : fresh(file, since)));
+    .filter((file) => (mobile && !file.endsWith(INVARIANTS_JUNIT_FILE) ? existsSync(file) : fresh(file, since)));
   if (files.length === 0) return { files };
   return {
     tests: mergeSummaries(files.map((file) => parseJunit(readFileSync(file, 'utf8')))),
@@ -604,6 +609,8 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
   const logDir = join(reports, 'gate');
   mkdirSync(logDir, { recursive: true });
   clearTestResults(reports, steps);
+  // The invariants of an earlier run must never stand in for this one's.
+  if (steps.includes('test')) clearInvariantsJunit(reports);
 
   // A run must compare the committed baselines, never write them: Playwright writes them when VGATE_UPDATE_SNAPSHOTS=1
   // reaches it, and in CI anything that ran earlier in the job (the app, its stack.sh) can set that for later steps.
@@ -657,6 +664,22 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
         },
         { live: options.live, log, childBaseEnv },
       );
+    }
+    if (name === 'test') {
+      // The service's data invariants (docs/invariants.md): after the tests, while the environment is still up, each is
+      // a JUnit test case, so the test step fails when one is violated or could not be evaluated.
+      const invariants = await gateInvariants(svc, reports).catch((error: unknown) => ({
+        ran: true,
+        failed: true,
+        lines: [`INVARIANTS  could not be evaluated: ${(error as Error).message.split('\n')[0]}`],
+      }));
+      if (invariants.lines.length > 0) {
+        const text = `${invariants.lines.join('\n')}\n`;
+        log.write(text);
+        if (options.live) process.stderr.write(text);
+        run = { ...run, output: `${run.output}${run.output.endsWith('\n') ? '' : '\n'}${text}` };
+      }
+      if (invariants.failed && run.code === 0) run = { ...run, code: 1 };
     }
     await new Promise<void>((done) => log.end(done));
     results.push({

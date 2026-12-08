@@ -17,6 +17,7 @@ import { configCheck } from './config-check.ts';
 import { migrations } from './migrations.ts';
 import { mutate } from './mutate.ts';
 import { resources } from './resources.ts';
+import { invariants, parseOnly } from './invariants.ts';
 import { drift } from './drift.ts';
 import { record } from './record.ts';
 import { push } from './push.ts';
@@ -207,6 +208,12 @@ const CATALOGUE = {
       usage: `${CLI} resources --service <name> --base <git ref> [--rounds 5] [--timeout 20m]`,
       about:
         "Does the change make the service slower, hungrier or leaky? Runs the service's API tests (or budgets.workload.grep) against the merge base's app and the change's, side by side in scratch copies, one warm-up and then alternating measured rounds, and samples each app's processes: file descriptors, outbound TCP connections, threads, memory, CPU, and p95 latency per operation. Judges by the stricter of the base's and the change's `budgets:` in service.yaml. Writes reports/resources.json for decide (policy.resources). Exit 1 regressed, breach or inconclusive; 0 pass or the change touches none of the service's code.",
+    },
+    {
+      name: 'invariants',
+      usage: `${CLI} invariants --service <name> [--env <environment>] [--only ID,...] [--json]`,
+      about:
+        "Do the service's data rules hold? Evaluates <service dir>/invariants.yaml: each invariant is a read-only SQL query over the service's own database that returns the rows violating a rule (zero rows = holds). Every query runs on its own connection in a READ ONLY transaction the database enforces and always rolls back, so it is safe against production (a nightly read-only check). An error or timeout is inconclusive, never a pass. Writes reports/invariants.json and invariants.md for decide. Exit 0 pass or no invariants; 1 violated, inconclusive or a partial run (--only); 3 the sealed environment is not up.",
     },
     {
       name: 'incident',
@@ -983,6 +990,15 @@ async function run(argv: string[]): Promise<Result> {
       rounds: rounds === undefined ? undefined : Number(rounds),
       timeoutMs,
       live,
+    });
+  }
+  if (command === 'invariants') {
+    if (args.only === true)
+      throw new UsageError('--only needs invariant ids separated by commas, e.g. LEDGER-BALANCED');
+    return invariants(project, {
+      service: resolveService(root, serviceFlag),
+      env: envName,
+      only: parseOnly(str(args.only)),
     });
   }
   if (command === 'migrations') {

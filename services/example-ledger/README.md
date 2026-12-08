@@ -24,6 +24,17 @@ pnpm vgate down --service example-ledger
 5. Every response carries a UUID `X-Request-Id`, `Content-Type: application/json` when it has a body, and UTC (`Z`)
    datetimes.
 
+## Data invariants
+
+`invariants.yaml` holds four rules over the ledger's own tables (debits equal credits for every charge, exactly one
+debit and one credit per charge, every entry belongs to a known order, every entry carries the captured payment's amount
+and currency). `vgate gate` checks them after the tests, as `[INV] <ID> ...` test cases
+([docs/invariants.md](../../docs/invariants.md)).
+
+`bugs/1-float-credit.patch` seeds a bug no API test sees: the credit side is recomputed through floating point and is one
+short for some amounts. `./services/example-ledger/prove-bugs.sh` runs the clean gate, then the gate with the patch
+applied, and requires that the only failing tests are invariants.
+
 ## Known limits (an example, not a ledger reference)
 
 - The Kafka consumer commits automatically and only logs a failed message, so a database error drops that booking. A
