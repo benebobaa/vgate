@@ -17,6 +17,7 @@ import { configCheck } from './config-check.ts';
 import { migrations } from './migrations.ts';
 import { mutate } from './mutate.ts';
 import { load } from './load.ts';
+import { dast } from './dast.ts';
 import { resources } from './resources.ts';
 import { invariants, parseOnly } from './invariants.ts';
 import { drift } from './drift.ts';
@@ -221,6 +222,12 @@ const CATALOGUE = {
       usage: `${CLI} load --service <name> [--scenario a,b] [--env <environment>]`,
       about:
         "Does the service hold its latency and error budget at the traffic it must carry? Runs the scenarios of the service's load.yaml with k6 (the pinned official image, as a separate container on a private network next to the app only): each at its declared arrival rate for its declared window after a 10 s warm-up, against its p95, p99 and error-rate budgets, judged only from what k6 measured. Starts a sealed environment of its own and removes it; a shared environment needs allowLoad: true and is recorded as not sealed. Writes reports/load.json (and load.md) for decide. Exit 1 on a breach or an inconclusive run (the load could not be produced, a scenario was not run); 0 pass or no load.yaml; 3 not ready.",
+    },
+    {
+      name: 'dast',
+      usage: `${CLI} dast --service <name> [--json]`,
+      about:
+        "Does the running service give an attacker anything OWASP ZAP can find? Starts the service's sealed environment, runs ZAP (pinned image) on its network only: the API scan from the vendored OpenAPI contract, anonymous and as each user of dast.yaml, plus the baseline scan of a ui: service's pages. A High or Medium alert not accepted in dast.yaml (with a reason and an end date) is a breach; a cut, crashed or empty scan is inconclusive. Active attacks run only in a disposable sealed environment: any other is refused. Writes reports/dast.json (and ZAP's own reports under reports/dast/) for decide. Exit 1 unless pass or not-applicable.",
     },
     {
       name: 'incident',
@@ -1022,6 +1029,8 @@ async function run(argv: string[]): Promise<Result> {
       live,
     });
   }
+  if (command === 'dast')
+    return dast(project, runtime, { service: resolveService(root, serviceFlag), env: envName, live });
   if (command === 'migrations') {
     if (args.base === true) throw new UsageError('--base needs a git ref, e.g. origin/main');
     return migrations(project, runtime, {

@@ -25,13 +25,14 @@ import { QUARANTINE_FILE, quarantineGuardRule } from '../packages/verification/f
 import { formalGuardRule, formalModelRule, type FormalSpecConfig } from '../packages/verification/formal.ts';
 import { writeSignedOrPlainJson } from '../packages/verification/signing.ts';
 import { treeState, type TreeState } from './commit.ts';
+import { dastRule } from '../framework/dast/guard.ts';
 import { criteriaRule } from './criteria-guard.ts';
 import { invariantsRule } from './invariants-guard.ts';
 import { providerContractFiles, providerContractsRule } from './provider-contracts.ts';
 import { withoutJudgeSecrets } from '../packages/verification/secrets.ts';
 import { CLI, EXIT, UsageError, type Result } from './output.ts';
 
-export { criteriaRule, invariantsRule, providerContractFiles, providerContractsRule };
+export { criteriaRule, dastRule, invariantsRule, providerContractFiles, providerContractsRule };
 
 export const GUARD_FILE = 'reports/guard.json';
 
@@ -47,6 +48,7 @@ export type Rule =
   | 'provider-contract-changed'
   | 'invariants-changed'
   | 'load-budget-loosened'
+  | 'dast-acceptance-changed'
   | 'visual-changed'
   | 'guardrails-loosened'
   | 'quarantine-added'
@@ -1569,6 +1571,7 @@ export function guard(root: string, options: { service?: string; base: string | 
         configRule(`${svc}/service.yaml`, baseService, headService),
         knownFailuresRule(`${svc}/known-failures.yaml`, ...both(`${svc}/known-failures.yaml`)),
         invariantsRule(`${svc}/invariants.yaml`, ...both(`${svc}/invariants.yaml`), baseService, headService),
+        dastRule(`${svc}/dast.yaml`, ...both(`${svc}/dast.yaml`), baseService, headService),
         incidentsRule(
           sources(repo.baseFiles(`${svc}/incidents`), (path) => repo.baseFile(path), INCIDENT_FILE),
           sources(repo.headFiles(`${svc}/incidents`), (path) => repo.headFile(path), INCIDENT_FILE),
