@@ -3,8 +3,8 @@
  *
  * Filters are built exclusively from structured filter specifications with RFC 4515 escaping — raw string-concatenated
  * LDAP filters are refused. Credentials live in `#private` fields and are masked from every error message.
- * Reads (`search`, `expectEntry`, `expectNone`, `canBind`) are unguarded; writes (`add`, `modify`, `delete`) go through
- * `guardDependency`.
+ * Reads (`search`, `expectEntry`, `expectNone`) are unguarded; writes (`add`, `modify`, `delete`) and `canBind` (a bind
+ * can lock an account under ppolicy or stamp its last-bind time) go through `guardDependency`.
  */
 import { inspect } from 'node:util';
 import {
