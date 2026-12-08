@@ -1,0 +1,17 @@
+syntax = "proto2";
+
+package acme.legacy.v1;
+
+message LegacyRequest {
+  required string account_id = 1;
+  optional string note = 2;
+}
+
+message LegacyResponse {
+  required string confirmation_id = 1;
+  optional int32 code = 2;
+}
+
+service LegacyHost {
+  rpc Post (LegacyRequest) returns (LegacyResponse);
+}

@@ -16,6 +16,7 @@ read (the address on the host).
 | `localstack`       | `localstack/localstack:2026.10.8`                                   | AWS APIs: S3, SQS, SNS                                          | `objects`, `queues` (deps/sqs)                |
 | `keycloak`         | `quay.io/keycloak/keycloak:26.4.7`                                  | an OpenID Connect identity provider                             | the `password` auth kind                      |
 | `iso8583-sim`      | `node:24.23.0-alpine3.24`                                           | an ISO 8583 host (vgate's simulator)                            | `iso8583.<name>` (docs/legacy)                |
+| `grpc-sim`         | `node:24.23.0-alpine3.24`                                           | a gRPC provider (vgate's simulator)                             | `grpc.<name>` (docs/grpc)                     |
 | `ibmmq`            | `icr.io/ibm-messaging/mq:9.4.5.1-r1`                                | IBM MQ (developer edition)                                      | `mq` (docs/legacy)                            |
 | `sftp`             | `linuxserver/openssh-server:10.3_p1-r2-ls245`                       | SFTP drop folders                                               | `files` (docs/legacy)                         |
 | `activemq-artemis` | `apache/artemis:2.50.0-alpine`                                      | ActiveMQ Artemis (AMQP 1.0, Core, OpenWire, STOMP, MQTT)        | `amqp10` (framework/deps/amqp10)              |
@@ -158,6 +159,19 @@ into the environment directory: no vgate image is published. Option: `spec` (the
 same file the test side names). Exports: `host`, `port`, `url` (`tcp://host:port`), `adminUrl`. Healthy when its
 admin API answers. A request that breaks the specification, or that no stub matches, gets no answer and is
 journaled. Test side `iso8583-stub`, helper `Iso8583Stub`: docs/legacy.md.
+
+### grpc-sim
+
+vgate's own gRPC simulator (framework/grpc/sim), run by the pinned Node image from files vgate writes into the
+environment directory: no vgate image is published. Options: `contract` (the service's root `.proto` under
+`<service>/deps/`, the same file the test side names; it and every file it imports are copied in, imports are never resolved
+from anywhere else) and `service` (one proto service when the file declares several). Exports: `host`, `port` (gRPC,
+plain-text HTTP/2), `url` (`host:port`, what a gRPC client dials), `adminUrl`. The simulator is bundled from vgate's
+source with esbuild when the environment is written (deterministic; no host paths in it; one protobufjs; the licence
+texts of what it bundles come first). vgate fills in the `serviceDir` option itself. Healthy (an `exec` check)
+once the `.proto` loaded and the gRPC port listens. A request that breaks the contract, an undeclared method and a call
+no expectation matched get an error status, never a default reply, and are journaled. Test side `grpc-stub`, fixture
+`grpc.<name>`: docs/grpc.md.
 
 ### ibmmq
 

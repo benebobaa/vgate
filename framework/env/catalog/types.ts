@@ -57,6 +57,11 @@ export interface DependencyKind {
    * directory before any hook sees them, so hooks always get absolute paths. Default: none.
    */
   pathOptions?: string[];
+  /**
+   * The option that vgate fills with the absolute path of the service directory, for a kind whose file options must stay
+   * inside a directory of the service (grpc-sim: `<service>/deps`). Writing that option in service.yaml is refused.
+   */
+  serviceDirOption?: string;
   /** Files mounted read-only into the container: absolute host path -> container path. */
   mounts?(ctx: KindContext): Record<string, string>;
   /**

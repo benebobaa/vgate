@@ -124,6 +124,12 @@ export function parseEnvironment(
       if (typeof value !== 'string' || value === '') throw new Error(`${at}.${key} must be a file path`);
       options[key] = isAbsolute(value) ? value : resolve(dirs.service, value);
     }
+    const serviceDirOption = kindOf(kind)?.serviceDirOption;
+    if (serviceDirOption !== undefined) {
+      if (options[serviceDirOption] !== undefined)
+        throw new Error(`${at}.${serviceDirOption} is set by vgate (the service's directory); remove it`);
+      options[serviceDirOption] = dirs.service;
+    }
     if (value.faults !== undefined && typeof value.faults !== 'boolean')
       throw new Error(`${at}.faults must be true or false`);
     dependencies[name] = {

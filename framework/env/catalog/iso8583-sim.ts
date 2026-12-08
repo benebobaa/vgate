@@ -4,8 +4,9 @@
  * OWNED BY THE ISO 8583 BUILDER: keeps the kind's name, image, ports and export name.
  */
 import { readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { loadSpec } from '../../iso8583/spec-yaml.ts';
+import { findRuntimeRoot } from './runtime-root.ts';
 import type { DependencyKind, KindContext } from './types.ts';
 
 const CONTAINER_DIR = '/opt/iso8583-sim';
@@ -34,13 +35,20 @@ export const iso8583Sim: DependencyKind = {
   pathOptions: ['spec'],
   files: (ctx) => {
     const spec = loadSpec(requireSpecPath(ctx));
-    const frameworkDir = resolve(import.meta.dirname, '../..');
+    // The runtime's sources (VGATE_RUNTIME, or this checkout): in the standalone binary this file's directory holds none.
+    const frameworkDir = join(
+      findRuntimeRoot(
+        'iso8583-sim',
+        SIMULATOR_SOURCE_FILES.map((rel) => `framework/${rel}`),
+      ),
+      'framework',
+    );
     const out: Record<string, string> = {
       'package.json': '{"type":"module"}\n',
       'spec.json': `${JSON.stringify(spec, null, 2)}\n`,
     };
     for (const rel of SIMULATOR_SOURCE_FILES) {
-      out[rel] = readFileSync(resolve(frameworkDir, rel), 'utf8');
+      out[rel] = readFileSync(join(frameworkDir, rel), 'utf8');
     }
     return out;
   },

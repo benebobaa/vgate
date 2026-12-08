@@ -43,6 +43,7 @@ reach it and which contract holds it.
 | Test-side kind | Container kind | Contract (vendored in the service's `deps/`) | Fixture          |
 | -------------- | -------------- | -------------------------------------------- | ---------------- |
 | `soap-stub`    | `wiremock`     | WSDL 1.1 with its XSDs                       | `soap.<name>`    |
+| `grpc-stub`    | `grpc-sim`     | a `.proto` with the files it imports         | `grpc.<name>`    |
 | `iso8583-stub` | `iso8583-sim`  | an ISO 8583 specification (`*.iso8583.yaml`) | `iso8583.<name>` |
 | `ibmmq`        | `ibmmq`        | a schema per queue: JSON Schema or XSD       | `mq`             |
 | `sftp`         | `sftp`         | a file format per folder (`*.format.yaml`)   | `files`          |
@@ -97,6 +98,23 @@ environments:
   headers and input element. A matching request that is not well-formed XML is an error, never skipped.
 - XSD validation runs libxml2 compiled to WebAssembly (`xmllint-wasm`), the same engine `xmllint --schema` uses: no
   native addon, the same answer on every platform. WSDL and payloads are parsed with `@xmldom/xmldom`.
+
+### gRPC: `grpc-sim`, `grpc-stub`
+
+A gRPC provider's contract is its `.proto` and every file it imports (resolved only inside the service's `deps/`).
+`grpc-sim` is vgate's own simulator, built like `iso8583-sim`: a real gRPC server (HTTP/2, plain text) and a JSON admin
+API, running in the pinned Node image from files vgate writes into the environment directory (the `.proto` files and one
+bundled JavaScript file) and mounts read-only. It has to be a container: an app on the sealed network cannot reach a
+server in the test process. `grpc-stub` is the test side: `adminUrl: '{<name>.adminUrl}'`, `contract: deps/<p>/<f>.proto`,
+optional `service` and `proxy`; the `grpc.<name>` fixture (automatic: a session is open in every test) registers
+expectations (`on('pkg.Service/Method', { request, metadata?, reply | error })`; `request` names at least one field,
+and a gRPC error status is `error`, never `reply`), reads `calls()` and removes what the test created. Differences from the ISO 8583 simulator, which
+share its rules (a stand-in answers only what the contract documents; a request that breaks the contract is journaled and
+fails the test): an unmatched call is answered `FAILED_PRECONDITION` (there is no silent host in gRPC) and journaled, never
+answered with a default; a call is filed under the session whose expectation answered it, so `calls()` needs no match
+filter, and a violation fails every session that was open (it is never guessed onto one); request predicate functions are not supported (the admin API is JSON). Unary and server-streaming methods are
+supported; client and bidirectional streaming are refused at registration and answered `UNIMPLEMENTED`. The full
+reference (admin API, matching, deadlines, masking, coverage rows, limits) is [grpc.md](grpc.md).
 
 ### ISO 8583: `iso8583-sim`, `iso8583-stub`
 
@@ -328,7 +346,8 @@ validator quotes in its message.
 Any change to a file a service's dependencies name as a provider's contract needs a human: an OpenAPI file of an
 `http-stub`, a Kafka topic or MQ queue schema (with an XSD's imports), a WSDL and every file it pulls in
 (`wsdl:import`, `xs:import`/`include`/`redefine`, recursively), an ISO 8583 specification on the test side **and**
-the simulator's own `spec` in `environment.dependencies`, a file format and its XML schema. Unlike the service's own
+the simulator's own `spec` in `environment.dependencies`, a `.proto` and the files it imports (a `grpc-stub`'s and a
+`grpc-sim`'s `contract`), a file format and its XML schema. Unlike the service's own
 contract, a provider's copy cannot be judged additive: a provider "adding" a status or a response code is exactly
 what makes a new stub legal. This also closes a gap older than M6: vendored HTTP provider contracts and Kafka
 schemas were not guarded.
@@ -337,10 +356,12 @@ schemas were not guarded.
   contract path changed is a finding even when the new file is byte-identical.
 - A file the base or head cannot read or parse, a URL import, an import that leaves its folder, and a service.yaml
   that fails to parse are findings, never skipped.
-- A simulator and an `iso8583-stub` that point at each other (`{<sim>.adminUrl}`) but read different
-  specifications is a finding.
+- A simulator and an `iso8583-stub` (or a `grpc-sim` and a `grpc-stub`) that point at each other (`{<sim>.adminUrl}`)
+  but read different specifications or `.proto` files is a finding.
 - A provider contract outside the service's own directory is a finding: CI runs the guard per affected service, so
   a shared contract would escape it. Vendor it under the service.
+- A `grpc-sim` or `grpc-stub` `contract` outside `<service>/deps/` is a finding: that directory is the one sandbox the
+  test side, the simulator and the guard all use.
 - Recordings (`deps/recordings/**`) are example data, listed as info; a stub that uses one is still checked against
   the contract.
 
