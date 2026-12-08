@@ -1,0 +1,40 @@
+# Data rules of the fictional shop's ledger (docs/invariants.md). Each query returns the rows that BREAK the rule; no row
+# means it holds. They are checked after the gate's tests, against the database the tests just filled.
+invariants:
+  - id: LEDGER-BALANCED
+    dependency: postgres
+    description: every charge's debits equal its credits
+    query: |
+      SELECT charge_id,
+             SUM(CASE WHEN side = 'debit' THEN amount ELSE 0 END) AS debits,
+             SUM(CASE WHEN side = 'credit' THEN amount ELSE 0 END) AS credits
+      FROM ledger_entries
+      GROUP BY charge_id
+      HAVING SUM(CASE WHEN side = 'debit' THEN amount ELSE 0 END) <> SUM(CASE WHEN side = 'credit' THEN amount ELSE 0 END)
+
+  - id: LEDGER-ONE-PAIR-PER-CHARGE
+    dependency: postgres
+    description: every charge is booked as exactly one debit and one credit
+    query: |
+      SELECT charge_id, COUNT(*) FILTER (WHERE side = 'debit') AS debit_rows, COUNT(*) FILTER (WHERE side = 'credit') AS credit_rows
+      FROM ledger_entries
+      GROUP BY charge_id
+      HAVING COUNT(*) FILTER (WHERE side = 'debit') <> 1 OR COUNT(*) FILTER (WHERE side = 'credit') <> 1
+
+  - id: LEDGER-ORDER-KNOWN
+    dependency: postgres
+    description: every entry belongs to an order the ledger knows
+    query: |
+      SELECT e.id, e.order_id
+      FROM ledger_entries e
+      LEFT JOIN known_orders o ON o.order_id = e.order_id AND o.charge_id = e.charge_id
+      WHERE o.order_id IS NULL
+
+  - id: LEDGER-MATCHES-PAYMENT
+    dependency: postgres
+    description: every entry carries the amount and currency of the payment that was captured
+    query: |
+      SELECT e.id, e.charge_id, e.amount AS booked, p.amount AS captured, e.currency AS booked_currency, p.currency AS captured_currency
+      FROM ledger_entries e
+      LEFT JOIN captured_payments p ON p.charge_id = e.charge_id
+      WHERE p.charge_id IS NULL OR e.amount <> p.amount OR e.currency <> p.currency
