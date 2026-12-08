@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type ClientRequest, type Server } from 'node:http';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -345,11 +345,14 @@ describe('load and fuzzing on a shared environment', () => {
     return root;
   }
 
-  /** Fake k6 and uvx on PATH: each leaves a marker when it is started. */
+  /** Fake docker (k6 runs as a container) and uvx on PATH: each leaves a marker when it is started. */
   function fakeTools(): { bin: string; ran: (tool: string) => boolean } {
     const bin = mkdtempSync(join(dir, 'bin-'));
-    for (const tool of ['k6', 'uvx']) {
-      writeFileSync(join(bin, tool), `#!/bin/sh\ntouch "${bin}/${tool}.ran"\nexit 0\n`);
+    for (const tool of ['docker', 'uvx']) {
+      writeFileSync(
+        join(bin, tool),
+        `#!/bin/sh\ntouch "${bin}/${tool}.ran"\nprintf '%s\\n' "$@" > "${bin}/${tool}.args"\nexit 0\n`,
+      );
       chmodSync(join(bin, tool), 0o755);
     }
     return { bin, ran: (tool) => existsSync(join(bin, `${tool}.ran`)) };
@@ -372,15 +375,50 @@ describe('load and fuzzing on a shared environment', () => {
     const refused = run('perf.ts', project(), 'staging', tools.bin);
     assert.equal(refused.status, 2, refused.stderr);
     assert.match(refused.stderr, /allowLoad: true/);
-    assert.equal(tools.ran('k6'), false, 'k6 never started');
+    assert.equal(tools.ran('docker'), false, 'k6 never started');
 
     tools = fakeTools();
     assert.equal(run('perf.ts', project(true), 'staging', tools.bin).status, 0);
-    assert.equal(tools.ran('k6'), true);
+    assert.equal(tools.ran('docker'), true);
 
     tools = fakeTools();
     assert.equal(run('perf.ts', project(), 'local', tools.bin).status, 0);
-    assert.equal(tools.ran('k6'), true);
+    assert.equal(tools.ran('docker'), true);
+  });
+
+  it('runs a script from a subdirectory of perf/ with the service mounted, read-only, unprivileged and not world-writable', () => {
+    const tools = fakeTools();
+    const root = project(true);
+    mkdirSync(join(root, 'services', 'svc', 'perf', 'api'), { recursive: true });
+    writeFileSync(join(root, 'services', 'svc', 'perf', 'api', 'list.ts'), 'export default function () {}\n');
+    const ran = run('perf.ts', root, 'staging', tools.bin, ['--script', 'api/list']);
+    assert.equal(ran.status, 0, ran.stderr);
+    const argv = readFileSync(join(tools.bin, 'docker.args'), 'utf8').split('\n');
+    assert.ok(argv.includes('--read-only'), 'read-only root filesystem');
+    assert.ok(argv.includes('--pids-limit'), 'bounded processes');
+    assert.ok(argv.includes('--user'), 'runs as the caller, not as root and not as a fixed uid');
+    assert.ok(
+      argv.includes('/service/perf/api/list.ts'),
+      `the script path inside the service mount: ${argv.join(' ')}`,
+    );
+    assert.ok(
+      argv.some((a) => a.endsWith(':/service:ro')),
+      'the whole service directory, read-only: imports resolve',
+    );
+    const out = argv.find((a) => a.endsWith(':/out')) ?? '';
+    assert.equal(
+      statSync(out.slice(0, -':/out'.length)).mode & 0o002,
+      0,
+      'the summary directory is not world-writable',
+    );
+    assert.ok(argv.includes('TOKEN') && !argv.some((a) => a.startsWith('TOKEN=')), 'the token is a bare name');
+  });
+
+  it('refuses a perf script outside perf/ or the service directory', () => {
+    const tools = fakeTools();
+    const refused = run('perf.ts', project(true), 'staging', tools.bin, ['--script', '../../openapi']);
+    assert.notEqual(refused.status, 0);
+    assert.equal(tools.ran('docker'), false);
   });
 
   it('refuses Schemathesis fuzzing (every operation) on a shared environment before uvx starts', () => {
