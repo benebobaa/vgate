@@ -220,6 +220,9 @@ export function realChecks(runtime: Runtime, env: NodeJS.ProcessEnv, testEnv = '
           files,
         });
         ranOut = ran.out.slice(-20_000);
+        // No JUnit, or no test ran (a project that does not exist, a filter that matches nothing): nothing was
+        // proven, and an empty list of cases must never read as a pass.
+        if (ran.error) return { cases: [], log: ranOut, error: ran.error, executionError: true };
       } catch (error) {
         return { cases: [], log: ranOut, error: (error as Error).message };
       } finally {

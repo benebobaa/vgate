@@ -15,7 +15,8 @@ ui:
     minImpact: serious # README rule 7
   budgets:
     lcpMs: 2500
-    cls: 0.1
+    cls: 0.1 # Chromium measures it; Firefox and WebKit have no layout-shift entries (docs/frontend.md)
+  browsers: [chromium, firefox, webkit] # every test runs once in each; baselines are per browser
 
 environments:
   local:

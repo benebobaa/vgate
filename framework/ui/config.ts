@@ -9,10 +9,16 @@
  *     clock: '2026-01-15T09:00:00Z'         # the page's fixed time, so screenshots and dates are deterministic
  *     a11y: { minImpact: serious, disable: [] }
  *     budgets: { lcpMs: 2500, cls: 0.1 }    # optional web-vitals budget
+ *     browsers: [chromium, firefox, webkit] # every test runs once in each; default [chromium]
  */
 
 export const IMPACTS = ['minor', 'moderate', 'serious', 'critical'] as const;
 export type Impact = (typeof IMPACTS)[number];
+
+/** The engines Playwright drives; a service declares the ones its users have (`ui.browsers`). */
+export const BROWSERS = ['chromium', 'firefox', 'webkit'] as const;
+export type BrowserName = (typeof BROWSERS)[number];
+export const DEFAULT_BROWSERS: readonly BrowserName[] = ['chromium'];
 
 export interface Viewport {
   width: number;
@@ -29,6 +35,8 @@ export interface UiConfig {
   clock: string;
   a11y: { minImpact: Impact; disable: string[] };
   budgets?: { lcpMs?: number; cls?: number };
+  /** The browsers every test runs in, once each. Declared order; never empty, no duplicates. */
+  browsers: BrowserName[];
 }
 
 export const DEFAULT_VIEWPORTS: Record<string, Viewport> = {
@@ -55,6 +63,21 @@ function origin(value: string, where: string): string {
   } catch {
     return fail(where, `"${value}" is not an origin (scheme://host[:port])`);
   }
+}
+
+/** `ui.browsers`: a non-empty list of distinct known engines; absent means chromium. Anything else is refused. */
+export function parseBrowsers(raw: unknown, where = 'service.yaml ui.browsers'): BrowserName[] {
+  if (raw === undefined) return [...DEFAULT_BROWSERS];
+  if (!Array.isArray(raw)) return fail(where, `must be a list of browsers (${BROWSERS.join(', ')})`);
+  if (raw.length === 0) fail(where, `is empty: declare at least one browser (${BROWSERS.join(', ')})`);
+  const seen = new Set<string>();
+  for (const name of raw) {
+    if (typeof name !== 'string' || !(BROWSERS as readonly string[]).includes(name))
+      fail(where, `"${String(name)}" is not a browser vgate runs (${BROWSERS.join(', ')})`);
+    if (seen.has(name)) fail(where, `"${name}" is listed twice`);
+    seen.add(name);
+  }
+  return raw as BrowserName[];
 }
 
 /** Parses `ui:`; undefined when the service declares none. Throws on anything it would have to guess. */
@@ -110,6 +133,7 @@ export function parseUi(raw: unknown, where = 'service.yaml ui'): UiConfig | und
   return {
     baseUrl,
     allowedOrigins,
+    browsers: parseBrowsers(ui.browsers, `${where}.browsers`),
     viewports,
     clock: new Date(clock).toISOString(),
     a11y: { minImpact, disable: [...new Set(disable as string[])] },

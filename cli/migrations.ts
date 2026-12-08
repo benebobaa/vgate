@@ -32,6 +32,7 @@ import { writeSignedOrPlainJson } from '../packages/verification/signing.ts';
 import { loadService, type ServiceConfig } from '../framework/config.ts';
 import { runLabels, runMigration, statePath, type EnvState } from '../framework/env/lifecycle.ts';
 import { kindOf } from '../framework/env/catalog/index.ts';
+import { mainProjectArgs } from '../framework/ui/projects.ts';
 import { plan, writeKindFiles, type Plan } from '../framework/env/generate.ts';
 import {
   addedMigrations,
@@ -622,14 +623,19 @@ async function oldCode(
   const ready = prepare(baseProject, runtime, options.live);
   if (!ready.ok) return step(false, `the base's tests could not be prepared: ${ready.error ?? ''}`);
   const bin = join(runtime.root, 'node_modules', '.bin', 'playwright');
+  let projects: string[];
+  try {
+    projects = mainProjectArgs(join(baseProject.servicesDir, base.name));
+  } catch (error) {
+    return step(false, `the base's test projects cannot be determined: ${(error as Error).message}`);
+  }
   const ran = await run(
     bin,
     [
       'test',
       '--config',
       join(runtime.root, 'playwright.config.ts'),
-      '--project',
-      'api',
+      ...projects,
       '--grep',
       cfg.smoke,
       '--pass-with-no-tests',

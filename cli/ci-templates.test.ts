@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -277,5 +286,145 @@ describe('gate workflow: the gate job result', { skip }, () => {
     assert.match(condition, /^always\(\) && /);
     assert.match(condition, /needs\.decide\.result == 'success'/);
     assert.match(condition, /needs\.decide\.outputs\.decision == 'needs-approval'/);
+  });
+});
+
+describe('gate workflows: the browsers of a UI service', { skip }, () => {
+  // The step that lists the browsers to install, run as the workflows run it, against a service.yaml.
+  const github = templates ? read('github/vgate.yml') : '';
+  const gitlab = templates ? read('gitlab/regression-gate.yml') : '';
+  const lister = (text: string) => /node -e '([\s\S]*?)' "\$runtime"/.exec(text)?.[1] ?? '';
+  const runtimeRoot = join(import.meta.dirname, '..');
+
+  function browsersOf(text: string, ui: string): string {
+    const dir = mkdtempSync(join(tmpdir(), 'vgate-browsers-yaml-'));
+    dirs.push(dir);
+    const file = join(dir, 'service.yaml');
+    writeFileSync(file, `name: web\n${ui}`);
+    const run = spawnSync('node', ['-e', lister(text), runtimeRoot, file], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    return run.stdout;
+  }
+
+  it('installs the system libraries of the browsers service.yaml declares, Chromium when it declares none', () => {
+    for (const text of [github, gitlab]) {
+      assert.ok(lister(text), 'both templates list the declared browsers');
+      assert.equal(browsersOf(text, 'ui: {}\n'), 'chromium');
+      assert.equal(browsersOf(text, 'ui:\n  browsers: [chromium, firefox, webkit]\n'), 'chromium firefox webkit');
+      assert.equal(browsersOf(text, 'ui:\n  browsers:\n    - webkit\n'), 'webkit');
+    }
+    assert.match(github, /install-deps \$\{browsers:-chromium\}/);
+    assert.match(gitlab, /install-deps \$\{browsers:-chromium\}/);
+  });
+
+  it('lets nothing but the three known names reach the command: service.yaml comes from the pull request', () => {
+    for (const text of [github, gitlab]) {
+      assert.equal(browsersOf(text, 'ui:\n  browsers: ["webkit; touch /tmp/pwned", firefox, "$(id)"]\n'), 'firefox');
+      assert.equal(browsersOf(text, 'ui:\n  browsers: "webkit"\n'), 'chromium');
+    }
+  });
+
+  // The GitLab block that installs the libraries and checks again, run as the job runs it, with stand-ins.
+  function gitlabStatus(first: number, secondDoctor: number): { status: number; installed: string } {
+    const block = /(\n\s+if grep -qE '\^ui:'[\s\S]*?)\n\s+started=false/.exec(gitlab)?.[1] ?? '';
+    assert.ok(block, 'the template has the UI block');
+    const dir = mkdtempSync(join(tmpdir(), 'vgate-gitlab-ui-'));
+    dirs.push(dir);
+    mkdirSync(join(dir, 'home', 'x', 'runtime', 'node_modules', '.bin'), { recursive: true });
+    symlinkSync(join(runtimeRoot, 'node_modules', 'yaml'), join(dir, 'home', 'x', 'runtime', 'node_modules', 'yaml'));
+    writeFileSync(
+      join(dir, 'home', 'x', 'runtime', 'node_modules', '.bin', 'playwright'),
+      `#!/usr/bin/env bash\necho "$@" >>"${dir}/installed"\n`,
+    );
+    chmodSync(join(dir, 'home', 'x', 'runtime', 'node_modules', '.bin', 'playwright'), 0o755);
+    mkdirSync(join(dir, 'bin'));
+    writeFileSync(join(dir, 'bin', 'vgate'), `#!/usr/bin/env bash\nexit ${secondDoctor}\n`);
+    chmodSync(join(dir, 'bin', 'vgate'), 0o755);
+    mkdirSync(join(dir, 'proj', 'services', 'web'), { recursive: true });
+    writeFileSync(join(dir, 'proj', 'services', 'web', 'service.yaml'), 'name: web\nui:\n  browsers: [webkit]\n');
+    const run = spawnSync('bash', ['--noprofile', '--norc', '-c', `status=${first}\n${block}\necho "status=$status"`], {
+      encoding: 'utf8',
+      env: {
+        PATH: `${join(dir, 'bin')}:${process.env.PATH ?? ''}`,
+        VGATE_HOME: join(dir, 'home'),
+        CI_PROJECT_DIR: join(dir, 'proj'),
+        services_dir: 'services',
+        SERVICE: 'web',
+        TEST_ENV: 'local',
+      },
+    });
+    const installed = existsSync(join(dir, 'installed')) ? readFileSync(join(dir, 'installed'), 'utf8').trim() : '';
+    return { status: Number(/status=(\d+)/.exec(run.stdout)?.[1] ?? NaN), installed };
+  }
+
+  it('GitLab: installs the declared browsers and lets the second doctor decide only after "not ready"', () => {
+    assert.deepEqual(gitlabStatus(0, 0), { status: 0, installed: 'install-deps webkit' });
+    assert.deepEqual(
+      gitlabStatus(3, 0),
+      { status: 0, installed: 'install-deps webkit' },
+      'libraries were what was missing',
+    );
+    assert.deepEqual(gitlabStatus(3, 3), { status: 3, installed: 'install-deps webkit' }, 'still does not start');
+    assert.deepEqual(gitlabStatus(0, 3), { status: 3, installed: 'install-deps webkit' });
+  });
+
+  it('GitLab: an earlier failed verification or wrong call is never overwritten by the second doctor', () => {
+    assert.deepEqual(gitlabStatus(1, 0), { status: 1, installed: '' });
+    assert.deepEqual(gitlabStatus(2, 0), { status: 2, installed: '' });
+  });
+
+  it('the repository CI writes the Linux baselines after a failed gate, keeps the gate reports, and uploads them', () => {
+    const ci = readFileSync(join(import.meta.dirname, '..', '.github', 'workflows', 'ci.yml'), 'utf8');
+    const steps = (
+      parse(ci) as {
+        jobs: {
+          gate: {
+            steps: Array<{
+              name?: string;
+              if?: string;
+              run?: string;
+              uses?: string;
+              with?: { name?: string; path?: string };
+            }>;
+          };
+        };
+      }
+    ).jobs.gate.steps;
+    const write = steps.find((step) => step.name?.startsWith('Write the Linux baselines'));
+    assert.ok(write, 'the step exists');
+    assert.match(write.if ?? '', /failure\(\)/);
+    assert.match(write.if ?? '', /example-web/);
+    const run = write.run ?? '';
+    assert.match(run, /VGATE_UPDATE_SNAPSHOTS=1/);
+    // Playwright takes its output directory from the project, not from VGATE_REPORTS: the gate's evidence is copied
+    // away before the run and moved back after it.
+    assert.ok(run.indexOf('cp -R reports') < run.indexOf('VGATE_UPDATE_SNAPSHOTS=1'));
+    assert.ok(run.indexOf('VGATE_UPDATE_SNAPSHOTS=1') < run.indexOf('mv "$RUNNER_TEMP/gate-reports" reports'));
+    const upload = steps.find((step) => step.with?.name === 'example-web-linux-baselines');
+    assert.ok(upload, 'the baselines are uploaded');
+    assert.match(upload.if ?? '', /failure\(\)/);
+    assert.match(upload.with?.path ?? '', /services\/example-web\/tests\/__screenshots__\/linux\//);
+    assert.ok(steps.indexOf(upload) > steps.indexOf(write));
+    const reports = steps.find((step) => step.with?.name === 'reports-${{ matrix.service }}');
+    assert.ok(
+      reports && steps.indexOf(reports) > steps.indexOf(upload),
+      'the gate reports are uploaded after the move back',
+    );
+  });
+
+  it('checks again that the browsers start, after the libraries: a fresh runner cannot start them before', () => {
+    const names = (
+      parse(github) as { jobs: { gate: { steps: Array<{ name?: string; run?: string }> } } }
+    ).jobs.gate.steps.map((step) => step.name ?? '');
+    const at = (name: string) => names.findIndex((n) => n.startsWith(name));
+    assert.ok(at('Doctor') >= 0 && at('Browser system libraries') > at('Doctor'));
+    assert.ok(at('Doctor (the browsers start)') > at('Browser system libraries'), 'the last word is a doctor run');
+    // The first doctor may fail on a UI service only (the libraries are still missing); never on any other.
+    assert.match(github, /--fix \|\| \[ "\$\{\{ steps\.kind\.outputs\.ui \}\}" = true \]/);
+    // GitLab: the doctor after install-deps decides the job's status.
+    assert.match(
+      gitlab,
+      /install-deps \$\{browsers:-chromium\} \|\| echo[^\n]*\n\s+vgate doctor [^\n]*\n\s+status=\$\?/,
+    );
   });
 });

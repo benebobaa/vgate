@@ -177,24 +177,40 @@ jobs:
         run: |
           dir=$(vgate services --json | jq -r '.data.servicesDir')
           if grep -qE '^ui:' "$dir/$SERVICE/service.yaml" 2>/dev/null; then echo "ui=true" >>"$GITHUB_OUTPUT"; fi
-      # A UI service drives a real Chromium (docs/frontend.md): cache it per vgate version; doctor --fix installs it.
+      # A UI service drives real browsers (docs/frontend.md): the ones its service.yaml declares in `ui.browsers`
+      # (Chromium when it declares none). Cache them per vgate version and service.yaml; doctor --fix installs them.
       - uses: actions/cache@v4
         if: steps.kind.outputs.ui == 'true'
         with:
           path: ~/.cache/ms-playwright
-          key: chromium-${{ needs.plan.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+          key: browsers-${{ needs.plan.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/service.yaml') }}
       - name: Doctor
         working-directory: ${{ env.VGATE_PROJECT_DIR }}
         run: |
           # A pull request can commit a reports/verdict.json: it must never be collected as this run's evidence.
           rm -rf "$VGATE_REPORTS_DIR"
-          vgate doctor --service "$SERVICE" --fix
+          # On a fresh runner a UI service's browsers install here but cannot start yet (WebKit and Firefox need system
+          # libraries): its failure is final only after the next two steps, which repeat the check.
+          vgate doctor --service "$SERVICE" --fix || [ "${{ steps.kind.outputs.ui }}" = true ]
       - name: Browser system libraries
         if: steps.kind.outputs.ui == 'true'
+        working-directory: ${{ env.VGATE_PROJECT_DIR }}
         run: |
-          # The libraries Chromium needs on Linux, through the runtime's own Playwright (the version vgate pins).
+          # The libraries the declared browsers need on Linux (--with-deps), through the runtime's own Playwright (the
+          # version vgate pins). Only the three names vgate knows reach the command: service.yaml comes from the PR.
           runtime=$(find "$HOME/.cache/vgate" -maxdepth 2 -type d -name runtime | head -1)
-          sudo "$runtime/node_modules/.bin/playwright" install-deps chromium
+          dir=$(vgate services --json | jq -r '.data.servicesDir')
+          browsers=$(node -e '
+            const { parse } = require(require("node:path").join(process.argv[1], "node_modules", "yaml"));
+            const ui = parse(require("node:fs").readFileSync(process.argv[2], "utf8"))?.ui ?? {};
+            const known = ["chromium", "firefox", "webkit"];
+            process.stdout.write((Array.isArray(ui.browsers) ? ui.browsers : ["chromium"]).filter((b) => known.includes(b)).join(" "));
+          ' "$runtime" "$dir/$SERVICE/service.yaml")
+          sudo "$runtime/node_modules/.bin/playwright" install-deps ${browsers:-chromium}
+      - name: Doctor (the browsers start)
+        if: steps.kind.outputs.ui == 'true'
+        working-directory: ${{ env.VGATE_PROJECT_DIR }}
+        run: vgate doctor --service "$SERVICE"
       - name: Start the stack
         working-directory: ${{ env.VGATE_PROJECT_DIR }}
         run: vgate up --service "$SERVICE"
