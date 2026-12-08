@@ -54,6 +54,8 @@ export interface JourneyPlan {
   compose: Record<string, unknown>;
   edgeConfig: Array<{ name: string; listen: string; upstream: string; enabled: boolean }>;
   corefile: string;
+  /** Files the catalog's kinds asked for: path relative to the environment directory -> contents. */
+  files: Record<string, string>;
   published: Array<{ key: string; hostPort: number; edgePort: number; upstream: string }>;
   edgeApi: string;
   members: Record<string, PlannedJourneyMember>;
@@ -406,6 +408,7 @@ export function planJourney(input: JourneyPlanInput): JourneyPlan {
     compose: multi.compose,
     edgeConfig: multi.edgeConfig,
     corefile: multi.corefile,
+    files: multi.files,
     published: multi.published,
     edgeApi: multi.edgeApi,
     members,

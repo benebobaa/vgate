@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Simple types of the invented KYC screening service of example-remit (a fictional compliance provider). -->
+<xs:schema
+  xmlns:xs="http://www.w3.org/2001/XMLSchema"
+  targetNamespace="urn:example:remit:kyc:types"
+  xmlns="urn:example:remit:kyc:types"
+  elementFormDefault="qualified"
+>
+  <xs:simpleType name="CustomerId">
+    <xs:restriction base="xs:string">
+      <xs:minLength value="3"/>
+      <xs:maxLength value="64"/>
+      <xs:pattern value="[A-Za-z0-9._-]+"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="FullName">
+    <xs:restriction base="xs:string">
+      <xs:minLength value="1"/>
+      <xs:maxLength value="140"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="ScreeningResult">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="CLEAR"/>
+      <xs:enumeration value="REVIEW"/>
+      <xs:enumeration value="BLOCKED"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="Reference">
+    <xs:restriction base="xs:string">
+      <xs:minLength value="1"/>
+      <xs:maxLength value="35"/>
+    </xs:restriction>
+  </xs:simpleType>
+</xs:schema>

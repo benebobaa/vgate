@@ -1,0 +1,30 @@
+# An invented nightly settlement file: a header, one detail line per transfer, a trailer with the control totals.
+format: fixed-width
+encoding: ascii
+lineEnding: crlf
+finalLineEnding: required
+records:
+  - type: header
+    when: { at: 1, value: H }
+    occurs: first
+    fields:
+      - { name: recordType, at: 1, length: 1, value: H }
+      - { name: fileDate, at: 2, length: 8, type: date, pattern: YYYYMMDD }
+  - type: detail
+    when: { at: 1, value: D }
+    fields:
+      - { name: recordType, at: 1, length: 1, value: D }
+      - { name: transferId, at: 2, length: 20, type: text, pattern: 'TR-[0-9A-Z]+' }
+      - { name: amount, at: 22, length: 15, type: number, scale: 2, pad: '0', align: right }
+      - { name: currency, at: 37, length: 3, type: code, enum: [IDR, USD] }
+      - { name: memo, at: 40, length: 10, type: text, required: false }
+  - type: trailer
+    when: { at: 1, value: T }
+    occurs: last
+    fields:
+      - { name: recordType, at: 1, length: 1, value: T }
+      - { name: count, at: 2, length: 8, type: number, pad: '0', align: right }
+      - { name: total, at: 10, length: 18, type: number, scale: 2, pad: '0', align: right }
+checks:
+  - { field: trailer.count, equals: { count: detail } }
+  - { field: trailer.total, equals: { sum: detail.amount } }

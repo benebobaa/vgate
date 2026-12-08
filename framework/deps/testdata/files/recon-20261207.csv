@@ -1,0 +1,3 @@
+transfer_id,clearing_ref,amount,currency,status,settled_on,reason
+TR-0001,CH884201,125000.50,IDR,SETTLED,2026-12-07,
+TR-0002,CH884202,0.10,USD,REJECTED,2026-12-07,"unknown account, closed"

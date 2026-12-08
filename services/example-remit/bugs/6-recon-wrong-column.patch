@@ -1,0 +1,11 @@
+--- a/services/example-remit/app/server.ts
++++ b/services/example-remit/app/server.ts
+@@ -806,7 +806,7 @@
+ 
+   const entries: Array<{ transferId: string; amountMinor: bigint; status: string }> = [];
+   for (const [index, row] of rows.slice(1).entries()) {
+-    const [transferId, valueDate, amount, fee, status] = row;
++    const [transferId, valueDate, fee, amount, status] = row;
+     const amountMinor = toMinor(amount ?? '');
+     if (
+       row.length !== RECON_HEADER.length ||

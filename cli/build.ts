@@ -104,6 +104,10 @@ function compile(outfile: string, bunTarget?: string): void {
     // The gate must give the same answer everywhere: no stray .env or bunfig.toml of the cwd may change it.
     '--no-compile-autoload-dotenv',
     '--no-compile-autoload-bunfig',
+    // ssh2 (SFTP drift and record) loads these native addons only optionally, inside try/catch, and works without
+    // them; a compiled binary cannot carry another platform's addon anyway.
+    '--external',
+    'cpu-features',
     ...(bunTarget ? ['--target', bunTarget] : []),
     join(buildDir, 'entry.ts'),
     '--outfile',

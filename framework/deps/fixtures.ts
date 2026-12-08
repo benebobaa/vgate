@@ -68,7 +68,7 @@ export interface DepsWorkerFixtures {
 }
 
 /** Appends the stub records of this worker to the run's observed feed, for the provider-coverage report. */
-function stubRecorder(workerIndex: number): (record: StubRecord) => void {
+export function stubRecorder(workerIndex: number): (record: StubRecord) => void {
   const dir = resolve(reportsDir, 'observed');
   // `.ndjson`, not `.jsonl`: the response-coverage gate reads every .jsonl in this folder as a response.
   const file = resolve(dir, `${process.env.RUN_ID ?? 'run'}-w${workerIndex}.stubs.ndjson`);

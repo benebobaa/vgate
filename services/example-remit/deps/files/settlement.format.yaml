@@ -1,0 +1,32 @@
+# The nightly settlement file example-remit writes for the fictional clearing house: a header, one detail line per
+# settled transfer of the value date, a trailer with the control totals. Fixed width, ASCII, CRLF.
+format: fixed-width
+encoding: ascii
+lineEnding: crlf
+finalLineEnding: required
+records:
+  - type: header
+    when: { at: 1, value: H }
+    occurs: first
+    fields:
+      - { name: recordType, at: 1, length: 1, value: H }
+      - { name: fileDate, at: 2, length: 8, type: date, pattern: YYYYMMDD }
+  - type: detail
+    when: { at: 1, value: D }
+    fields:
+      - { name: recordType, at: 1, length: 1, value: D }
+      - { name: transferId, at: 2, length: 20, type: text, pattern: 'TRF-[0-9A-F]{16}' }
+      - { name: valueDate, at: 22, length: 8, type: date, pattern: YYYYMMDD }
+      - { name: amount, at: 30, length: 15, type: number, scale: 2, pad: '0', align: right }
+      - { name: currency, at: 45, length: 3, type: code, enum: [IDR] }
+      - { name: creditAccount, at: 48, length: 16, type: text, pattern: '[0-9]{16}' }
+  - type: trailer
+    when: { at: 1, value: T }
+    occurs: last
+    fields:
+      - { name: recordType, at: 1, length: 1, value: T }
+      - { name: count, at: 2, length: 8, type: number, pad: '0', align: right }
+      - { name: total, at: 10, length: 18, type: number, scale: 2, pad: '0', align: right }
+checks:
+  - { field: trailer.count, equals: { count: detail } }
+  - { field: trailer.total, equals: { sum: detail.amount } }

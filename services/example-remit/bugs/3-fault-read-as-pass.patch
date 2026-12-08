@@ -1,0 +1,12 @@
+--- a/services/example-remit/app/server.ts
++++ b/services/example-remit/app/server.ts
+@@ -261,8 +261,7 @@
+   }
+ 
+   if (findElement(text, SOAP_NS, 'Fault') !== undefined) {
+-    if (findElement(text, KYC_NS, 'UnknownCustomerFault') !== undefined)
+-      throw new Reject(422, 'unknown_customer', 'the customer is not known to the screening service');
++    if (findElement(text, KYC_NS, 'UnknownCustomerFault') !== undefined) return;
+     if (findElement(text, KYC_NS, 'ServiceUnavailableFault') !== undefined) throw unavailable('it reported a fault');
+     throw unavailable('it answered with a fault this service does not know');
+   }

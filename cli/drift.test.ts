@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { createServer as createTcpServer, type AddressInfo, type Server as TcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { parse } from 'yaml';
 import { loadService } from '../framework/config.ts';
+import { startMemorySftp, type MemorySftp } from '../framework/deps/sftp-memory-server.ts';
+import { decode, encode, readFrames } from '../framework/iso8583/codec.ts';
+import { parseSpec } from '../framework/iso8583/spec.ts';
 import { readProject } from '../framework/project.ts';
-import { checkSandbox, describe as explain, drift, sandboxesOf } from './drift.ts';
+import { startIso8583Simulator, type RunningSimulator } from '../framework/sim/server.ts';
+import { buildEnvelope, buildFaultEnvelope } from '../framework/soap/envelope.ts';
+import { checkSandbox, describe as explain, drift, redact, sandboxesOf } from './drift.ts';
 import { EXIT, UsageError } from './output.ts';
 
 // The provider's contract, inline: the self-tests also run inside users' projects, where no reference service exists.
@@ -55,9 +60,15 @@ components:
 `;
 const dirs: string[] = [];
 const servers: Server[] = [];
-after(() => {
-  dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true }));
+const tcpServers: TcpServer[] = [];
+const sims: RunningSimulator[] = [];
+const sftps: MemorySftp[] = [];
+after(async () => {
+  for (const sftp of sftps) await sftp.close();
+  for (const sim of sims) await sim.close();
+  for (const tcp of tcpServers) await new Promise<void>((done) => tcp.close(() => done()));
   servers.forEach((server) => server.close());
+  dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true }));
 });
 
 /** A stand-in for the provider's sandbox: answers POST /charges (or `path`) with `charge`. */
@@ -126,6 +137,7 @@ describe('drift: reading the sandboxes', () => {
       undefined,
       env,
     );
+    assert.equal(sandbox.kind, 'http-stub');
     assert.equal(sandbox.headers.Authorization, 'Bearer sandbox-key');
     assert.deepEqual(
       sandbox.requests.map((r) => r.operation),
@@ -267,5 +279,458 @@ describe('vgate drift against a sandbox', () => {
     const root = project(compliant);
     writeFileSync(join(root, 'regression/orders/service.yaml'), 'name: orders\nenvironments:\n  local: {}\n');
     await assert.rejects(drift(readProject(root), { env: 'local' }), /declares a sandbox/);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// M6 legacy kinds: SOAP, ISO 8583, SFTP
+
+const KYC_WSDL = `<?xml version="1.0" encoding="UTF-8"?>
+<wsdl:definitions
+  xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/"
+  xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"
+  xmlns:xs="http://www.w3.org/2001/XMLSchema"
+  xmlns:tns="urn:example:kyc"
+  targetNamespace="urn:example:kyc">
+  <wsdl:types>
+    <xs:schema targetNamespace="urn:example:kyc" elementFormDefault="qualified">
+      <xs:element name="ScreenRequest">
+        <xs:complexType><xs:sequence><xs:element name="customerId" type="xs:string"/></xs:sequence></xs:complexType>
+      </xs:element>
+      <xs:element name="ScreenResponse">
+        <xs:complexType><xs:sequence><xs:element name="decision" type="xs:string"/></xs:sequence></xs:complexType>
+      </xs:element>
+      <xs:element name="UnknownCustomerFault">
+        <xs:complexType><xs:sequence><xs:element name="customerId" type="xs:string"/></xs:sequence></xs:complexType>
+      </xs:element>
+    </xs:schema>
+  </wsdl:types>
+  <wsdl:message name="ScreenIn"><wsdl:part name="body" element="tns:ScreenRequest"/></wsdl:message>
+  <wsdl:message name="ScreenOut"><wsdl:part name="body" element="tns:ScreenResponse"/></wsdl:message>
+  <wsdl:message name="UnknownMsg"><wsdl:part name="detail" element="tns:UnknownCustomerFault"/></wsdl:message>
+  <wsdl:portType name="KycPort">
+    <wsdl:operation name="ScreenCustomer">
+      <wsdl:input message="tns:ScreenIn"/>
+      <wsdl:output message="tns:ScreenOut"/>
+      <wsdl:fault name="UnknownCustomer" message="tns:UnknownMsg"/>
+    </wsdl:operation>
+  </wsdl:portType>
+  <wsdl:binding name="KycSoap" type="tns:KycPort">
+    <soap:binding style="document" transport="http://schemas.xmlsoap.org/soap/http"/>
+    <wsdl:operation name="ScreenCustomer">
+      <soap:operation soapAction="urn:example:kyc/ScreenCustomer"/>
+      <wsdl:input><soap:body use="literal"/></wsdl:input>
+      <wsdl:output><soap:body use="literal"/></wsdl:output>
+      <wsdl:fault name="UnknownCustomer"><soap:fault name="UnknownCustomer" use="literal"/></wsdl:fault>
+    </wsdl:operation>
+  </wsdl:binding>
+  <wsdl:service name="KycService">
+    <wsdl:port name="KycSoapPort" binding="tns:KycSoap">
+      <soap:address location="http://127.0.0.1/soap/kyc"/>
+    </wsdl:port>
+  </wsdl:service>
+</wsdl:definitions>
+`;
+
+const COREBANK_SPEC = `iso8583: 1987
+frame: { prefix: 2, encoding: binary }
+mti: { encoding: ascii }
+bitmap: { encoding: binary }
+fields:
+  2: { name: pan, type: n, length: 19, variable: LL, sensitive: pan }
+  3: { name: processingCode, type: n, length: 6 }
+  4: { name: amount, type: n, length: 12 }
+  7: { name: transmissionDateTime, type: n, length: 10, format: MMDDhhmmss }
+  11: { name: stan, type: n, length: 6 }
+  37: { name: rrn, type: an, length: 12 }
+  39: { name: responseCode, type: an, length: 2 }
+  41: { name: terminalId, type: ans, length: 8 }
+messages:
+  '0200': { name: Debit, required: [2, 3, 4, 7, 11, 37, 41], answer: '0210' }
+  '0210': { name: DebitResp, required: [3, 4, 7, 11, 37, 39, 41], responseCodes: ['00', '51', '91', '96'] }
+echo: [11, 37, 41]
+`;
+
+const RECON_FORMAT = `format: csv
+encoding: utf-8
+lineEnding: lf
+columns:
+  - { name: transferId, type: text }
+  - { name: status, type: code, enum: [SETTLED, REJECTED] }
+`;
+
+async function startSoapServer(handler: (body: string) => { status: number; xml: string }): Promise<string> {
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk: Buffer) => (body += chunk.toString()));
+    req.on('end', () => {
+      const reply = handler(body);
+      res.writeHead(reply.status, { 'content-type': 'text/xml; charset=utf-8' }).end(reply.xml);
+    });
+  });
+  servers.push(server);
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}/soap/kyc`;
+}
+
+describe('drift: soap-stub sandbox', () => {
+  function soapProject(url: string, faultLine = ''): string {
+    const root = mkdtempSync(join(tmpdir(), 'vgate-drift-soap-'));
+    dirs.push(root);
+    writeFileSync(join(root, 'vgate.yaml'), 'version: 0.4.0\nservicesDir: services\n');
+    mkdirSync(join(root, 'services/remit/deps/kyc'), { recursive: true });
+    writeFileSync(join(root, 'services/remit/deps/kyc/screening.wsdl'), KYC_WSDL);
+    writeFileSync(
+      join(root, 'services/remit/service.yaml'),
+      [
+        'name: remit',
+        'environments:',
+        '  local:',
+        '    dependencies:',
+        '      kyc:',
+        '        kind: soap-stub',
+        '        adminUrl: http://127.0.0.1:1',
+        '        contract: deps/kyc/screening.wsdl',
+        '        sandbox:',
+        `          url: ${url}`,
+        "          headers: { Authorization: 'Bearer ${KYC_SANDBOX_KEY:-secret-soap-key}' }",
+        '          requests:',
+        '            - operation: ScreenCustomer',
+        '              body: \'<ScreenRequest xmlns="urn:example:kyc"><customerId>cust-1</customerId></ScreenRequest>\'',
+        faultLine,
+      ].join('\n'),
+    );
+    return root;
+  }
+
+  it('passes on a valid SOAP response and on an expected documented fault', async () => {
+    const okUrl = await startSoapServer(() => ({
+      status: 200,
+      xml: buildEnvelope('1.1', '<ScreenResponse xmlns="urn:example:kyc"><decision>CLEAR</decision></ScreenResponse>'),
+    }));
+    const okRes = await drift(readProject(soapProject(okUrl)), { env: 'local' });
+    assert.equal(okRes.exitCode, EXIT.ok, okRes.summary);
+
+    const faultUrl = await startSoapServer(() => ({
+      status: 500,
+      xml: buildFaultEnvelope('1.1', {
+        code: 'soap:Client',
+        reason: 'not found',
+        detailXml:
+          '<UnknownCustomerFault xmlns="urn:example:kyc"><customerId>cust-1</customerId></UnknownCustomerFault>',
+      }),
+    }));
+    const faultRes = await drift(readProject(soapProject(faultUrl, '              fault: UnknownCustomer')), {
+      env: 'local',
+    });
+    assert.equal(faultRes.exitCode, EXIT.ok, faultRes.summary);
+  });
+
+  it('reports refused (exit 3) on an unrequested SOAP fault and drift (exit 1) on an XSD violation or undocumented fault', async () => {
+    const unrequestedFaultUrl = await startSoapServer(() => ({
+      status: 500,
+      xml: buildFaultEnvelope('1.1', {
+        code: 'soap:Client',
+        reason: 'not found',
+        detailXml:
+          '<UnknownCustomerFault xmlns="urn:example:kyc"><customerId>cust-1</customerId></UnknownCustomerFault>',
+      }),
+    }));
+    const refused = await drift(readProject(soapProject(unrequestedFaultUrl)), { env: 'local' });
+    assert.equal(refused.exitCode, EXIT.notReady, refused.summary);
+    assert.match((refused.text ?? []).join('\n'), /refused.*UnknownCustomer/s);
+
+    const badXsdUrl = await startSoapServer(() => ({
+      status: 200,
+      xml: buildEnvelope(
+        '1.1',
+        '<ScreenResponse xmlns="urn:example:kyc"><decision>CLEAR</decision><unexpected>1</unexpected></ScreenResponse>',
+      ),
+    }));
+    const drifted = await drift(readProject(soapProject(badXsdUrl)), { env: 'local' });
+    assert.equal(drifted.exitCode, EXIT.failed, drifted.summary);
+
+    const undocFaultUrl = await startSoapServer(() => ({
+      status: 500,
+      xml: buildFaultEnvelope('1.1', {
+        code: 'soap:Server',
+        reason: 'boom',
+        detailXml: '<NewUndocumentedFault xmlns="urn:example:kyc"/>',
+      }),
+    }));
+    const undoc = await drift(readProject(soapProject(undocFaultUrl)), { env: 'local' });
+    assert.equal(undoc.exitCode, EXIT.failed, undoc.summary);
+    assert.match((undoc.text ?? []).join('\n'), /undocumented SOAP fault detail/);
+  });
+
+  it('flags SOAP fault drift on HTTP 200, wrong media type, extra detail element, and undocumented response headers (reviewer soap-probe)', async () => {
+    const startRawSoap = async (status: number, contentType: string, xml: string): Promise<string> => {
+      const s = createServer((req, res) => {
+        req.resume();
+        req.on('end', () => res.writeHead(status, { 'content-type': contentType }).end(xml));
+      });
+      servers.push(s);
+      await new Promise<void>((done) => s.listen(0, '127.0.0.1', done));
+      return `http://127.0.0.1:${(s.address() as AddressInfo).port}/soap/kyc`;
+    };
+
+    // Reviewer probe: documented fault + extra undocumented detail element, HTTP 200, text/html
+    const probeFaultXml =
+      `<?xml version="1.0"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body>` +
+      `<soap:Fault><faultcode>soap:Client</faultcode><faultstring>nf</faultstring><detail>` +
+      `<UnknownCustomerFault xmlns="urn:example:kyc"><customerId>c</customerId></UnknownCustomerFault>` +
+      `<NewUndocumentedThing xmlns="urn:example:kyc:v2"><cardNumber>4111111111111111</cardNumber></NewUndocumentedThing>` +
+      `</detail></soap:Fault></soap:Body></soap:Envelope>`;
+    const badFaultUrl = await startRawSoap(200, 'text/html', probeFaultXml);
+    const badFaultRes = await drift(readProject(soapProject(badFaultUrl, '              fault: UnknownCustomer')), {
+      env: 'local',
+    });
+    assert.equal(badFaultRes.exitCode, EXIT.failed, badFaultRes.summary);
+    const badText = (badFaultRes.text ?? []).join('\n');
+    assert.match(badText, /HTTP 200 \(expected 500\)/);
+    assert.match(badText, /Content-Type "text\/html"/);
+    assert.match(badText, /only the documented detail element/);
+
+    // Undocumented SOAP header element on an otherwise valid normal response -> drift
+    const headerRespXml = buildEnvelope(
+      '1.1',
+      '<ScreenResponse xmlns="urn:example:kyc"><decision>CLEAR</decision></ScreenResponse>',
+      ['<ExtraTrace xmlns="urn:example:kyc"><id>t1</id></ExtraTrace>'],
+    );
+    const extraHeaderUrl = await startRawSoap(200, 'text/xml; charset=utf-8', headerRespXml);
+    const extraHeaderRes = await drift(readProject(soapProject(extraHeaderUrl)), { env: 'local' });
+    assert.equal(extraHeaderRes.exitCode, EXIT.failed, extraHeaderRes.summary);
+    assert.match((extraHeaderRes.text ?? []).join('\n'), /undocumented output SOAP header/);
+  });
+
+  it('masks PANs quoted by xs:int validator, spaced Amex numbers, and JWTs in drift.json and stdout', async () => {
+    // Reviewer soap-probe2: xs:int element quoting a 16-digit PAN in libxml2's error message
+    const intWsdl = KYC_WSDL.replace('name="decision" type="xs:string"', 'name="decision" type="xs:int"');
+    const url = await startSoapServer(() => ({
+      status: 200,
+      xml: buildEnvelope(
+        '1.1',
+        '<ScreenResponse xmlns="urn:example:kyc"><decision>4111111111111111</decision></ScreenResponse>',
+      ),
+    }));
+    const root = soapProject(url);
+    writeFileSync(join(root, 'services/remit/deps/kyc/screening.wsdl'), intWsdl);
+    const res = await drift(readProject(root), { env: 'local' });
+    assert.equal(res.exitCode, EXIT.failed);
+    const reportText = readFileSync(join(root, 'reports/drift.json'), 'utf8');
+    const stdoutText = [res.summary, ...(res.text ?? [])].join('\n');
+    for (const output of [reportText, stdoutText]) {
+      assert.ok(!output.includes('4111111111111111'), `clear PAN leaked in output: ${output}`);
+      assert.ok(output.includes('411111******1111'), `expected masked PAN in output: ${output}`);
+    }
+
+    // Spaced Amex 4-6-5 PAN and JWT in a SOAP fault string
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.signature';
+    const jwtFaultUrl = await startSoapServer(() => ({
+      status: 500,
+      xml: buildFaultEnvelope('1.1', {
+        code: 'soap:Client',
+        reason: `bad token ${jwt} for card 3782 822463 10005`,
+        detailXml: '<UnknownCustomerFault xmlns="urn:example:kyc"><customerId>c</customerId></UnknownCustomerFault>',
+      }).replace(/<detail>[\s\S]*?<\/detail>/, ''),
+    }));
+    const jwtRes = await drift(readProject(soapProject(jwtFaultUrl)), { env: 'local' });
+    assert.equal(jwtRes.exitCode, EXIT.notReady);
+    const jwtOut = [
+      jwtRes.summary,
+      ...(jwtRes.text ?? []),
+      readFileSync(join(root, 'reports/drift.json'), 'utf8'),
+    ].join('\n');
+    assert.ok(!jwtOut.includes(jwt), 'JWT leaked in fault string');
+    assert.ok(!jwtOut.includes('3782 822463 10005'), 'spaced Amex PAN leaked in fault string');
+    assert.ok(jwtOut.includes('378282*****0005'));
+    assert.ok(jwtOut.includes('<redacted>'));
+    assert.equal(redact(`card 3782 822463 10005 token ${jwt}`, []), 'card 378282*****0005 token <redacted>');
+  });
+});
+
+describe('drift: iso8583-stub sandbox', () => {
+  const spec = parseSpec(parse(COREBANK_SPEC));
+
+  function isoProject(host: string, port: number, extraMsg = ''): string {
+    const root = mkdtempSync(join(tmpdir(), 'vgate-drift-iso-'));
+    dirs.push(root);
+    writeFileSync(join(root, 'vgate.yaml'), 'version: 0.4.0\nservicesDir: services\n');
+    mkdirSync(join(root, 'services/remit/deps'), { recursive: true });
+    writeFileSync(join(root, 'services/remit/deps/corebank.iso8583.yaml'), COREBANK_SPEC);
+    writeFileSync(
+      join(root, 'services/remit/service.yaml'),
+      [
+        'name: remit',
+        'environments:',
+        '  local:',
+        '    dependencies:',
+        '      corebank:',
+        '        kind: iso8583-stub',
+        '        adminUrl: http://127.0.0.1:1',
+        '        spec: deps/corebank.iso8583.yaml',
+        '        sandbox:',
+        `          host: ${host}`,
+        `          port: ${port}`,
+        '          timeoutMs: 3000',
+        '          messages:',
+        "            - mti: '0200'",
+        '              pad: true',
+        '              fields:',
+        "                2: '4000001234560001'",
+        "                3: '000000'",
+        "                4: '10000'",
+        "                7: '1207120000'",
+        "                11: '000042'",
+        "                37: 'REF000000042'",
+        "                41: 'TERM0001'",
+        extraMsg,
+      ].join('\n'),
+    );
+    return root;
+  }
+
+  it('passes on a compliant answer, returns refused (exit 3) on host-refusal code 91 unless named, and fails (exit 1) on undocumented answer drift', async () => {
+    const sim = await startIso8583Simulator({ spec });
+    sims.push(sim);
+
+    // 1. Register compliant 00 answer -> ok
+    const stubResp = await fetch(`${sim.adminUrl}/__admin/stubs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mti: '0200',
+        match: { 11: '000042' },
+        answer: { fields: { 3: '000000', 4: '000000010000', 7: '1207120000', 39: '00' } },
+      }),
+    });
+    assert.equal(stubResp.status, 201);
+    const { id: okId } = (await stubResp.json()) as { id: string };
+    const okRes = await drift(readProject(isoProject(sim.host, sim.tcpPort)), { env: 'local' });
+    assert.equal(okRes.exitCode, EXIT.ok, okRes.summary);
+    await fetch(`${sim.adminUrl}/__admin/stubs/${okId}`, { method: 'DELETE' });
+
+    // 2. Register host-refusal code 91 -> refused (exit 3) when message did not name responseCode: '91'
+    await fetch(`${sim.adminUrl}/__admin/stubs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mti: '0200',
+        match: { 11: '000042' },
+        answer: { fields: { 3: '000000', 4: '000000010000', 7: '1207120000', 39: '91' } },
+      }),
+    });
+    const refusedRes = await drift(readProject(isoProject(sim.host, sim.tcpPort)), { env: 'local' });
+    assert.equal(refusedRes.exitCode, EXIT.notReady, refusedRes.summary);
+    assert.match((refusedRes.text ?? []).join('\n'), /refusal response code "91"/);
+
+    // Explicitly naming responseCode: '91' compares it -> ok
+    const namedRes = await drift(readProject(isoProject(sim.host, sim.tcpPort, "              responseCode: '91'")), {
+      env: 'local',
+    });
+    assert.equal(namedRes.exitCode, EXIT.ok, namedRes.summary);
+
+    // 3. Raw TCP host sending undocumented response code 88 -> drift (exit 1)
+    const driftSpec = parseSpec(parse(COREBANK_SPEC.replace("'96']", "'96', '88']")));
+    const rawHost = createTcpServer((socket) => {
+      void (async () => {
+        for await (const frame of readFrames(spec, socket)) {
+          const req = decode(spec, frame);
+          const wire = encode(driftSpec, {
+            mti: '0210',
+            fields: {
+              3: req.fields[3],
+              4: req.fields[4],
+              7: req.fields[7],
+              11: req.fields[11],
+              37: req.fields[37],
+              39: '88',
+              41: req.fields[41],
+            },
+          });
+          socket.write(wire);
+        }
+      })();
+    });
+    tcpServers.push(rawHost);
+    await new Promise<void>((done) => rawHost.listen(0, '127.0.0.1', done));
+    const badPort = (rawHost.address() as AddressInfo).port;
+    const drifted = await drift(readProject(isoProject('127.0.0.1', badPort)), { env: 'local' });
+    assert.equal(drifted.exitCode, EXIT.failed, drifted.summary);
+    assert.match((drifted.text ?? []).join('\n'), /response code "88" is not documented/);
+  });
+});
+
+describe('drift: sftp sandbox', () => {
+  function sftpProject(url: string, hostKey?: string, glob = 'recon-*.csv'): string {
+    const root = mkdtempSync(join(tmpdir(), 'vgate-drift-files-'));
+    dirs.push(root);
+    writeFileSync(join(root, 'vgate.yaml'), 'version: 0.4.0\nservicesDir: services\n');
+    mkdirSync(join(root, 'services/remit/deps/files'), { recursive: true });
+    writeFileSync(join(root, 'services/remit/deps/files/recon.format.yaml'), RECON_FORMAT);
+    writeFileSync(
+      join(root, 'services/remit/service.yaml'),
+      [
+        'name: remit',
+        'environments:',
+        '  local:',
+        '    dependencies:',
+        '      drop:',
+        '        kind: sftp',
+        `        url: '${url}'`,
+        '        folders:',
+        '          inbound: { format: deps/files/recon.format.yaml }',
+        '        sandbox:',
+        `          url: '${url}'`,
+        ...(hostKey !== undefined ? [`          hostKey: '${hostKey}'`] : []),
+        '          folder: inbound',
+        `          files: '${glob}'`,
+      ].join('\n'),
+    );
+    return root;
+  }
+
+  it('refuses SFTP drift without a pinned hostKey (UsageError)', async () => {
+    const server = await startMemorySftp({ folders: ['inbound'], password: 'sftp-secret-password' });
+    sftps.push(server);
+    await assert.rejects(drift(readProject(sftpProject(server.url, undefined)), { env: 'local' }), UsageError);
+  });
+
+  it('checks the newest matching file against the format, refuses when none match, and masks password on hostKey mismatch', async () => {
+    const server = await startMemorySftp({ folders: ['inbound'], password: 'sftp-secret-password' });
+    sftps.push(server);
+
+    // 1. No matching file -> refused (exit 3)
+    const emptyRes = await drift(readProject(sftpProject(server.url, server.hostKey)), { env: 'local' });
+    assert.equal(emptyRes.exitCode, EXIT.notReady, emptyRes.summary);
+    assert.match((emptyRes.text ?? []).join('\n'), /refused.*no file matching/s);
+
+    // 2. Older broken file + newer valid file -> picks newest -> ok (exit 0)
+    server.files.set('inbound/recon-20261206.csv', {
+      data: Buffer.from('transferId,status\nT1,UNKNOWN_STATUS\n'),
+      mtime: 1000,
+    });
+    server.files.set('inbound/recon-20261207.csv', {
+      data: Buffer.from('transferId,status\nT2,SETTLED\n'),
+      mtime: 2000,
+    });
+    const okRes = await drift(readProject(sftpProject(server.url, server.hostKey)), { env: 'local' });
+    assert.equal(okRes.exitCode, EXIT.ok, okRes.summary);
+    assert.match((okRes.text ?? []).join('\n'), /inbound\/recon-20261207\.csv/);
+
+    // 3. Newer file breaks format -> drift (exit 1)
+    server.files.set('inbound/recon-20261208.csv', {
+      data: Buffer.from('transferId,status\nT3,BROKEN\n'),
+      mtime: 3000,
+    });
+    const driftRes = await drift(readProject(sftpProject(server.url, server.hostKey)), { env: 'local' });
+    assert.equal(driftRes.exitCode, EXIT.failed, driftRes.summary);
+
+    // 4. Wrong host key -> unreachable (exit 3), password never leaked
+    const wrongKey = `SHA256:${'A'.repeat(43)}`;
+    const mismatchRes = await drift(readProject(sftpProject(server.url, wrongKey)), { env: 'local' });
+    assert.equal(mismatchRes.exitCode, EXIT.notReady, mismatchRes.summary);
+    const output = [...(mismatchRes.text ?? []), JSON.stringify(mismatchRes.data)].join('\n');
+    assert.ok(!output.includes('sftp-secret-password'), 'SFTP password must never appear in drift output');
   });
 });

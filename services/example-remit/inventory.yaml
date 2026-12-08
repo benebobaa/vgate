@@ -1,0 +1,345 @@
+# Test plan of example-remit: an invented domestic transfer service (Postgres, a stubbed SOAP screening service, a stubbed
+# ISO 8583 core banking host, an IBM MQ clearing house and an SFTP drop folder; every provider is invented).
+service: example-remit
+contract: openapi.yaml
+backend: { repo: ., commit: none }
+
+sources:
+  - openapi.yaml
+  - README.md
+  - deps/kyc/kyc.wsdl
+  - deps/kyc/kyc-types.xsd
+  - deps/corebank.iso8583.yaml
+  - deps/clearing/pacs008.xsd
+  - deps/clearing/pacs002.xsd
+  - deps/files/settlement.format.yaml
+  - deps/files/recon.format.yaml
+
+personas:
+  ops: { kind: seeded, role: service }
+  anonymous: { kind: none, state: no X-Api-Key }
+
+dependencies:
+  kyc:
+    {
+      kind: soap-stub,
+      contract: deps/kyc/kyc.wsdl,
+      isolation: every stub and call matches ScreenCustomerRequest/customerId,
+    }
+  corebank: { kind: iso8583-stub, spec: deps/corebank.iso8583.yaml, isolation: every stub and call matches field 2 }
+  clearing:
+    {
+      kind: ibmmq,
+      queues: [CLEARING.OUT, CLEARING.IN],
+      isolation: messages are found by the transfer id,
+      the account number or a report's original end-to-end id,
+    }
+  drop:
+    {
+      kind: sftp,
+      folders: [outbound, inbound],
+      isolation: a settlement file per value date that is unique to the test and the run (2030-2099),
+      a reconciliation file per unique name,
+    }
+
+conventions:
+  rules:
+    - rule: every response carries a UUID X-Request-Id, a JSON body where there is one, UTC datetimes
+      sources: [README.md]
+      checkedBy: framework client on every call (service.yaml rules)
+    - rule: every stubbed provider answer is documented by the provider's contract, and every request, message and file the service produces conforms to it
+      sources:
+        [deps/kyc/kyc.wsdl, deps/corebank.iso8583.yaml, deps/clearing/pacs008.xsd, deps/files/settlement.format.yaml]
+      checkedBy: framework/soap, framework/iso8583, framework/deps/ibmmq.ts and framework/deps/sftp.ts on every stub, call, message and file a test touches
+    - rule: nothing is debited unless screening says CLEAR, and a debit the host does not answer is reversed
+      sources: [README.md]
+      checkedBy: TRF-422-*, TRF-503-KYC-*, TRF-504-*
+
+operations:
+  - id: health
+    operation: GET /health
+    area: HLT
+    permission: null
+    responses: { '200': [] }
+    scenarios:
+      - id: HLT-200
+        title: answers UP without a key
+        as: anonymous
+        expect: { status: 200 }
+        sources: [openapi.yaml health]
+
+  - id: createTransfer
+    operation: POST /transfers
+    area: TRF
+    permission: ops
+    request: TransferRequest
+    responses: { '201': [], '400': [], '401': [], '402': [], '403': [], '422': [], '503': [], '504': [] }
+    scenarios:
+      - id: TRF-201
+        title: screens the sender, debits with a 0200 in sen, puts the pacs.008 on CLEARING.OUT and stores SENT
+        as: ops
+        expect:
+          status: 201
+          downstream:
+            [
+              one ScreenCustomer,
+              one 0200 with field 4 in sen,
+              no 0420,
+              one pacs.008 checked against its XSD and its values,
+            ]
+          state: [one transfers row with status SENT]
+        sources: [openapi.yaml createTransfer, deps/corebank.iso8583.yaml, deps/clearing/pacs008.xsd]
+      - id: TRF-ISO-AMOUNT
+        title: field 4 of the 0200 is the amount in sen, zero-padded to 12 digits, from 0.01 to 9999999999.99
+        as: ops
+        expect: { status: 201, downstream: [one 0200 whose field 4 is exact, a pacs.008 with the same amount] }
+        sources: [deps/corebank.iso8583.yaml 4]
+      - id: TRF-402
+        title: a 0210 with response code 51 returns 402 insufficient_funds and keeps nothing
+        as: ops
+        expect: { status: 402, state: [no row], downstream: [no pacs.008] }
+        sources: [deps/corebank.iso8583.yaml 0210 responseCodes]
+      - id: TRF-403
+        title: a 0210 with response code 05 returns 403 declined and keeps nothing
+        as: ops
+        expect: { status: 403, state: [no row], downstream: [no pacs.008] }
+        sources: [deps/corebank.iso8583.yaml 0210 responseCodes]
+      - id: TRF-503-HOST-91
+        title: a 0210 with response code 91 returns 503 and keeps nothing
+        as: ops
+        expect: { status: 503, state: [no row], downstream: [no 0420, no pacs.008] }
+        sources: [deps/corebank.iso8583.yaml 0210 responseCodes]
+      - id: TRF-503-HOST-96
+        title: a 0210 with response code 96 returns 503 and keeps nothing
+        as: ops
+        expect: { status: 503, state: [no row], downstream: [no 0420, no pacs.008] }
+        sources: [deps/corebank.iso8583.yaml 0210 responseCodes]
+      - id: TRF-504-REVERSAL
+        title: a debit the host never answers is reversed with a 0420 carrying the same data, and returns 504
+        as: ops
+        expect:
+          {
+            status: 504,
+            state: [row REVERSED],
+            downstream: [one 0200, one 0420 with the same fields 2 3 4 11 37 41, no pacs.008],
+          }
+        sources: [deps/corebank.iso8583.yaml 0420 0430, README.md]
+      - id: TRF-504-REVERSAL-PENDING
+        title: a reversal the host never confirms leaves REVERSAL_PENDING and is sent once
+        as: ops
+        expect: { status: 504, state: [row REVERSAL_PENDING], downstream: [one 0420] }
+        sources: [README.md]
+      - id: TRF-503-PUT-FAILS
+        title: a debit made and the clearing queue silent returns 503 with the transfer id, sends one 0420 with the 0200's data and stores REVERSED
+        as: ops
+        fault: the clearing container paused
+        expect:
+          { status: 503, state: [row REVERSED], downstream: [one 0200, one 0420 with the same fields 2 3 4 11 37 41] }
+        sources: [openapi.yaml createTransfer, deps/corebank.iso8583.yaml 0420 0430]
+      - id: TRF-422-REVIEW
+        title: a screening result of REVIEW returns 422 and debits nothing
+        as: ops
+        expect: { status: 422, state: [no row], downstream: [no 0200, no pacs.008] }
+        sources: [deps/kyc/kyc.wsdl ScreeningResult]
+      - id: TRF-422-BLOCKED
+        title: a screening result of BLOCKED returns 422 and debits nothing
+        as: ops
+        expect: { status: 422, state: [no row], downstream: [no 0200, no pacs.008] }
+        sources: [deps/kyc/kyc.wsdl ScreeningResult]
+      - id: TRF-422-FAULT
+        title: the UnknownCustomer fault returns 422, sends no 0200 and puts nothing on CLEARING.OUT
+        as: ops
+        expect: { status: 422, state: [no row], downstream: [no 0200, no pacs.008] }
+        sources: [deps/kyc/kyc.wsdl UnknownCustomer]
+      - id: TRF-503-KYC-FAULT
+        title: the ServiceUnavailable fault returns 503 and debits nothing
+        as: ops
+        expect: { status: 503, state: [no row], downstream: [no 0200, no pacs.008] }
+        sources: [deps/kyc/kyc.wsdl ServiceUnavailable]
+      - id: TRF-503-KYC-TIMEOUT
+        title: a screening service slower than the timeout returns 503 and debits nothing
+        as: ops
+        expect: { status: 503, state: [no row], downstream: [no 0200] }
+        sources: [README.md]
+      - id: TRF-400
+        title: refuses malformed bodies and non-JSON Content-Type without calling any provider
+        as: ops
+        expect: { status: 400, downstream: [no ScreenCustomer, no 0200] }
+        sources: [openapi.yaml TransferRequest]
+      - id: TRF-401
+        title: refuses calls without an X-Api-Key or with an unknown key
+        as: anonymous
+        expect: { status: 401, headers: [WWW-Authenticate ApiKey] }
+        sources: [openapi.yaml Unauthorized]
+      - id: CLR-IN-ACSC
+        title: an accepted report (ACSC) settles the transfer
+        as: ops
+        expect: { state: [row SETTLED] }
+        sources: [deps/clearing/pacs002.xsd, README.md]
+      - id: CLR-IN-RJCT
+        title: a rejection (RJCT) rejects the transfer and keeps its reason
+        as: ops
+        expect: { state: [row REJECTED with the reason code] }
+        sources: [deps/clearing/pacs002.xsd, README.md]
+      - id: CLR-IN-RJCT-NOREASON
+        title: a rejection without a reason still rejects the transfer, never settles it
+        as: ops
+        expect: { state: [row REJECTED, reason NARR] }
+        sources: [README.md]
+      - id: CLR-IN-UNKNOWN
+        title: a report for a transfer the service never made is dropped and the consumer carries on
+        as: ops
+        expect: { state: [the next report is applied] }
+        sources: [README.md]
+      - id: CLR-IN-FINAL
+        title: a late report never changes a transfer that is settled
+        as: ops
+        expect: { state: [row stays SETTLED] }
+        sources: [README.md]
+      - id: CLR-IN-REVERSED
+        title: a report never brings back a transfer whose debit was reversed
+        as: ops
+        expect: { state: [row stays REVERSED] }
+        sources: [README.md]
+      - id: CLR-IN-DOWNTIME
+        title: a status report sent while the service is down is applied when it is back
+        as: ops
+        fault: the app container paused
+        expect: { state: [row SETTLED] }
+        sources: [README.md]
+      - id: KYC-CONTRACT
+        title: a screening stub the WSDL does not document is refused
+        as: null
+        expect: { framework: StubViolation for an undocumented result, element, fault and operation }
+        sources: [deps/kyc/kyc.wsdl]
+      - id: HOST-CONTRACT
+        title: a core banking stub the ISO 8583 specification does not document is refused
+        as: null
+        expect: { framework: StubViolation for an undocumented response code, echo field, field and answer }
+        sources: [deps/corebank.iso8583.yaml]
+      - id: FILES-CONTRACT
+        title: the inbound folder refuses a CSV its format rejects
+        as: null
+        expect: { framework: FileRefused for a status, amount, fee, date or id the format rejects }
+        sources: [deps/files/recon.format.yaml]
+
+  - id: getTransfer
+    operation: GET /transfers/{transferId}
+    area: GET
+    permission: ops
+    responses: { '200': [], '401': [], '404': [] }
+    scenarios:
+      - id: GET-200
+        title: returns the stored transfer
+        as: ops
+        expect: { status: 200 }
+        sources: [openapi.yaml getTransfer]
+      - id: GET-404
+        title: returns 404 for an unknown id or a malformed one
+        as: ops
+        expect: { status: 404 }
+        sources: [openapi.yaml getTransfer]
+      - id: GET-401
+        title: refuses a call without a key
+        as: anonymous
+        expect: { status: 401 }
+        sources: [openapi.yaml Unauthorized]
+
+  - id: runSettlement
+    operation: POST /jobs/settlement
+    area: JOB
+    permission: ops
+    request: SettlementRequest
+    responses: { '200': [], '400': [], '401': [], '503': [] }
+    scenarios:
+      - id: JOB-SETTLE-200
+        title: writes the settled transfers of the value date, with a trailer over exactly them
+        as: ops
+        expect:
+          status: 200
+          downstream:
+            [
+              one outbound file checked against deps/files/settlement.format.yaml,
+              trailer count and total over the details,
+            ]
+        sources: [deps/files/settlement.format.yaml checks]
+      - id: JOB-SETTLE-MANY
+        title: sums the settled amounts exactly, to the sen
+        as: ops
+        expect: { status: 200, downstream: [trailer total equal to the exact decimal sum] }
+        sources: [deps/files/settlement.format.yaml checks]
+      - id: JOB-SETTLE-EMPTY
+        title: a value date with nothing settled still gets a file, with a zero trailer
+        as: ops
+        expect: { status: 200, downstream: [header and a zero trailer] }
+        sources: [deps/files/settlement.format.yaml]
+      - id: JOB-SETTLE-RERUN
+        title: running it again replaces the file with the new count and total
+        as: ops
+        expect: { status: 200, downstream: [one file with the new trailer] }
+        sources: [README.md]
+      - id: JOB-SETTLE-400
+        title: refuses a value date that does not exist or a body with another field
+        as: ops
+        expect: { status: 400 }
+        sources: [openapi.yaml SettlementRequest]
+      - id: JOB-SETTLE-401
+        title: refuses a call without a key
+        as: anonymous
+        expect: { status: 401 }
+        sources: [openapi.yaml Unauthorized]
+      - id: JOB-SETTLE-503
+        title: a settlement job returns 503 when the drop folder does not answer
+        as: ops
+        fault: the drop container paused
+        expect: { status: 503 }
+        sources: [openapi.yaml runSettlement]
+
+  - id: runReconciliation
+    operation: POST /jobs/reconcile
+    area: JOB
+    permission: ops
+    request: ReconcileRequest
+    responses: { '200': [], '400': [], '401': [], '404': [], '422': [], '503': [] }
+    scenarios:
+      - id: JOB-RECON-200
+        title: matches every row of the clearing house file against the stored transfers
+        as: ops
+        expect: { status: 200, state: [matched equals the rows, no mismatches] }
+        sources: [deps/files/recon.format.yaml]
+      - id: JOB-RECON-MISMATCH
+        title: names every row that disagrees with the service, and why
+        as: ops
+        expect: { status: 200, state: [amount_mismatch, status_mismatch, unknown_transfer, duplicate_row] }
+        sources: [openapi.yaml ReconcileResult]
+      - id: JOB-RECON-422
+        title: a file the format allows but the service refuses (an amount of nothing) is 422 invalid_file, with nothing compared
+        as: ops
+        expect: { status: 422 }
+        sources: [openapi.yaml runReconciliation, deps/files/recon.format.yaml]
+      - id: JOB-RECON-EMPTY
+        title: a file with only its header matches nothing and is not an error
+        as: ops
+        expect: { status: 200 }
+        sources: [deps/files/recon.format.yaml]
+      - id: JOB-RECON-404
+        title: answers 404 for a file that is not in the inbound folder
+        as: ops
+        expect: { status: 404 }
+        sources: [openapi.yaml runReconciliation]
+      - id: JOB-RECON-400
+        title: refuses a file name that is a path, and a body with another field
+        as: ops
+        expect: { status: 400 }
+        sources: [openapi.yaml ReconcileRequest]
+      - id: JOB-RECON-401
+        title: refuses a call without a key
+        as: anonymous
+        expect: { status: 401 }
+        sources: [openapi.yaml Unauthorized]
+      - id: JOB-RECON-503
+        title: a reconciliation job returns 503 when the drop folder does not answer
+        as: ops
+        fault: the drop container paused
+        expect: { status: 503 }
+        sources: [openapi.yaml runReconciliation]

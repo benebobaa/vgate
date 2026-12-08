@@ -10,12 +10,13 @@
  */
 import { OpenApiContract } from '../http/openapi.ts';
 import type { HttpStubDependency } from './config.ts';
+import { loadRecording } from './recordings.ts';
 import { frameworkFetch } from '../http/write-guard.ts';
 
 /** JSONPath (as WireMock reads it) -> the exact value the request must carry there, e.g. `{ '$.customer': id }`. */
 export type BodyMatch = Record<string, string | number | boolean>;
 
-export interface StubSpec {
+export interface HttpManualStubSpec {
   /** `POST /charges`: an operation of the provider's contract, path as documented (templates allowed). */
   operation: string;
   /** What makes the request this test's own. Required and non-empty: a catch-all stub would steal other tests' calls. */
@@ -25,7 +26,23 @@ export interface StubSpec {
   headers?: Record<string, string>;
   /** WireMock's own delay before answering (no toxiproxy needed); use faults for outages. */
   delayMs?: number;
+  recording?: never;
 }
+
+export interface HttpRecordingStubSpec {
+  /** `POST /charges`: an operation of the provider's contract, path as documented (templates allowed). */
+  operation: string;
+  /** What makes the request this test's own. Required and non-empty: a catch-all stub would steal other tests' calls. */
+  match: BodyMatch;
+  /** Name of a recorded sandbox exchange in `<service>/deps/recordings/<dep>/<name>.json`. */
+  recording: string;
+  headers?: Record<string, string>;
+  delayMs?: number;
+  status?: never;
+  body?: never;
+}
+
+export type StubSpec = HttpManualStubSpec | HttpRecordingStubSpec;
 
 export interface RecordedCall {
   method: string;
@@ -38,11 +55,29 @@ export interface RecordedCall {
 export interface StubRecord {
   dependency: string;
   operation: string;
-  status: number;
+  /** An HTTP status; the legacy kinds record a word instead (`fault:UnknownCustomer`, an ISO 8583 response code). */
+  status: number | string;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
+
+function mergeHeaders(
+  base: Record<string, string> | undefined,
+  override: Record<string, string> | undefined,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const set = (key: string, value: string) => {
+    const lower = key.toLowerCase();
+    for (const existing of Object.keys(out)) {
+      if (existing.toLowerCase() === lower) delete out[existing];
+    }
+    out[key] = value;
+  };
+  for (const [k, v] of Object.entries(base ?? {})) set(k, v);
+  for (const [k, v] of Object.entries(override ?? {})) set(k, v);
+  return out;
+}
 
 /** A WireMock URL matcher for a documented path: templates become a regex, anything else is matched exactly. */
 export function urlMatcher(path: string): { urlPath: string } | { urlPathPattern: string } {
@@ -94,7 +129,7 @@ export function splitOperation(operation: string): { method: string; path: strin
  * Why a stub may not be created, or [] when the contract allows it. Pure: the core of the rule that a stub may not
  * lie about the provider.
  */
-export function stubViolations(contract: OpenApiContract, spec: StubSpec): string[] {
+export function stubViolations(contract: OpenApiContract, spec: HttpManualStubSpec): string[] {
   const { method, path } = splitOperation(spec.operation);
   const op = contract.operation(method, path);
   if (!op) return [`${spec.operation} is not an operation of the provider's contract`];
@@ -147,32 +182,69 @@ export class HttpStub {
 
   /** Answers the matching requests with `spec`; refuses what the provider's contract does not document. */
   async stub(spec: StubSpec): Promise<StubHandle> {
-    const violations = stubViolations(this.contract, spec);
-    if (violations.length > 0)
+    let resolved: HttpManualStubSpec;
+    let recordingName: string | undefined;
+    if ('recording' in spec && spec.recording !== undefined) {
+      if ((spec as { status?: unknown }).status !== undefined || (spec as { body?: unknown }).body !== undefined) {
+        throw new Error(
+          `Stub of ${this.name} ${spec.operation}: cannot specify status or body together with recording "${spec.recording}"`,
+        );
+      }
+      recordingName = spec.recording;
+      const recorded = loadRecording(this.config.recordings, this.name, 'http-stub', recordingName);
+      const wantOp = splitOperation(spec.operation);
+      const recOp = splitOperation(recorded.request.operation);
+      if (recOp.method !== wantOp.method || recOp.path !== wantOp.path) {
+        throw new StubViolation(
+          `Recording "${recordingName}" for ${this.name} is for ${recorded.request.operation}, not ${spec.operation}; re-record with \`vgate record\``,
+        );
+      }
+      resolved = {
+        operation: spec.operation,
+        match: spec.match,
+        status: recorded.answer.status,
+        body: recorded.answer.body,
+        headers: mergeHeaders(recorded.answer.headers, spec.headers),
+        delayMs: spec.delayMs,
+      };
+    } else {
+      resolved = spec;
+    }
+
+    const violations = stubViolations(this.contract, resolved);
+    if (violations.length > 0) {
       throw new StubViolation(
-        `Stub of ${this.name} ${spec.operation} -> ${spec.status} refused: the provider's contract ` +
-          `(${this.config.contract}) does not allow it:\n  ${violations.join('\n  ')}`,
+        recordingName !== undefined
+          ? `Recording "${recordingName}" for ${this.name} ${resolved.operation} -> ${resolved.status} no longer matches ` +
+              `the provider's contract (${this.config.contract}); re-record with \`vgate record\`:\n  ${violations.join('\n  ')}`
+          : `Stub of ${this.name} ${resolved.operation} -> ${resolved.status} refused: the provider's contract ` +
+              `(${this.config.contract}) does not allow it:\n  ${violations.join('\n  ')}`,
       );
-    const { method, path } = splitOperation(spec.operation);
+    }
+    const { method, path } = splitOperation(resolved.operation);
+    const responseHeaders = mergeHeaders(
+      resolved.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      resolved.headers,
+    );
     const response: Record<string, unknown> = {
-      status: spec.status,
-      headers: { ...(spec.body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...spec.headers },
+      status: resolved.status,
+      headers: responseHeaders,
     };
-    if (spec.body !== undefined) response.jsonBody = spec.body;
-    if (spec.delayMs) response.fixedDelayMilliseconds = spec.delayMs;
+    if (resolved.body !== undefined) response.jsonBody = resolved.body;
+    if (resolved.delayMs) response.fixedDelayMilliseconds = resolved.delayMs;
     const mapping = (await this.admin('/mappings', {
       method: 'POST',
       body: JSON.stringify({
-        request: { method, ...urlMatcher(path), bodyPatterns: bodyPatterns(spec.match) },
+        request: { method, ...urlMatcher(path), bodyPatterns: bodyPatterns(resolved.match) },
         response,
         // Ours, not WireMock's defaults: a fixed priority above any catch-all a stack may define.
         priority: 1,
-        metadata: { vgate: { dependency: this.name, operation: spec.operation } },
+        metadata: { vgate: { dependency: this.name, operation: resolved.operation } },
       }),
     })) as { id: string };
     this.created.push(mapping.id);
-    this.onStub({ dependency: this.name, operation: `${method} ${path}`, status: spec.status });
-    return new StubHandle(this, mapping.id, spec.operation, spec.match);
+    this.onStub({ dependency: this.name, operation: `${method} ${path}`, status: resolved.status });
+    return new StubHandle(this, mapping.id, resolved.operation, resolved.match);
   }
 
   /** The requests the service sent to `operation` that carry `match`, each held to the provider's request schema. */

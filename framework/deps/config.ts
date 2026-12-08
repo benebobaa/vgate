@@ -11,6 +11,7 @@
  */
 import { resolve } from 'node:path';
 import { CATALOG_DEPENDENCY_KINDS, parseCatalogDependency, type CatalogDependency } from './catalog-config.ts';
+import { LEGACY_DEPENDENCY_KINDS, parseLegacyDependency, STUB_KINDS, type LegacyDependency } from './legacy-config.ts';
 
 /** A third party or sibling service replaced by a WireMock stub that may only answer what its contract documents. */
 export interface HttpStubDependency {
@@ -21,6 +22,8 @@ export interface HttpStubDependency {
   contract: string;
   /** The toxiproxy proxy between the service and the stub, for latency and outage faults. */
   proxy?: string;
+  /** Absolute directory holding recorded sandbox answers (`<serviceDir>/deps/recordings/<dependency>`). */
+  recordings?: string;
 }
 
 export interface KafkaDependency {
@@ -42,9 +45,16 @@ export interface ToxiproxyDependency {
 }
 
 export type DependencyConfig =
-  HttpStubDependency | KafkaDependency | RedisDependency | ToxiproxyDependency | CatalogDependency;
+  HttpStubDependency | KafkaDependency | RedisDependency | ToxiproxyDependency | CatalogDependency | LegacyDependency;
 
-export const DEPENDENCY_KINDS = ['http-stub', 'kafka', 'redis', 'toxiproxy', ...CATALOG_DEPENDENCY_KINDS] as const;
+export const DEPENDENCY_KINDS = [
+  'http-stub',
+  'kafka',
+  'redis',
+  'toxiproxy',
+  ...CATALOG_DEPENDENCY_KINDS,
+  ...LEGACY_DEPENDENCY_KINDS,
+] as const;
 
 type Raw = Record<string, unknown>;
 
@@ -81,6 +91,7 @@ export function parseDependencies(
           adminUrl: text(value, 'adminUrl', at).replace(/\/$/, ''),
           contract: resolve(dir, text(value, 'contract', at)),
           proxy: typeof value.proxy === 'string' && value.proxy !== '' ? value.proxy : undefined,
+          recordings: resolve(dir, 'deps/recordings', name),
         };
         break;
       case 'kafka': {
@@ -105,8 +116,9 @@ export function parseDependencies(
         out[name] = { kind, url: text(value, 'url', at).replace(/\/$/, '') };
         break;
       default: {
-        // The catalog's kinds (mail, object stores, AWS, MySQL, MongoDB, RabbitMQ): framework/deps/catalog-config.ts.
-        const extra = parseCatalogDependency(kind, value, at);
+        // The catalog's kinds (framework/deps/catalog-config.ts) and the legacy ones (SOAP, ISO 8583, IBM MQ, SFTP:
+        // framework/deps/legacy-config.ts, docs/legacy.md).
+        const extra = parseCatalogDependency(kind, value, at) ?? parseLegacyDependency(kind, value, at, dir, name);
         if (extra) {
           out[name] = extra;
           break;
@@ -118,12 +130,16 @@ export function parseDependencies(
 
   const proxies = Object.values(out).filter((dep) => dep.kind === 'toxiproxy');
   for (const [name, dep] of Object.entries(out)) {
-    if (!disposable && (dep.kind === 'http-stub' || dep.kind === 'toxiproxy'))
+    if (!disposable && (dep.kind === 'http-stub' || dep.kind === 'toxiproxy' || STUB_KINDS.includes(dep.kind)))
       throw new Error(
         `${where}.${name}: ${dep.kind} is only allowed on a disposable environment (stubs replace and faults break ` +
           'real dependencies); set disposable: true or remove it',
       );
-    if (dep.kind === 'http-stub' && dep.proxy && proxies.length !== 1)
+    if (
+      (dep.kind === 'http-stub' || dep.kind === 'soap-stub' || dep.kind === 'iso8583-stub') &&
+      dep.proxy &&
+      proxies.length !== 1
+    )
       throw new Error(
         `${where}.${name}.proxy needs exactly one toxiproxy dependency in the environment (found ${proxies.length})`,
       );

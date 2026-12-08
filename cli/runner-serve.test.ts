@@ -18,6 +18,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -53,6 +54,18 @@ import {
 } from './runner-serve.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+/** A TCP port that was free a moment ago, as the kernel picks it. */
+function freePort(): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const server = createServer();
+    server.once('error', reject);
+    server.listen(0, () => {
+      const { port } = server.address() as AddressInfo;
+      server.close(() => resolvePort(port));
+    });
+  });
+}
 const FAST = { attempts: 2, baseMs: 1, maxMs: 5 };
 const dirs: string[] = [];
 const tmp = (prefix: string) => {
@@ -880,8 +893,9 @@ describe('runner serve: parts', () => {
 describe('runner serve: the real re-check on a tiny service', () => {
   it('reproduces a bug with the Playwright test the agent wrote, run by the runner against the commit', async () => {
     const repo = tmp('vgate-agent-tiny-');
-    // The port is baked into the fixture: the stack and the tests run with this process's environment.
-    const port = String(20_000 + Math.floor(Math.random() * 20_000));
+    // The port is baked into the fixture: the stack and the tests run with this process's environment. The kernel
+    // names a free one (a random guess collided with the ephemeral ports of tests running alongside: EADDRINUSE).
+    const port = String(await freePort());
     git(repo, 'init', '--quiet', '--initial-branch=main');
     const write = (path: string, text: string) => {
       mkdirSync(dirname(join(repo, path)), { recursive: true });

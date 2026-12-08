@@ -6,3 +6,6 @@ d19801cb1c25f1416c84f905d87ccd7dac605e3c:apps/server/src/config.ts:generic-api-k
 d19801cb1c25f1416c84f905d87ccd7dac605e3c:apps/dashboard/e2e-real/story.spec.ts:generic-api-key:19
 # Reviewed false positive in d662c67 (generic-api-key): an invented TestRail key in a test fixture, replaced next commit.
 d662c67efd100e8787c29c2dfdaf3ce2b8a35ccc:cli/testrail.test.ts:generic-api-key:42
+# Reviewed false positive in 1ec25f9 (curl-auth-user): IBM MQ's health check reads the password from its secret file at
+# run time ($(cat /run/secrets/mqAppPassword)); no secret is in the line. The line carries `gitleaks:allow` from the next commit on.
+1ec25f90d2a5a749d44d636d6c0e9c86b38a9741:framework/env/catalog/ibmmq.ts:curl-auth-user:131
