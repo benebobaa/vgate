@@ -198,12 +198,19 @@ class FakeEmulator {
     }
     const replyTo = String(sender.target?.address);
     this.#replies.set(replyTo, sender);
-    if (!this.keepManagementLinks && address !== '$cbs') setTimeout(() => sender.close(), 5);
+    if (!this.keepManagementLinks && address !== '$cbs')
+      setTimeout(() => {
+        // Dropped as a broker drops a link: no answer goes to it any more (a reply on a closed link would fail the
+        // whole connection, which is not what this models).
+        if (this.#replies.get(replyTo) === sender) this.#replies.delete(replyTo);
+        sender.close();
+      }, 5);
   }
 
   #reply(replyTo: string, correlationId: unknown, properties: Record<string, unknown>, body?: unknown): void {
     const sender = this.#replies.get(replyTo);
-    sender?.send({ correlation_id: correlationId, application_properties: properties, body: body ?? null } as never);
+    if (!sender?.is_open()) return; // a request that arrived as its reply link closed goes unanswered
+    sender.send({ correlation_id: correlationId, application_properties: properties, body: body ?? null } as never);
   }
 
   #message(ctx: EventContext): void {
