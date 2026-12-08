@@ -46,6 +46,7 @@ reach it and which contract holds it.
 | `iso8583-stub` | `iso8583-sim`  | an ISO 8583 specification (`*.iso8583.yaml`) | `iso8583.<name>` |
 | `ibmmq`        | `ibmmq`        | a schema per queue: JSON Schema or XSD       | `mq`             |
 | `sftp`         | `sftp`         | a file format per folder (`*.format.yaml`)   | `files`          |
+| `ftp`          | `ftp`          | a file format per folder (`*.format.yaml`)   | `files`          |
 
 Tests take them from `createLegacyTest<paths>()` (framework/deps/legacy-fixtures.ts), which adds them to
 `createCatalogTest`'s. The test side of each kind is parsed by framework/deps/legacy-config.ts.
@@ -205,7 +206,7 @@ environments:
 - Queue schemas are compiled when the fixture connects: an XSD that does not compile, or a JSON Schema with an
   unknown keyword or format (Ajv strict mode), stops the run instead of validating nothing.
 
-### SFTP and batch files: `sftp`
+### SFTP, FTP and batch files: `sftp`, `ftp`
 
 ```yaml
 environment:
@@ -269,6 +270,77 @@ as records (`[{ type: 'detail', transferId, amount }]`), rendered by the format,
   are summed as exact decimals, never floating point. XML files in `latin1` are validated against their XSD as the
   characters they hold.
 - Field positions (`at`, `length`) count bytes in the file's encoding.
+
+**FTP** is the same fixture over a second transport. `kind: ftp` takes the same `folders` (format, `direction`) and
+the `files` fixture behaves identically on either (an environment has one file server, SFTP or FTP): the folder,
+format, direction, atomic-drop and cleanup rules are one implementation (framework/deps/batch-files.ts) behind a small
+transport interface (list, read, write, rename, remove), and coverage rows are the same. The FTP transport is
+framework/deps/ftp.ts, on `basic-ftp` (pure JavaScript, MIT).
+
+```yaml
+environment:
+  dependencies:
+    legacy: { kind: ftp, user: remit, folders: [outbound, inbound], tls: true } # tls: explicit FTPS, optional
+environments:
+  local:
+    dependencies:
+      legacy:
+        kind: ftp
+        url: '{legacy.url}' # ftp://user:password@host:port, or ftps:// with tls
+        ca: '{legacy.certificate}' # ftps only: the one certificate that is trusted (see below)
+        passivePorts: '{legacy.passivePorts}' # announced=reachable,...: how data connections get through the edge
+        folders:
+          outbound: { format: deps/files/settlement.format.yaml, direction: out }
+          inbound: { format: deps/files/recon.format.yaml, direction: in }
+```
+
+- **The server** is `fclairamb/ftpserver:0.16.8-alpine` (MIT, amd64 and arm64), configured by a file vgate writes into
+  the run's environment directory. Options `user`, `password`, `folders` as for `sftp`, and `tls`; any other option is
+  an error (a mistyped `tsl: true` must not leave a server unencrypted). Folders are directories under the server's
+  root; the user logs in at the root.
+- **Passive mode through the edge.** A data connection goes to a port the server announces. The server announces its
+  own (a fixed range, 2122-2131, all ten published like any other port), but the edge publishes each on a host port
+  chosen for the run, so the announced number is not the one that reaches the server from the host. The kind exports
+  the map as `passivePorts` (`2122=54001,2123=54002,...`) and the helper applies it. Inside the environment the app
+  connects to `<name>:2121` and the announced ports are reached directly (the export is the identity there). Any other
+  client on the host (a host-command app) must apply the same map.
+- **`faults: true` is refused for `ftp`.** The fault proxy (the edge) would stand in front of the control port only, so
+  an app behind it would log in through the edge but its data connections would go to the edge's passive ports, where
+  nothing listens: every listing and transfer would fail, which no test could tell from a fault it injected on purpose.
+  `plan` stops with "faults on FTP would cut the data connections ... remove faults: true".
+- **Passive ports are a whitelist.** When `passivePorts` is set, the helper connects only to a port that is in the map
+  (as an announced port). A server that announces any other port is refused with a message naming it, and nothing is
+  connected to it, so a server cannot steer the helper to another listener on the same host. Without `passivePorts`
+  the announced port is used as it is.
+- **Only the port of a passive answer is used.** The host is always the control connection's (EPSV, with PASV as the
+  fallback), so a server that points the data connection at another address cannot make the helper connect to it.
+- **FTPS** is explicit (`AUTH TLS` on the same port, before the user and password are sent), never implicit. With
+  `tls: true` the server REQUIRES it and refuses a plain connection, with a self-signed certificate made for the run
+  (ECDSA P-256, 30 days, for the dependency's name, `localhost` and `127.0.0.1`). `{name.certificate}` exports it as PEM;
+  `ca:` makes it the only certificate the helper trusts (a pin). Certificates are always checked, for this
+  connection only; nothing is switched off for the process. Without `ca:` the platform's roots are used. `ca:` with a
+  plain `ftp://` url is refused.
+- **A plain `ftp://` connection** sends the password in the clear, so the helper accepts it only to a loopback address
+  (the sealed environment's server); any other host must use `ftps://`.
+- **One command at a time.** FTP has one control connection that cannot be shared, so the helper queues its calls and
+  opens the connection again when the server closed it.
+- **A drop never overwrites**, but most FTP servers replace a file on rename, so the helper looks for the target first
+  (a drop folder has one writer: the test). Names are compared without regard to case, because a case-insensitive
+  server (IIS, for one) would let `a.csv` replace `A.csv`; a drop of `a.csv` beside `A.csv` is refused on every
+  server. Between that check and the rename another writer could create the same name, and FTP has no rename that
+  refuses to replace. For a folder with a `direction: in` that writer is only the test, so the window is closed; a folder
+  **without a direction** is one the service may also write, and there the race is real (rare, and it replaces a file
+  that the service just wrote). Give every FTP folder a `direction`. Listing times come from `MLSD` to the second; a server limited to `LIST`
+  gives a coarser time, and completion of a file the service writes then rests on its size staying the same.
+- The password never appears in an error, a log line or a report; it is scrubbed from messages the server or the socket
+  supply.
+- **What is on disk.** The kind's files are written into the run's environment directory,
+  `reports/env/<service>/<dependency>/`: `ftpserver.json` holds the server's password in the clear (it is the
+  environment's own throwaway credential, `vgate-dev-password` unless set), and with `tls` the private key
+  `server.key` sits beside the certificate. If a CI job uploads `reports/` as an artifact, leave `reports/env` out of
+  it, or anyone who can download the artifact can read them.
+- Not covered: implicit FTPS, active mode, `sandbox:` drift and record for `ftp` (SFTP only; both are a later step).
+  The guard `provider-contract-changed` holds the file formats of `ftp` folders like the `sftp` ones.
 
 ## Provider coverage
 

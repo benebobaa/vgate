@@ -18,6 +18,7 @@ read (the address on the host).
 | `iso8583-sim` | `node:24.23.0-alpine3.24`                     | an ISO 8583 host (vgate's simulator) | `iso8583.<name>` (docs/legacy) |
 | `ibmmq`       | `icr.io/ibm-messaging/mq:9.4.5.1-r1`          | IBM MQ (developer edition)           | `mq` (docs/legacy)             |
 | `sftp`        | `linuxserver/openssh-server:10.3_p1-r2-ls245` | SFTP drop folders                    | `files` (docs/legacy)          |
+| `ftp`         | `fclairamb/ftpserver:0.16.8-alpine`           | FTP / explicit FTPS drop folders     | `files` (docs/legacy)          |
 
 `image:` on a dependency replaces the default (for example with a mirror); the kind's options and exports stay the
 same.
@@ -154,6 +155,17 @@ An OpenSSH server for drop folders. Options: `user` (default `vgate`; a lower-ca
 `SSH-` banner inside the container (not a `tcp` check: the edge accepts connections before sshd is up). Test side
 `sftp` (`hostKey: SHA256:…` required for any host that is not loopback), helper `SftpFiles`: docs/legacy.md.
 
+### ftp
+
+An FTP server for drop folders. Options: `user` (default `vgate`), `password` (default `vgate-dev-password`), `folders`
+(relative paths created under the server's root on start), `tls` (explicit FTPS, required of every client, with a
+certificate generated for the run); any other option is an error. Exports: `url` (`ftp://user:password@host:port`,
+`ftps://` with `tls`), `host`, `port`, `user`, `password`, `passivePorts` (`announced=reachable,...`: the ten passive
+data ports, which the edge publishes on other host ports) and, with `tls`, `certificate` (PEM, to pin). Healthy when the
+server itself greets with `220` inside the container (not a `tcp` check). `faults: true` is refused (the edge would
+proxy the control port only, and the data connections would reach nothing). Test side `ftp`, helper `FtpFiles` (shared with
+`sftp`'s `files` fixture): docs/legacy.md.
+
 ## Client libraries
 
 | Need              | Library              | Why                                                                                     |
@@ -163,5 +175,6 @@ An OpenSSH server for drop folders. Options: `user` (default `vgate`; a lower-ca
 | RabbitMQ          | `amqplib`            | The standard AMQP 0-9-1 client, pure JavaScript, no dependencies, ships its types       |
 | S3, SQS           | none (`aws-sign.ts`) | Signature V4 in node:crypto instead of the AWS SDK's tens of megabytes in every project |
 | Mailpit, Keycloak | none                 | Plain HTTP APIs through `fetch`                                                         |
+| FTP, FTPS         | `basic-ftp`          | The maintained FTP client for Node (MIT, pure JavaScript, no dependencies, ships types) |
 
 The SigV4 signer is held to AWS's own published example signature in the framework's self-tests.

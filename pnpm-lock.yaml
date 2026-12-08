@@ -57,6 +57,9 @@ importers:
       amqplib:
         specifier: ^2.4.0
         version: 2.4.0
+      basic-ftp:
+        specifier: 6.2.6
+        version: 6.2.6
       eslint:
         specifier: ^10.13.0
         version: 10.13.0
@@ -694,6 +697,10 @@ packages:
 
   basic-ftp@5.3.1:
     resolution: {integrity: sha512-bopVNp6ugyA150DDuZfPFdt1KZ5a94ZDiwX4hMgZDzF+GttD80lEy8kj98kbyhLXnPvhtIo93mdnLIjpCAeeOw==}
+    engines: {node: '>=10.0.0'}
+
+  basic-ftp@6.2.6:
+    resolution: {integrity: sha512-0EjZCaodOz6yiokv2JA1VyKGNdGxULZ+GGlPgG9tm4d+T/bHtX1hUch8CumDneBfpIbiSdn7TaCGwpM+gwsOlw==}
     engines: {node: '>=10.0.0'}
 
   bcrypt-pbkdf@1.0.2:
@@ -1941,6 +1948,8 @@ snapshots:
   balanced-match@4.0.4: {}
 
   basic-ftp@5.3.1: {}
+
+  basic-ftp@6.2.6: {}
 
   bcrypt-pbkdf@1.0.2:
     dependencies:
