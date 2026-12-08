@@ -94,7 +94,10 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: reports-${{ matrix.service }}
-          path: reports/
+          # reports/env/ holds the environment's generated files (a dependency's password and keys): never uploaded.
+          path: |
+            reports/
+            !reports/env/
           retention-days: 14
 
   # The cross-service journey: example-orders, example-payments and example-ledger started together in one sealed
@@ -128,7 +131,10 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: reports-example-checkout
-          path: reports/
+          # reports/env/ holds the environment's generated files (a dependency's password and keys): never uploaded.
+          path: |
+            reports/
+            !reports/env/
           retention-days: 14
 
   # Mobile services gate on real devices: an Android emulator needs KVM (Linux), an iOS simulator needs macOS, so
@@ -244,7 +250,10 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: reports-example-mobile-android
-          path: reports/
+          # reports/env/ holds the environment's generated files (a dependency's password and keys): never uploaded.
+          path: |
+            reports/
+            !reports/env/
           retention-days: 14
 
   gate-mobile-ios:
@@ -290,7 +299,10 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: reports-example-mobile-ios
-          path: reports/
+          # reports/env/ holds the environment's generated files (a dependency's password and keys): never uploaded.
+          path: |
+            reports/
+            !reports/env/
           retention-days: 14
 
   dogfood:
