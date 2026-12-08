@@ -22,6 +22,8 @@ export default defineConfig(
       `${services}/node_modules/**`,
       `${services}/*/generated/**`,
       `${services}/*/perf/**`,
+      // k6 scripts of `vgate load` (docs/load.md): they run in k6's JavaScript runtime, not Node, like perf/'s.
+      `${services}/*/load/**`,
       // A UI service's own app (the page's scripts) is the code under test, not test code.
       `${services}/*/public/**`,
     ],
