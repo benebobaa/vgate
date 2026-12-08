@@ -1,0 +1,9 @@
+# Load budgets of example-payments (docs/load.md): what `vgate load --service example-payments` holds the service to.
+# Each scenario runs a k6 script at a constant arrival rate, for the window, after a 10 s warm-up the run does not measure.
+scenarios:
+  list-charges:
+    script: load/list-charges.js # a customer's charges: a read through the app to PostgreSQL
+    user: orders # a seeded user of the environment; its API key reaches the script as AUTH_HEADER / AUTH_VALUE
+    rate: 50 # iterations per second
+    duration: 30s
+    budgets: { p95Ms: 300, p99Ms: 800, errorRate: 0.01 }

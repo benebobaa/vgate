@@ -93,11 +93,6 @@ const ALLOWED: Array<{ file: string; call: RegExp; why: string }> = [
     why: 'runs vgate itself (the judge), which may need its own key',
   },
   {
-    file: 'framework/cli/perf.ts',
-    call: /^\(\s*'k6'/,
-    why: 'runs as a gate step, whose environment the gate already stripped (cli/gate.ts)',
-  },
-  {
     file: 'framework/cli/schemathesis.ts',
     call: /^\('uvx'/,
     why: 'runs as a gate step, whose environment the gate already stripped (cli/gate.ts)',

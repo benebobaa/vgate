@@ -1,0 +1,26 @@
+{
+  "schema": "vgate.load-proxy/1",
+  "marked": true,
+  "markedAt": 1796714302180.2092,
+  "windowMs": 30000,
+  "complete": true,
+  "requests": 1495,
+  "before": 502,
+  "after": 5,
+  "errors": {
+    "status": 0,
+    "aborted": 0,
+    "upstream": 0,
+    "unanswered": 0
+  },
+  "statuses": {
+    "200": 1495
+  },
+  "latencyMs": {
+    "p50": 1.408447265625,
+    "p95": 3.056640625,
+    "p99": 4.963134765625,
+    "max": 12.845947265625
+  },
+  "loopDelayP99Ms": 16.031743
+}
