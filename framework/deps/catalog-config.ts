@@ -11,15 +11,38 @@
  *   broker: { kind: rabbitmq, url: '{broker.url}' }
  */
 
+import { validateNatsStreams, type NatsStreamSpec } from '../env/catalog/nats.ts';
+
 export type CatalogDependency =
   | { kind: 'mailpit'; apiUrl: string }
   | { kind: 's3'; endpoint: string; region: string; accessKey?: string; secretKey?: string }
   | { kind: 'aws'; endpoint: string; region: string; accessKey?: string; secretKey?: string }
   | { kind: 'mysql'; url: string }
   | { kind: 'mongodb'; url: string }
-  | { kind: 'rabbitmq'; url: string };
+  | { kind: 'rabbitmq'; url: string }
+  // M7 catalog breadth: key-value, streams, NATS, directory, secrets.
+  | { kind: 'valkey'; url: string }
+  | { kind: 'memcached'; url: string }
+  | { kind: 'nats'; url: string; streams?: NatsStreamSpec[] }
+  | { kind: 'ldap'; url: string; baseDn: string; bindDn: string; bindPassword: string }
+  | { kind: 'vault'; url: string; token: string; mount?: string }
+  | { kind: 'openbao'; url: string; token: string; mount?: string };
 
-export const CATALOG_DEPENDENCY_KINDS = ['mailpit', 's3', 'aws', 'mysql', 'mongodb', 'rabbitmq'] as const;
+export const CATALOG_DEPENDENCY_KINDS = [
+  'mailpit',
+  's3',
+  'aws',
+  'mysql',
+  'mongodb',
+  'rabbitmq',
+  // M7 catalog breadth: key-value, streams, NATS, directory, secrets.
+  'valkey',
+  'memcached',
+  'nats',
+  'ldap',
+  'vault',
+  'openbao',
+] as const;
 
 type Raw = Record<string, unknown>;
 
@@ -71,9 +94,53 @@ export function parseCatalogDependency(kind: unknown, raw: Raw, at: string): Cat
       return { kind, url: url(raw, 'url', at, ['mongodb', 'mongodb+srv']) };
     case 'rabbitmq':
       return { kind, url: url(raw, 'url', at, ['amqp', 'amqps']) };
+    // M7 catalog breadth: key-value, streams, NATS, directory, secrets.
+    case 'valkey': {
+      noUnknownFields(raw, ['kind', 'url'], at);
+      return { kind, url: url(raw, 'url', at, ['redis', 'rediss', 'valkey', 'valkeys']) };
+    }
+    case 'memcached': {
+      noUnknownFields(raw, ['kind', 'url'], at);
+      return { kind, url: url(raw, 'url', at, ['memcached']) };
+    }
+    case 'nats': {
+      noUnknownFields(raw, ['kind', 'url', 'streams'], at);
+      const streams = raw.streams === undefined ? undefined : validateNatsStreams(raw.streams, `${at}.streams`);
+      return {
+        kind,
+        url: url(raw, 'url', at, ['nats', 'tls']),
+        ...(streams !== undefined ? { streams } : {}),
+      };
+    }
+    case 'ldap': {
+      noUnknownFields(raw, ['kind', 'url', 'baseDn', 'bindDn', 'bindPassword'], at);
+      return {
+        kind,
+        url: url(raw, 'url', at, ['ldap', 'ldaps']),
+        baseDn: text(raw, 'baseDn', at),
+        bindDn: text(raw, 'bindDn', at),
+        bindPassword: text(raw, 'bindPassword', at),
+      };
+    }
+    case 'vault':
+    case 'openbao': {
+      noUnknownFields(raw, ['kind', 'url', 'token', 'mount'], at);
+      const mount = optional(raw, 'mount', at);
+      return {
+        kind,
+        url: url(raw, 'url', at, ['http', 'https']),
+        token: text(raw, 'token', at),
+        ...(mount !== undefined ? { mount } : {}),
+      };
+    }
     default:
       return undefined;
   }
+}
+
+function noUnknownFields(raw: Raw, allowed: readonly string[], at: string): void {
+  const extra = Object.keys(raw).filter((key) => !allowed.includes(key));
+  if (extra.length > 0) throw new Error(`${at} has unknown field(s): ${extra.join(', ')}`);
 }
 
 /** The one dependency of `kinds` in an environment; a fixture names what is missing or ambiguous. */
