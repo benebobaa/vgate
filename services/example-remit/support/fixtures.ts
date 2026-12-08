@@ -5,7 +5,7 @@ import type { Db } from '@vgate/framework/db/postgres.ts';
 import type { IbmMq, MqMessage } from '@vgate/framework/deps/ibmmq.ts';
 import { expect } from '@vgate/framework/deps/fixtures.ts';
 import { createLegacyTest } from '@vgate/framework/deps/legacy-fixtures.ts';
-import type { BatchFile, SftpFiles } from '@vgate/framework/deps/sftp.ts';
+import type { BatchFile, BatchFiles } from '@vgate/framework/deps/batch-files.ts';
 import type { Iso8583Stub, Iso8583StubHandle } from '@vgate/framework/iso8583/stub.ts';
 import type { SoapStub, SoapStubHandle } from '@vgate/framework/soap/soap-stub.ts';
 import { localValue, selectLocal } from '@vgate/framework/xml/xml.ts';
@@ -191,7 +191,7 @@ export function storedTransfers(db: Db, customerId: string): Promise<number> {
  * file the format refuses fails the test with the first reason on the FIRST line of its message, which is the only
  * line a verdict keeps.
  */
-export async function expectSettlementFile(files: SftpFiles, name: string): Promise<BatchFile> {
+export async function expectSettlementFile(files: BatchFiles, name: string): Promise<BatchFile> {
   try {
     return await files.expectFile('outbound', name);
   } catch (error) {

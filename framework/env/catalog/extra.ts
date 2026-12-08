@@ -6,6 +6,7 @@ import { activemqArtemis } from './activemq-artemis.ts';
 import { activemqClassic } from './activemq-classic.ts';
 import { elasticsearch } from './elasticsearch.ts';
 import { grpcSim } from './grpc-sim.ts';
+import { ftp } from './ftp.ts';
 import { ibmmq } from './ibmmq.ts';
 import { iso8583Sim } from './iso8583-sim.ts';
 import { keycloak } from './keycloak.ts';
@@ -66,4 +67,5 @@ export const CATALOG_EXTRA: DependencyKind[] = [
   clickhouse,
   cassandra,
   scylladb,
+  ftp,
 ];

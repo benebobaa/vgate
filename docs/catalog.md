@@ -19,6 +19,7 @@ read (the address on the host).
 | `grpc-sim`         | `node:24.23.0-alpine3.24`                                           | a gRPC provider (vgate's simulator)                             | `grpc.<name>` (docs/grpc)                     |
 | `ibmmq`            | `icr.io/ibm-messaging/mq:9.4.5.1-r1`                                | IBM MQ (developer edition)                                      | `mq` (docs/legacy)                            |
 | `sftp`             | `linuxserver/openssh-server:10.3_p1-r2-ls245`                       | SFTP drop folders                                               | `files` (docs/legacy)                         |
+| `ftp`              | `fclairamb/ftpserver:0.16.8-alpine`                                 | FTP / explicit FTPS drop folders                                | `files` (docs/legacy)                         |
 | `activemq-artemis` | `apache/artemis:2.50.0-alpine`                                      | ActiveMQ Artemis (AMQP 1.0, Core, OpenWire, STOMP, MQTT)        | `amqp10` (framework/deps/amqp10)              |
 | `activemq-classic` | `apache/activemq-classic:6.2.0`                                     | ActiveMQ Classic 6 (AMQP 1.0, OpenWire, STOMP, MQTT, WebSocket) | `amqp10` (framework/deps/amqp10)              |
 | `pulsar`           | `apachepulsar/pulsar:4.2.5`                                         | Apache Pulsar, standalone                                       | `pulsar` (framework/deps/pulsar)              |
@@ -511,6 +512,17 @@ created with `NetworkTopologyStrategy` and replication factor 1 (Scylla's tablet
 `--smp 1 --memory 512M --overprovisioned 1 --developer-mode 1`. Exports as for `cassandra`; `url` carries no
 `localDataCenter`. Test side and helper as for `cassandra` (fixture `cassandra`).
 
+### ftp
+
+An FTP server for drop folders. Options: `user` (default `vgate`), `password` (default `vgate-dev-password`), `folders`
+(relative paths created under the server's root on start), `tls` (explicit FTPS, required of every client, with a
+certificate generated for the run); any other option is an error. Exports: `url` (`ftp://user:password@host:port`,
+`ftps://` with `tls`), `host`, `port`, `user`, `password`, `passivePorts` (`announced=reachable,...`: the ten passive
+data ports, which the edge publishes on other host ports) and, with `tls`, `certificate` (PEM, to pin). Healthy when the
+server itself greets with `220` inside the container (not a `tcp` check). `faults: true` is refused (the edge would
+proxy the control port only, and the data connections would reach nothing). Test side `ftp`, helper `FtpFiles` (shared with
+`sftp`'s `files` fixture): docs/legacy.md.
+
 ## Client libraries
 
 | Need                                  | Library                                         | Why                                                                                       |
@@ -532,5 +544,6 @@ created with `NetworkTopologyStrategy` and replication factor 1 (Scylla's tablet
 | SQL Server                            | `tedious`                                       | A TDS driver in JavaScript (MIT), no native build step                                    |
 | Oracle                                | `oracledb`                                      | Used in thin mode only (no Instant Client), so no native binary                           |
 | Cassandra, ScyllaDB                   | `cassandra-driver`                              | The Apache driver (Apache-2.0); ScyllaDB speaks CQL                                       |
+| FTP, FTPS                             | `basic-ftp`                                     | The maintained FTP client for Node (MIT, pure JavaScript, no dependencies, ships types)   |
 
 The SigV4 signer is held to AWS's own published example signature in the framework's self-tests.

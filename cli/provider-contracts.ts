@@ -22,7 +22,16 @@ type Raw = Record<string, unknown>;
 const isObject = (value: unknown): value is Raw => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 export type ContractDependencyKind =
-  'http-stub' | 'grpc-stub' | 'grpc-sim' | 'kafka' | 'soap-stub' | 'iso8583-stub' | 'iso8583-sim' | 'ibmmq' | 'sftp';
+  | 'http-stub'
+  | 'grpc-stub'
+  | 'grpc-sim'
+  | 'kafka'
+  | 'soap-stub'
+  | 'iso8583-stub'
+  | 'iso8583-sim'
+  | 'ibmmq'
+  | 'sftp'
+  | 'ftp';
 
 /** Container-side catalog kinds that stand in for a provider -> their contract path option names. */
 export const CONTAINER_CONTRACT_OPTIONS: Readonly<Record<string, readonly string[]>> = {
@@ -721,19 +730,21 @@ export function collectProviderContracts(
           }
           break;
         }
-        case 'sftp': {
+        case 'sftp':
+        case 'ftp': {
+          // The same file formats whichever way the files travel (an ftp dependency's folders are held to them too).
           if (!isObject(depRaw.folders)) {
             errors.push({
               file: serviceYamlFile,
               dependency: depName,
-              kind: 'sftp',
+              kind,
               detail: `environments.${envName}.dependencies.${depName}.folders is missing`,
             });
             break;
           }
           for (const [folder, spec] of Object.entries(depRaw.folders)) {
             const rawFormat = isObject(spec) ? spec.format : undefined;
-            const hit = recordBinding('sftp', `folders.${folder}.format`, rawFormat);
+            const hit = recordBinding(kind, `folders.${folder}.format`, rawFormat);
             if (hit) walkSftpFormat(hit.path, hit.ref, readFile, files, bindings, errors);
           }
           break;
