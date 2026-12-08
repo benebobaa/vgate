@@ -26,6 +26,12 @@ import { nats } from './nats.ts';
 import { openbao } from './openbao.ts';
 import { valkey } from './valkey.ts';
 import { vault } from './vault.ts';
+import { cassandra } from './cassandra.ts';
+import { clickhouse } from './clickhouse.ts';
+import { mariadb } from './mariadb.ts';
+import { mssql } from './mssql.ts';
+import { oracle } from './oracle.ts';
+import { scylladb } from './scylladb.ts';
 
 export const CATALOG_EXTRA: DependencyKind[] = [
   mysql,
@@ -52,4 +58,10 @@ export const CATALOG_EXTRA: DependencyKind[] = [
   ldap,
   vault,
   openbao,
+  mariadb,
+  mssql,
+  oracle,
+  clickhouse,
+  cassandra,
+  scylladb,
 ];

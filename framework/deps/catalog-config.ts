@@ -37,7 +37,14 @@ export type CatalogDependency =
   | { kind: 'nats'; url: string; streams?: NatsStreamSpec[] }
   | { kind: 'ldap'; url: string; baseDn: string; bindDn: string; bindPassword: string }
   | { kind: 'vault'; url: string; token: string; mount?: string }
-  | { kind: 'openbao'; url: string; token: string; mount?: string };
+  | { kind: 'openbao'; url: string; token: string; mount?: string }
+  // M7 catalog breadth (databases).
+  | { kind: 'mariadb'; url: string }
+  | { kind: 'mssql'; url: string }
+  | { kind: 'oracle'; url: string }
+  | { kind: 'clickhouse'; url: string }
+  | { kind: 'cassandra'; url: string; localDataCenter?: string }
+  | { kind: 'scylladb'; url: string; localDataCenter?: string };
 
 export const CATALOG_DEPENDENCY_KINDS = [
   'mailpit',
@@ -60,6 +67,13 @@ export const CATALOG_DEPENDENCY_KINDS = [
   'ldap',
   'vault',
   'openbao',
+  // M7 catalog breadth (databases).
+  'mariadb',
+  'mssql',
+  'oracle',
+  'clickhouse',
+  'cassandra',
+  'scylladb',
 ] as const;
 
 type Raw = Record<string, unknown>;
@@ -194,6 +208,27 @@ export function parseCatalogDependency(kind: unknown, raw: Raw, at: string): Cat
         ...(mount !== undefined ? { mount } : {}),
       };
     }
+    // M7 catalog breadth (databases).
+    case 'mariadb':
+      onlyFields(raw, ['kind', 'url'], at);
+      return { kind, url: url(raw, 'url', at, ['mysql', 'mariadb']) };
+    case 'mssql':
+      onlyFields(raw, ['kind', 'url'], at);
+      return { kind, url: url(raw, 'url', at, ['mssql', 'sqlserver']) };
+    case 'oracle':
+      onlyFields(raw, ['kind', 'url'], at);
+      return { kind, url: url(raw, 'url', at, ['oracle']) };
+    case 'clickhouse':
+      onlyFields(raw, ['kind', 'url'], at);
+      return { kind, url: url(raw, 'url', at, ['http', 'https']) };
+    case 'cassandra':
+    case 'scylladb':
+      onlyFields(raw, ['kind', 'url', 'localDataCenter'], at);
+      return {
+        kind,
+        url: url(raw, 'url', at, ['cassandra', 'scylla', 'scylladb']),
+        localDataCenter: optional(raw, 'localDataCenter', at),
+      };
     default:
       return undefined;
   }
@@ -202,6 +237,11 @@ export function parseCatalogDependency(kind: unknown, raw: Raw, at: string): Cat
 function noUnknownFields(raw: Raw, allowed: readonly string[], at: string): void {
   const extra = Object.keys(raw).filter((key) => !allowed.includes(key));
   if (extra.length > 0) throw new Error(`${at} has unknown field(s): ${extra.join(', ')}`);
+}
+
+function onlyFields(raw: Raw, allowed: readonly string[], at: string): void {
+  const unknown = Object.keys(raw).filter((key) => !allowed.includes(key));
+  if (unknown.length > 0) throw new Error(`${at}: unknown field(s) ${unknown.join(', ')}`);
 }
 
 /** The one dependency of `kinds` in an environment; a fixture names what is missing or ambiguous. */
