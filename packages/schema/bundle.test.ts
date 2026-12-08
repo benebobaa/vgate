@@ -89,6 +89,15 @@ describe('validateManifest', () => {
     );
   });
 
+  it('accepts the quality checks as bundle kinds, and a kind it does not know as a problem', () => {
+    for (const kind of ['load', 'dast', 'invariants'] as const)
+      assert.deepEqual(problems(with_((m) => (m.kind = kind))), [], kind);
+    assert.match(
+      problems(with_((m) => (m.kind = 'fuzz' as BundleManifest['kind']))).join('; '),
+      /kind must be one of .*load, dast, invariants/,
+    );
+  });
+
   it('refuses what is not an object', () => {
     for (const value of [null, undefined, 'x', 3, []])
       assert.deepEqual(problems(value), ['the manifest is not an object']);
@@ -410,6 +419,8 @@ describe('outcomeOf', () => {
     ['breach', 'failed'],
     ['inconclusive', 'attention'],
     ['not-applicable', 'neutral'],
+    // load, dast, invariants (packages/schema/checks.ts)
+    ['needs-review', 'attention'],
     // mutation
     ['below', 'attention'],
     ['unmeasured', 'attention'],
