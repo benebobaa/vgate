@@ -18,7 +18,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statfsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -132,11 +132,9 @@ describe('ftp on the real image, behind the environment edge', { skip: !RUN_DOCK
   };
 
   before(async () => {
-    const free = spawnSync('df', ['-k', '/System/Volumes/Data'], { encoding: 'utf8' })
-      .stdout.trim()
-      .split('\n')
-      .at(-1)!;
-    const freeGb = Number(free.split(/\s+/)[3]) / 1024 / 1024;
+    // The disk the checkout is on (statfs works on macOS and Linux alike; a fixed macOS mount point does not).
+    const disk = statfsSync(process.cwd());
+    const freeGb = (disk.bavail * disk.bsize) / 1024 ** 3;
     assert.ok(freeGb >= 3, `less than 3 GB free (${freeGb.toFixed(1)} GB): not starting containers`);
     for (const line of docker('images', '--format', '{{.Repository}}:{{.Tag}}').stdout.split('\n'))
       imagesBefore.add(line);
