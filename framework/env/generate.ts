@@ -256,6 +256,9 @@ export function planEnvironment(input: MultiPlanInput): MultiPlan {
   const files: Record<string, string> = {};
   const labelled = input.labels && Object.keys(input.labels).length > 0 ? { labels: input.labels } : {};
 
+  const siblings = Object.fromEntries(
+    input.dependencies.map((unit) => [unit.composeName, { kind: unit.decl.kind, options: unit.decl.options }]),
+  );
   for (const unit of input.dependencies) {
     const { composeName: name, decl: dep } = unit;
     const kind = kindOf(dep.kind);
@@ -288,6 +291,7 @@ export function planEnvironment(input: MultiPlanInput): MultiPlan {
     const ctx: KindContext = {
       name,
       options: dep.options,
+      dependencies: siblings,
       external: externalEndpoint,
       internal: internalEndpoint,
       envDir: input.envDir,

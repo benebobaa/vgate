@@ -12,6 +12,7 @@
  *   amqp10    the activemq-artemis or activemq-classic one  (framework/deps/amqp10.ts)
  *   pulsar    the pulsar dependency                         (framework/deps/pulsar.ts)
  *   pubsub    the pubsub dependency                         (framework/deps/pubsub.ts)
+ *   servicebus the servicebus dependency                    (framework/deps/servicebus.ts)
  *   search    the elasticsearch or opensearch dependency    (framework/deps/search.ts)
  *   streams   the redis or valkey dependency's streams      (framework/deps/streams.ts)
  *   memcached the memcached dependency                      (framework/deps/memcached.ts)
@@ -43,6 +44,7 @@ import { MongoDocs } from './mongo.ts';
 import { MySqlDb } from './mysql.ts';
 import { PubSub } from './pubsub.ts';
 import { PulsarTopics } from './pulsar.ts';
+import { ServiceBus } from './servicebus.ts';
 import { S3Store } from './s3.ts';
 import { SearchIndex } from './search.ts';
 import { SqsQueues } from './sqs.ts';
@@ -71,6 +73,7 @@ export interface CatalogWorkerFixtures {
   amqp10: Amqp10Broker;
   pulsar: PulsarTopics;
   pubsub: PubSub;
+  servicebus: ServiceBus;
   search: SearchIndex;
   // M7 catalog breadth: key-value, streams, NATS, directory, secrets.
   streams: RedisStreams;
@@ -180,6 +183,20 @@ export function createCatalogTest<P, D extends DataPath = undefined>() {
         const pubsub = new PubSub(dep, guardDependency(svc.env, name));
         await use(pubsub);
         await pubsub.close();
+      },
+      { scope: 'worker' },
+    ],
+    servicebus: [
+      async ({ svc }, use) => {
+        const [name, dep] = soleEntryOf(
+          (svc.env.dependencies ?? {}) as Deps,
+          ['servicebus'],
+          'servicebus',
+          svc.env.name,
+        );
+        const bus = await ServiceBus.connect(dep, guardDependency(svc.env, name));
+        await use(bus);
+        await bus.close();
       },
       { scope: 'worker' },
     ],

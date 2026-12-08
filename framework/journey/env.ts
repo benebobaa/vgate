@@ -26,6 +26,8 @@ import {
   removeProject,
   removeSupersededImages,
   statusOfProject,
+  maskSecrets,
+  secretValuesOf,
   tailOf,
   until,
   waitAndSetUpDependencies,
@@ -347,11 +349,11 @@ export async function journeyUp(options: JourneyEnvOptions): Promise<JourneyEnvS
     const infrastructure = ['dns', 'edge', ...planned.dependencies.map((d) => d.name)];
     const started = await compose(state, ['up', '-d', '--remove-orphans', ...infrastructure], live);
     if (started.code !== 0) {
-      lastError = started.out;
+      lastError = maskSecrets(started.out, secretValuesOf(planned.dependencies));
       await tearDownJourney(reportsDir, journey.name, live, false);
       mkdirSync(dir, { recursive: true });
       if (/overlap|address already in use|port is already allocated|Pool overlaps/i.test(started.out)) continue;
-      throw new Error(`The environment of journey ${journey.name} did not start:\n${tailOf(started.out, 30)}`);
+      throw new Error(`The environment of journey ${journey.name} did not start:\n${tailOf(lastError, 30)}`);
     }
 
     try {
@@ -393,7 +395,10 @@ export async function journeyUp(options: JourneyEnvOptions): Promise<JourneyEnvS
     } catch (error) {
       const logs = await compose(state, ['logs', '--no-color', '--tail', '40']);
       await tearDownJourney(reportsDir, journey.name, live, false);
-      throw new Error(`${(error as Error).message}\n${tailOf(logs.out, 60)}`, { cause: error });
+      throw new Error(
+        maskSecrets(`${(error as Error).message}\n${tailOf(logs.out, 60)}`, secretValuesOf(planned.dependencies)),
+        { cause: error },
+      );
     }
   }
 

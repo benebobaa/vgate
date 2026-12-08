@@ -8,9 +8,11 @@ import { plan, type PlanInput } from './generate.ts';
 import {
   appImageName,
   contextHash,
+  maskSecrets,
   processName,
   projectsFromListing,
   runLabels,
+  secretValuesOf,
   splitSetup,
   supersededTags,
 } from './lifecycle.ts';
@@ -231,5 +233,67 @@ describe('processName (framework/env/lifecycle.ts)', () => {
   it('names the current node process through its default proc/ps lookup', () => {
     const expected = basename(process.platform === 'linux' ? realpathSync(process.execPath) : process.execPath);
     assert.equal(processName(process.pid), expected);
+  });
+});
+
+describe('a failed start never prints what a dependency was given as a secret', () => {
+  const secretDecl = parseEnvironment(
+    {
+      app: { image: 'example/app:1', port: 8080, health: '/health' },
+      dependencies: {
+        db: { kind: 'postgres', options: { password: 'Pg-s3cret-value' } },
+        sql: { kind: 'mssql', acceptLicense: true, saPassword: 'Sa#Hunter2-Pass', password: 'App#Pass-1234' },
+        cache: { kind: 'redis' },
+      },
+    },
+    dirs,
+  )!;
+  const planned = plan(input({ decl: secretDecl, hostPort: () => 41010 }));
+
+  it('collects the values of environment variables named like a password, secret, token or key', () => {
+    const values = secretValuesOf(planned.dependencies);
+    for (const secret of ['Pg-s3cret-value', 'Sa#Hunter2-Pass', 'App#Pass-1234'])
+      assert.ok(values.includes(secret), `${secret} is a secret value`);
+    assert.ok(values.includes(encodeURIComponent('Sa#Hunter2-Pass')), 'and so is its URL-encoded form');
+    assert.ok(!values.includes('app'), 'a user name is not a secret');
+    assert.deepEqual(
+      values,
+      [...values].sort((a, b) => b.length - a.length),
+      'longest first',
+    );
+  });
+
+  it('replaces them with *** in a log tail, in every place they appear, and leaves the rest', () => {
+    const log = [
+      'db  | connecting with Pg-s3cret-value to postgres',
+      'sql | Server=sql;User Id=sa;Password=Sa#Hunter2-Pass;TrustServerCertificate=true',
+      'sql | url mssql://app:App%23Pass-1234@sql:1433/app and App#Pass-1234 again',
+      'cache | ready',
+    ].join('\n');
+    const masked = maskSecrets(log, secretValuesOf(planned.dependencies));
+    for (const secret of ['Pg-s3cret-value', 'Sa#Hunter2-Pass', 'App#Pass-1234', 'App%23Pass-1234'])
+      assert.ok(!masked.includes(secret), `${secret} is still in:\n${masked}`);
+    assert.match(masked, /Password=\*\*\*;TrustServerCertificate=true/);
+    assert.match(masked, /cache \| ready/);
+  });
+
+  it('ignores values shorter than four characters, which would mask ordinary words', () => {
+    const values = secretValuesOf([
+      {
+        kind: {
+          kind: 'x',
+          defaultImage: 'x:1',
+          ports: {},
+          health: { exec: ['true'] },
+          exports: () => ({}),
+          environment: () => ({ API_KEY: 'abc', TOKEN: 'abcd', PLAIN: 'long-enough-value' }),
+        },
+        ctx: { name: 'x', options: {}, internal: { host: 'x', ports: {} }, external: { host: 'x', ports: {} } },
+      },
+    ]);
+    assert.ok(values.includes('abcd'));
+    assert.ok(!values.includes('abc'));
+    assert.ok(!values.includes('long-enough-value'), 'the name decides, not the value');
+    assert.equal(maskSecrets('nothing here', []), 'nothing here');
   });
 });
