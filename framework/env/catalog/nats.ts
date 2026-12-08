@@ -71,14 +71,16 @@ export const nats: DependencyKind = {
   // `nc`: a JetStream API request ($JS.API.STREAM.CREATE.<name>) and its reply checked. The service therefore finds its
   // streams at start, before any test connects. Idempotent (a create with the same configuration succeeds again), as
   // every setup command must be: it is retried until it succeeds. The request travels as an argument, never in the
-  // script text, so a subject cannot alter the command.
+  // script text, so a subject cannot alter the command. The request's input stays open for 2 s after it is written:
+  // busybox nc ends the connection when its input ends, and the server then drops the reply it had not sent yet (seen
+  // on Linux amd64, where the reply came after the input had ended).
   setup: (ctx) =>
     natsOptions(ctx).streams.map((stream) => [
       'sh',
       '-c',
       'name="$1"; body="$2"; len=$(printf %s "$body" | wc -c | tr -d " "); ' +
-        'reply=$(printf \'CONNECT {"verbose":false,"pedantic":false,"headers":false}\\r\\nSUB _vgate.reply 1\\r\\n' +
-        'PUB $JS.API.STREAM.CREATE.%s _vgate.reply %s\\r\\n%s\\r\\n\' "$name" "$len" "$body" | nc -w 2 127.0.0.1 4222); ' +
+        'reply=$({ printf \'CONNECT {"verbose":false,"pedantic":false,"headers":false}\\r\\nSUB _vgate.reply 1\\r\\n' +
+        'PUB $JS.API.STREAM.CREATE.%s _vgate.reply %s\\r\\n%s\\r\\n\' "$name" "$len" "$body"; sleep 2; } | nc -w 2 127.0.0.1 4222); ' +
         'case "$reply" in *\'"error"\'*) printf "%s\\n" "$reply" >&2; exit 1;; *\'"config"\'*) exit 0;; *) exit 1;; esac',
       'sh',
       stream.name,
