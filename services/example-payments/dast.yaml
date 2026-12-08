@@ -1,0 +1,11 @@
+# What `vgate dast` (docs/dast.md) scans example-payments as, and what a person accepted.
+# It scans anonymously as well, always. The payments API has one seeded identity: the service key.
+users: [orders]
+maxMinutes: 15
+# Nothing accepted: every High or Medium alert ZAP finds blocks. An entry here needs a reason and an end date
+# (at most a year ahead), for example:
+#   accepted:
+#     - alert: 10038
+#       path: '^/docs'
+#       reason: CSP is not applicable to the JSON API
+#       until: 2027-03-01

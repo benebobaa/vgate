@@ -16,6 +16,7 @@ import { compat } from './compat.ts';
 import { configCheck } from './config-check.ts';
 import { migrations } from './migrations.ts';
 import { mutate } from './mutate.ts';
+import { dast } from './dast.ts';
 import { resources } from './resources.ts';
 import { invariants, parseOnly } from './invariants.ts';
 import { drift } from './drift.ts';
@@ -214,6 +215,12 @@ const CATALOGUE = {
       usage: `${CLI} invariants --service <name> [--env <environment>] [--only ID,...] [--json]`,
       about:
         "Do the service's data rules hold? Evaluates <service dir>/invariants.yaml: each invariant is a read-only SQL query over the service's own database that returns the rows violating a rule (zero rows = holds). Every query runs on its own connection in a READ ONLY transaction the database enforces and always rolls back, so it is safe against production (a nightly read-only check). An error or timeout is inconclusive, never a pass. Writes reports/invariants.json and invariants.md for decide. Exit 0 pass or no invariants; 1 violated, inconclusive or a partial run (--only); 3 the sealed environment is not up.",
+    },
+    {
+      name: 'dast',
+      usage: `${CLI} dast --service <name> [--json]`,
+      about:
+        "Does the running service give an attacker anything OWASP ZAP can find? Starts the service's sealed environment, runs ZAP (pinned image) on its network only: the API scan from the vendored OpenAPI contract, anonymous and as each user of dast.yaml, plus the baseline scan of a ui: service's pages. A High or Medium alert not accepted in dast.yaml (with a reason and an end date) is a breach; a cut, crashed or empty scan is inconclusive. Active attacks run only in a disposable sealed environment: any other is refused. Writes reports/dast.json (and ZAP's own reports under reports/dast/) for decide. Exit 1 unless pass or not-applicable.",
     },
     {
       name: 'incident',
@@ -1001,6 +1008,8 @@ async function run(argv: string[]): Promise<Result> {
       only: parseOnly(str(args.only)),
     });
   }
+  if (command === 'dast')
+    return dast(project, runtime, { service: resolveService(root, serviceFlag), env: envName, live });
   if (command === 'migrations') {
     if (args.base === true) throw new UsageError('--base needs a git ref, e.g. origin/main');
     return migrations(project, runtime, {
