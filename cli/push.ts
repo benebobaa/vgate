@@ -24,6 +24,14 @@ import {
 import { join, relative, resolve, sep } from 'node:path';
 import type { ProjectConfig } from '../framework/project.ts';
 import type { ResourcesReport } from '../framework/resources/types.ts';
+import {
+  CHECK_KINDS,
+  CHECKS,
+  checkHeadline,
+  checkOutcome,
+  checkVerdict,
+  type CheckKind,
+} from '../packages/schema/checks.ts';
 import { headlineOf } from './resources.ts';
 import { summarise, type Verdict } from './gate.ts';
 import { summariseJourney, type JourneyVerdict } from './journey-gate.ts';
@@ -91,6 +99,10 @@ const DOCUMENTS: Record<string, { kind: BundleKind; schema: string }> = {
   'guard.json': { kind: 'guard', schema: 'vgate.guard/1' },
   'decision.json': { kind: 'decision', schema: 'vgate.decision/1' },
   'resources.json': { kind: 'resources', schema: 'vgate.resources/1' },
+  // `vgate load`, `vgate dast`, `vgate invariants` (packages/schema/checks.ts): one report shape, judged alike.
+  'load.json': { kind: 'load', schema: CHECKS.load.schema },
+  'dast.json': { kind: 'dast', schema: CHECKS.dast.schema },
+  'invariants.json': { kind: 'invariants', schema: CHECKS.invariants.schema },
   'mutation.json': { kind: 'mutation', schema: 'vgate.mutation/1' },
   'migrations.json': { kind: 'migrations', schema: 'vgate.migrations/1' },
   'canary.json': { kind: 'canary', schema: 'vgate.canary/1' },
@@ -162,7 +174,10 @@ interface FileEntry {
 const ARTIFACT_DIRS = ['junit', 'test-results', 'gate', 'ui', 'coverage', 'mobile', 'smoke', 'agent'];
 
 /** Companion files vgate writes beside a document. */
-const COMPANIONS = ['decision.md', 'resources.md'];
+const COMPANIONS = ['decision.md', 'resources.md', ...CHECK_KINDS.map((kind) => CHECKS[kind].summary)];
+
+/** The three quality checks' kinds: their verdict is checkVerdict's, never the document's verdict word alone. */
+const isCheckKind = (kind: BundleKind): kind is CheckKind => (CHECK_KINDS as readonly string[]).includes(kind);
 
 interface Walk {
   files: FileEntry[];
@@ -449,6 +464,11 @@ function artifactsOf(
       break;
     case 'resources':
       add(named('resources.md'), 'report');
+      break;
+    case 'load':
+    case 'dast':
+    case 'invariants':
+      add(named(CHECKS[kind].summary), 'report');
       break;
     case 'verification':
     case 'reproduction':
@@ -806,6 +826,8 @@ export function outcomeFor(kind: BundleKind, payload: Record<string, unknown>): 
   }
   if (kind === 'reproduction')
     return payload.reproduced === false && payload.result === 'pass' ? 'neutral' : 'attention';
+  // Fail-closed: a verdict word this version does not know, a dropped findings list or a `block` finding is never a pass.
+  if (isCheckKind(kind)) return checkOutcome(checkVerdict(payload));
   const outcome = outcomeOf(verdictOf(kind, payload));
   if (kind === 'journey' && outcome === 'passed') {
     const partial =
@@ -997,6 +1019,7 @@ function timesOf(
 
 /** The document's own verdict word. */
 function verdictOf(kind: BundleKind, payload: Record<string, unknown>): string {
+  if (isCheckKind(kind)) return checkVerdict(payload);
   const word = kind === 'guard' || kind === 'decision' ? payload.decision : payload.verdict;
   return typeof word === 'string' && word !== '' ? word : 'unknown';
 }
@@ -1015,6 +1038,10 @@ export function summaryOf(kind: BundleKind, payload: Record<string, unknown>): s
         return summariseJourney(payload as unknown as JourneyVerdict);
       case 'resources':
         return headlineOf(payload as unknown as ResourcesReport);
+      case 'load':
+      case 'dast':
+      case 'invariants':
+        return checkHeadline({ ...payload, kind, service, reasons: payload.reasons as string[] });
       case 'guard': {
         const findings = Array.isArray(payload.findings) ? payload.findings.length : 0;
         return verdict === 'auto'

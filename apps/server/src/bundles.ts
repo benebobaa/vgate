@@ -11,6 +11,14 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { outcomeOf, type BundleManifest, type Outcome } from '../../../packages/schema/bundle.ts';
 import {
+  CHECK_KINDS,
+  CHECKS,
+  checkKindOf,
+  checkOutcome,
+  checkVerdict,
+  type CheckKind,
+} from '../../../packages/schema/checks.ts';
+import {
   CRITERIA_SCHEMA,
   sameSummary,
   validateCriteriaDocument,
@@ -41,6 +49,10 @@ export const worse = (a: Outcome, b: Outcome): Outcome => (OUTCOME_RANK[b] > OUT
 const VERDICT_FIELD: Record<string, 'verdict' | 'decision'> = {
   'vgate.verdict/1': 'verdict',
   'vgate.resources/1': 'verdict',
+  // load, dast and invariants (packages/schema/checks.ts): read by checkVerdict, never by the verdict word alone.
+  'vgate.load/1': 'verdict',
+  'vgate.dast/1': 'verdict',
+  'vgate.invariants/1': 'verdict',
   'vgate.mutation/1': 'verdict',
   'vgate.migrations/1': 'verdict',
   'vgate.canary/1': 'verdict',
@@ -66,10 +78,14 @@ const isRegression = (t: unknown): boolean =>
  *   (rule 2). A FAIL without that is attention, never a block. Anything else is attention.
  * - vgate.reproduction/1: not a verdict on a change. Reproduced is attention (a person looks); not reproduced is
  *   neutral; anything else is attention.
+ * - vgate.load/1, vgate.dast/1, vgate.invariants/1: checkVerdict, fail-closed. A verdict this version does not know,
+ *   a missing findings list or a payload that is not an object is attention at best (never passed, never no verdict),
+ *   and a `block` finding makes it failed whatever the verdict word says.
  * - every other vgate document: its verdict word (outcomeOf).
  */
 export function documentOutcome(schema: string, payload: unknown): Outcome | null {
   const p = (typeof payload === 'object' && payload !== null ? payload : {}) as Record<string, unknown>;
+  if (checkKindOf(schema) !== undefined) return checkOutcome(checkVerdict(p));
   if (schema === VERIFICATION_SCHEMA) {
     const backed = p.evidenceBacked === true && Array.isArray(p.tests) && p.tests.some(isRegression);
     if (p.verdict === 'PASS') return 'passed';
@@ -83,6 +99,8 @@ export function documentOutcome(schema: string, payload: unknown): Outcome | nul
 
 /** A document's own verdict word, or null when its schema carries none. */
 export function documentVerdict(schema: string, payload: unknown): string | null {
+  if (checkKindOf(schema) !== undefined)
+    return checkVerdict(typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>) : {});
   const field = VERDICT_FIELD[schema];
   if (!field || typeof payload !== 'object' || payload === null) return null;
   const value = (payload as Record<string, unknown>)[field];
@@ -191,6 +209,16 @@ export function crossCheck(
   }
 
   let outcome: Outcome = manifest.outcome;
+  // A load, dast or invariants bundle stands on its report: exactly one document of that kind's schema. None (or only
+  // unrelated ones) proves nothing, and two could hide the worse behind the better.
+  if ((CHECK_KINDS as readonly string[]).includes(manifest.kind)) {
+    const wanted = CHECKS[manifest.kind as CheckKind].schema;
+    const found = documents.filter((d) => d.schema === wanted).length;
+    if (found !== 1) {
+      problems.push(`A ${manifest.kind} bundle must carry exactly one ${wanted} document (found ${found}).`);
+      outcome = worse(outcome, 'attention');
+    }
+  }
   if (manifest.kind !== 'manual') {
     const own = outcomeOf(manifest.verdict);
     if (OUTCOME_RANK[own] > OUTCOME_RANK[manifest.outcome]) {

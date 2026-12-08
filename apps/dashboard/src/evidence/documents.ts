@@ -153,6 +153,29 @@ export interface ResourcesReport {
   reasons?: string[];
 }
 
+/**
+ * `vgate load`, `vgate dast` and `vgate invariants` share one report shape (packages/schema/checks.ts CheckReport),
+ * mirrored loosely. `details` is each kind's own measurements: it is rendered generically (checkTables).
+ */
+export interface CheckFinding {
+  severity?: Loose<'block' | 'approve' | 'note'>;
+  id?: string;
+  detail?: string;
+}
+
+export interface CheckDocument {
+  schema: 'vgate.load/1' | 'vgate.dast/1' | 'vgate.invariants/1';
+  kind?: string;
+  service?: string;
+  environment?: string;
+  sealed?: boolean;
+  durationMs?: number;
+  verdict?: Loose<'pass' | 'needs-review' | 'breach' | 'inconclusive' | 'not-applicable'>;
+  findings?: CheckFinding[];
+  reasons?: string[];
+  details?: unknown;
+}
+
 export interface MutationSurvivor {
   id?: string;
   file?: string;
@@ -208,6 +231,8 @@ export interface Decision {
   migrations?: Array<{ service?: string; state?: string; reasons?: string[] }>;
   mutation?: Array<{ service?: string; state?: string; score?: number | null; threshold?: number; reasons?: string[] }>;
   resources?: Array<{ service?: string; state?: string; reasons?: string[]; blocking?: boolean }>;
+  load?: Array<{ service?: string; state?: string; reasons?: string[]; blocking?: boolean }>;
+  dast?: Array<{ service?: string; state?: string; reasons?: string[]; blocking?: boolean }>;
   author?: { harness?: string; family?: string; model?: string };
   knownFailures?: KnownFailureHit[];
   changedFiles?: number;
@@ -290,20 +315,31 @@ export function gateVerdicts(gate: unknown): Array<{ service?: string; verdict: 
 }
 
 export type KnownDocument =
-  GateVerdict | GuardReport | ResourcesReport | MutationReport | Decision | Verification | Reproduction;
+  GateVerdict | GuardReport | ResourcesReport | CheckDocument | MutationReport | Decision | Verification | Reproduction;
 
 export type DocumentKind =
-  'verdict' | 'decision' | 'verification' | 'reproduction' | 'resources' | 'guard' | 'mutation' | 'unknown';
+  'verdict' | 'decision' | 'verification' | 'reproduction' | 'resources' | 'check' | 'guard' | 'mutation' | 'unknown';
 
 const SCHEMAS: Record<string, Exclude<DocumentKind, 'unknown'>> = {
   'vgate.verdict/1': 'verdict',
   'vgate.decision/1': 'decision',
   'vgate.resources/1': 'resources',
+  'vgate.load/1': 'check',
+  'vgate.dast/1': 'check',
+  'vgate.invariants/1': 'check',
   'vgate.guard/1': 'guard',
   'vgate.mutation/1': 'mutation',
   'vgate.verification/1': 'verification',
   'vgate.reproduction/1': 'reproduction',
 };
+
+/**
+ * A value of a plain-object map for an untrusted key: only the map's own entries (`__proto__`, `constructor` and
+ * `toString` are words a document may carry, and a plain object answers them from its prototype).
+ */
+export function own<T>(map: Record<string, T>, key: string | undefined): T | undefined {
+  return key !== undefined && Object.hasOwn(map, key) ? map[key] : undefined;
+}
 
 export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -312,7 +348,7 @@ export function isObject(value: unknown): value is Record<string, unknown> {
 /** Which renderer a parsed document gets: by its own `schema` field; anything else is shown as data. */
 export function documentKind(doc: unknown): DocumentKind {
   if (!isObject(doc) || typeof doc.schema !== 'string') return 'unknown';
-  return SCHEMAS[doc.schema] ?? 'unknown';
+  return own(SCHEMAS, doc.schema) ?? 'unknown';
 }
 
 export function schemaOf(doc: unknown): string {
@@ -326,6 +362,7 @@ const RANK: Record<DocumentKind, number> = {
   reproduction: 1,
   verdict: 2,
   resources: 3,
+  check: 3,
   guard: 4,
   mutation: 5,
   unknown: 6,
@@ -480,4 +517,83 @@ export function elementText(element: MobileFindingFact['element']): string {
   const bounds = Array.isArray(element.bounds) ? element.bounds.filter((n) => num(n) !== undefined) : [];
   if (bounds.length === 4) parts.push(`[${bounds.join(', ')}]`);
   return parts.join(' ');
+}
+
+/** The columns a check's tables lead with, in this order; any other column follows in the order it first appears. */
+const CHECK_COLUMNS = [
+  'name',
+  'scenario',
+  'id',
+  'state',
+  'risk',
+  'confidence',
+  'url',
+  'accepted',
+  'p50',
+  'p95',
+  'p99',
+  'errorRate',
+  'rate',
+  'budget',
+  'violations',
+  'sample',
+];
+const MAX_CHECK_ROWS = 200;
+const MAX_CHECK_COLUMNS = 10;
+
+/** One value as text, never markup: numbers to at most two decimals, structures as short JSON. */
+export function checkCell(value: unknown): string {
+  if (value === null || value === undefined) return '—';
+  if (typeof value === 'number') return Number.isFinite(value) ? String(Math.round(value * 100) / 100) : '—';
+  if (typeof value === 'string') return value.length > 200 ? `${value.slice(0, 200)}…` : value;
+  if (typeof value === 'boolean') return String(value);
+  try {
+    const json = JSON.stringify(value) ?? '';
+    return json.length > 200 ? `${json.slice(0, 200)}…` : json;
+  } catch {
+    return '—';
+  }
+}
+
+/** React keys for a check's facts: unique even when two names collide (`a.b` and `a` holding `b`). */
+export const factKey = (index: number, name: string): string => `${index}:${name}`;
+
+export interface CheckTable {
+  name: string;
+  columns: string[];
+  rows: Array<Record<string, string>>;
+  /** Rows beyond the cap, not shown. */
+  more: number;
+}
+
+/**
+ * A check's `details` (load scenarios, DAST alerts, invariants and their sample rows...) as facts and tables, whatever
+ * its exact shape: a list of objects becomes a table, a scalar a fact, a small object its scalars as facts. Untrusted:
+ * anything else is shown as short text, never trusted to have a field.
+ */
+export function checkTables(details: unknown): { facts: Array<[string, string]>; tables: CheckTable[] } {
+  const facts: Array<[string, string]> = [];
+  const tables: CheckTable[] = [];
+  if (!isObject(details)) return { facts, tables };
+  for (const [name, value] of Object.entries(details)) {
+    if (Array.isArray(value) && value.length > 0 && value.every(isObject)) {
+      const rows: Array<Record<string, unknown>> = value;
+      const seen = [...new Set(rows.flatMap((r) => Object.keys(r)))];
+      const columns = [
+        ...CHECK_COLUMNS.filter((c) => seen.includes(c)),
+        ...seen.filter((c) => !CHECK_COLUMNS.includes(c)),
+      ].slice(0, MAX_CHECK_COLUMNS);
+      tables.push({
+        name,
+        columns,
+        rows: rows
+          .slice(0, MAX_CHECK_ROWS)
+          .map((r) => Object.fromEntries(columns.map((c) => [c, checkCell(Object.hasOwn(r, c) ? r[c] : undefined)]))),
+        more: Math.max(0, rows.length - MAX_CHECK_ROWS),
+      });
+    } else if (isObject(value) && Object.values(value).every((v) => !isObject(v) && !Array.isArray(v))) {
+      for (const [key, v] of Object.entries(value)) facts.push([`${name}.${key}`, checkCell(v)]);
+    } else facts.push([name, checkCell(value)]);
+  }
+  return { facts, tables };
 }

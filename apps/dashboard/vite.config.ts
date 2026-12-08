@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vitest/config';
 
 const schema = fileURLToPath(new URL('../../packages/schema/bundle.ts', import.meta.url));
+const checks = fileURLToPath(new URL('../../packages/schema/checks.ts', import.meta.url));
 const criteria = fileURLToPath(new URL('../../packages/schema/criteria.ts', import.meta.url));
 const journey = fileURLToPath(new URL('../../packages/schema/journey.ts', import.meta.url));
 
@@ -13,6 +14,7 @@ export default defineConfig({
   // The more specific alias first: a string alias also matches the paths below it.
   resolve: {
     alias: [
+      { find: '@vgate/schema/checks', replacement: checks },
       { find: '@vgate/schema/criteria', replacement: criteria },
       { find: '@vgate/schema/journey', replacement: journey },
       { find: '@vgate/schema', replacement: schema },

@@ -488,6 +488,23 @@ describe('push: what it reads', () => {
       durationMs: 1,
     });
     write('resources.md', '# resources');
+    for (const kind of ['load', 'dast', 'invariants'] as const) {
+      write(`${kind}.json`, {
+        schema: `vgate.${kind}/1`,
+        kind,
+        service: 'api',
+        environment: 'local',
+        sealed: true,
+        verdict: 'pass',
+        reasons: [],
+        findings: [],
+        details: {},
+        commit: tree,
+        startedAt: '2026-11-29T10:00:00Z',
+        durationMs: 1,
+      });
+      write(`${kind}.md`, `# ${kind}`);
+    }
     write('mutation.json', {
       schema: 'vgate.mutation/1',
       service: 'api',
@@ -538,8 +555,11 @@ describe('push: what it reads', () => {
     );
     assert.deepEqual(found, {
       'canary.json': ['canary', []],
+      'dast.json': ['dast', ['dast.md:report']],
       'decision.json': ['decision', ['decision.md:report']],
       'guard.json': ['guard', []],
+      'invariants.json': ['invariants', ['invariants.md:report']],
+      'load.json': ['load', ['load.md:report']],
       'migrations.json': ['migrations', []],
       'mutation.json': ['mutation', []],
       'resources.json': ['resources', ['resources.md:report']],
@@ -613,6 +633,136 @@ describe('push: what it reads', () => {
     assert.equal(by.guard.service, undefined);
     assert.equal(by.guard.title, 'guard repository vs origin/main');
     assert.deepEqual(by.guard.ci, { provider: 'gitlab', sha: CI_SHA });
+  });
+});
+
+describe('push: quality checks (load, dast, invariants)', () => {
+  const tree = { sha: COMMIT, dirty: false, fingerprint: null };
+  const check = (kind: 'load' | 'dast' | 'invariants', over: Record<string, unknown> = {}) => ({
+    schema: `vgate.${kind}/1`,
+    kind,
+    service: 'example-orders',
+    environment: 'local',
+    sealed: true,
+    startedAt: '2026-12-08T10:00:00.000Z',
+    durationMs: 90_000,
+    commit: tree,
+    verdict: 'pass',
+    reasons: ['every budget held'],
+    findings: [],
+    details: {},
+    ...over,
+  });
+  const manifests = async (docs: Record<string, unknown>, md: string[] = []) => {
+    const { reports, project } = fixture();
+    for (const [name, doc] of Object.entries(docs)) writeFileSync(join(reports, name), JSON.stringify(doc));
+    for (const name of md) writeFileSync(join(reports, name), `# ${name}`);
+    const result = await push(project, {
+      dryRun: true,
+      env: { GITLAB_CI: 'true', CI_COMMIT_SHA: CI_SHA, CI_COMMIT_REF_NAME: 'main' },
+      project: 'p',
+      configDir: tmp('c-'),
+      ...(Object.keys(docs).length === 1 ? { kind: Object.keys(docs)[0].replace('.json', '') } : {}),
+    });
+    return (result.data as { manifests: Array<{ manifest: BundleManifest }> }).manifests.map((x) => x.manifest);
+  };
+
+  it('sends each document with its summary as a bundle of its own kind, judged by checkVerdict', async () => {
+    const [load, dast, invariants] = await Promise.all([
+      manifests(
+        {
+          'load.json': check('load', {
+            verdict: 'breach',
+            reasons: ['checkout p95 412 ms > 300 ms'],
+            findings: [{ severity: 'block', id: 'checkout.p95', detail: 'checkout p95 412 ms > 300 ms' }],
+          }),
+        },
+        ['load.md'],
+      ),
+      manifests(
+        {
+          'dast.json': check('dast', {
+            verdict: 'needs-review',
+            reasons: ['an accepted alert expired'],
+            findings: [{ severity: 'approve', id: '10202:/login', detail: 'expired' }],
+          }),
+        },
+        ['dast.md'],
+      ),
+      manifests({ 'invariants.json': check('invariants', { environment: 'production', sealed: false }) }, [
+        'invariants.md',
+      ]),
+    ]);
+    assert.equal(load.length, 1);
+    const [l, d, i] = [load[0], dast[0], invariants[0]];
+    assert.deepEqual([l.kind, l.verdict, l.outcome], ['load', 'breach', 'failed']);
+    assert.equal(l.summary, 'LOAD BREACH example-orders: checkout p95 412 ms > 300 ms');
+    assert.equal(l.title, 'load example-orders/local');
+    assert.equal(l.service, 'example-orders');
+    assert.deepEqual(
+      l.documents.map((x) => [x.path, x.schema]),
+      [['load.json', 'vgate.load/1']],
+    );
+    assert.deepEqual(
+      l.artifacts?.map((x) => [x.path, x.kind]),
+      [['load.md', 'report']],
+    );
+    assert.deepEqual([l.startedAt, l.finishedAt], ['2026-12-08T10:00:00.000Z', '2026-12-08T10:01:30.000Z']);
+    assert.deepEqual(l.commit, { sha: COMMIT, dirty: false, branch: 'main' });
+    assert.deepEqual([d.kind, d.verdict, d.outcome], ['dast', 'needs-review', 'attention']);
+    assert.equal(d.summary, 'DAST NEEDS-REVIEW example-orders: an accepted alert expired');
+    assert.deepEqual(
+      [i.kind, i.verdict, i.outcome, i.title],
+      ['invariants', 'pass', 'passed', 'invariants example-orders/production'],
+    );
+  });
+
+  it('is fail-closed: an unknown verdict, dropped findings or a block finding is never a pass', async () => {
+    const cases: Array<[string, Record<string, unknown>, string, string]> = [
+      ['an unknown verdict', { verdict: 'great' }, 'inconclusive', 'attention'],
+      ['no verdict', { verdict: undefined }, 'inconclusive', 'attention'],
+      ['no findings array', { findings: undefined }, 'inconclusive', 'attention'],
+      ['a block finding under a pass', { findings: [{ severity: 'block', id: 'x', detail: 'y' }] }, 'breach', 'failed'],
+      [
+        'an approve finding under a pass',
+        { findings: [{ severity: 'approve', id: 'x', detail: 'y' }] },
+        'needs-review',
+        'attention',
+      ],
+      ['an unreadable finding', { findings: [null] }, 'breach', 'failed'],
+      ['nothing to check', { verdict: 'not-applicable' }, 'not-applicable', 'neutral'],
+    ];
+    for (const [what, over, verdict, outcome] of cases) {
+      const [m] = await manifests({ 'load.json': check('load', over) });
+      assert.deepEqual([m.verdict, m.outcome], [verdict, outcome], what);
+      assert.deepEqual(
+        [outcomeFor('load', check('load', over)), outcomeFor('invariants', check('invariants', over))],
+        [outcome, outcome],
+        what,
+      );
+    }
+  });
+
+  it('pushes nothing for a document with another schema, and only with --kind the one asked for', async () => {
+    const { reports, project } = fixture();
+    writeFileSync(join(reports, 'load.json'), JSON.stringify(check('load', { schema: 'vgate.dast/1' })));
+    writeFileSync(join(reports, 'dast.json'), JSON.stringify(check('dast')));
+    const env = { GITLAB_CI: 'true', CI_COMMIT_SHA: CI_SHA, CI_COMMIT_REF_NAME: 'main' };
+    const all = await push(project, { dryRun: true, env, project: 'p', configDir: tmp('c-') });
+    const kinds = (all.data as { manifests: Array<{ manifest: BundleManifest }> }).manifests.map(
+      (x) => x.manifest.kind,
+    );
+    assert.ok(kinds.includes('dast'));
+    assert.ok(!kinds.includes('load'), 'load.json says it is a dast report: skipped');
+    const only = await push(project, { dryRun: true, env, project: 'p', configDir: tmp('c-'), kind: 'dast' });
+    assert.deepEqual(
+      (only.data as { manifests: Array<{ manifest: BundleManifest }> }).manifests.map((x) => x.manifest.kind),
+      ['dast'],
+    );
+    await assert.rejects(
+      push(project, { dryRun: true, env, project: 'p', configDir: tmp('c-'), kind: 'fuzz' }),
+      /--kind must be one of .*load.*dast.*invariants/,
+    );
   });
 });
 

@@ -577,6 +577,24 @@ describe('vgate.yaml policy and risk', () => {
     assert.throws(project('policy: { resources: always }\n'), /policy\.resources must be required or off/);
     assert.throws(project('policy: { resources: true }\n'), /policy\.resources must be required or off/);
   });
+  it('reads policy.load and policy.dast: required, and off or absent as not required', () => {
+    assert.deepEqual(project('policy: { autoMerge: low, load: required, dast: required }\n')().policy, {
+      autoMerge: 'low',
+      load: 'required',
+      dast: 'required',
+    });
+    assert.deepEqual(project('policy: { autoMerge: low, dast: required }\n')().policy, {
+      autoMerge: 'low',
+      dast: 'required',
+    });
+    assert.deepEqual(project('policy: { autoMerge: low, load: off, dast: off }\n')().policy, { autoMerge: 'low' });
+    assert.deepEqual(project('policy: { autoMerge: low, load: }\n')().policy, { autoMerge: 'low' });
+    for (const name of ['load', 'dast']) {
+      assert.throws(project(`policy: { ${name}: always }\n`), new RegExp(`policy\\.${name} must be required or off`));
+      assert.throws(project(`policy: { ${name}: true }\n`), new RegExp(`policy\\.${name} must be required or off`));
+      assert.throws(project(`policy: { ${name}: false }\n`), new RegExp(`policy\\.${name} must be required or off`));
+    }
+  });
   it('refuses an unknown tier or policy value with the field named', () => {
     assert.throws(project('policy: { autoMerge: always }\n'), /policy\.autoMerge/);
     assert.throws(project('risk: { critical: [] }\n'), /risk\.critical is not a tier/);

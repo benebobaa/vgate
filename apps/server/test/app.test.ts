@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll as after, beforeAll as before, describe, test } from 'bun:test';
-import { crossCheck, documentVerdict, unwrapDocument } from '../src/bundles.ts';
+import { crossCheck, documentOutcome, documentVerdict, unwrapDocument } from '../src/bundles.ts';
 import { ConfigError, loadConfig, MAX_DELIVERY_TIMEOUT_MS } from '../src/config.ts';
 import { CLAIM_BATCH, DELIVERY_CONCURRENCY, outboxLeaseSeconds } from '../src/notify.ts';
 import { migrate } from '../src/db.ts';
@@ -205,6 +205,97 @@ describe('pure helpers', () => {
     assert.equal(documentVerdict('vgate.verdict/1', null), null);
     assert.deepEqual(unwrapDocument({ payload: { a: 1 }, signature: { schema: 'vgate.signature/1' } }), { a: 1 });
     assert.deepEqual(unwrapDocument({ payload: 1 }), { payload: 1 });
+  });
+
+  test('load, dast and invariants documents are judged fail-closed, by their findings as much as their verdict word', () => {
+    for (const kind of ['load', 'dast', 'invariants']) {
+      const schema = `vgate.${kind}/1`;
+      const says = (payload: unknown) => documentOutcome(schema, payload);
+      const f = (severity: string) => [{ severity, id: 'x', detail: 'y' }];
+      assert.equal(says({ verdict: 'pass', findings: [] }), 'passed', kind);
+      assert.equal(says({ verdict: 'not-applicable', findings: [] }), 'neutral', kind);
+      assert.equal(says({ verdict: 'breach', findings: f('block') }), 'failed', kind);
+      assert.equal(says({ verdict: 'needs-review', findings: f('approve') }), 'attention', kind);
+      assert.equal(says({ verdict: 'inconclusive', findings: [] }), 'attention', kind);
+      // Never a pass, never "no verdict": an unknown word, a dropped findings list, a finding that outranks the word,
+      // a payload that is not an object.
+      assert.equal(says({ verdict: 'great', findings: [] }), 'attention', kind);
+      assert.equal(says({ findings: [] }), 'attention', kind);
+      assert.equal(says({ verdict: 'pass' }), 'attention', kind);
+      assert.equal(says({ verdict: 'pass', findings: 'none' }), 'attention', kind);
+      assert.equal(says({ verdict: 'pass', findings: f('block') }), 'failed', kind);
+      assert.equal(says({ verdict: 'pass', findings: [null] }), 'failed', kind);
+      assert.equal(says({ verdict: 'not-applicable', findings: f('approve') }), 'attention', kind);
+      assert.equal(says({ verdict: 'breach' }), 'failed', kind);
+      for (const payload of [null, undefined, 'pass', 3, []]) assert.equal(says(payload), 'attention', kind);
+      assert.equal(documentVerdict(schema, { verdict: 'pass', findings: f('block') }), 'breach');
+      assert.equal(documentVerdict(schema, null), 'inconclusive');
+
+      const doc = (payload: unknown) => [{ path: `${kind}.json`, schema, payload }];
+      const manifest = { outcome: 'passed' as const, verdict: 'pass', kind: kind as 'load' };
+      assert.equal(crossCheck(manifest, doc({ schema, verdict: 'pass', findings: [] })).outcome, 'passed', kind);
+      const lied = crossCheck(manifest, doc({ schema, verdict: 'pass', findings: f('block') }));
+      assert.equal(lied.outcome, 'failed', kind);
+      assert.match(lied.problems.join(), /says "breach" \(failed\), but the manifest says passed/);
+      assert.equal(crossCheck(manifest, doc({ schema, verdict: 'pass' })).outcome, 'attention', kind);
+      assert.equal(crossCheck(manifest, doc({ schema, verdict: 'great', findings: [] })).outcome, 'attention', kind);
+      // Bytes that are not JSON are never a pass either.
+      const unreadable = crossCheck(manifest, [{ path: `${kind}.json`, schema, payload: undefined }]);
+      assert.equal(unreadable.outcome, 'attention', kind);
+      assert.match(unreadable.problems.join(), /is not valid JSON/);
+    }
+  });
+
+  test('a load, dast or invariants bundle must carry exactly one document of its own schema', () => {
+    for (const kind of ['load', 'dast', 'invariants'] as const) {
+      const schema = `vgate.${kind}/1`;
+      const good = { path: `${kind}.json`, schema, payload: { schema, verdict: 'pass', findings: [] } };
+      const claim = { outcome: 'passed' as const, verdict: 'pass', kind };
+      assert.equal(crossCheck(claim, [good]).outcome, 'passed', kind);
+
+      const none = crossCheck(claim, []);
+      assert.equal(none.outcome, 'attention', kind);
+      assert.match(
+        none.problems.join(),
+        new RegExp(`must carry exactly one ${schema.replace('/', '\\/')} document \\(found 0\\)`),
+      );
+
+      const unrelated = crossCheck(claim, [
+        { path: 'verdict.json', schema: 'vgate.verdict/1', payload: { schema: 'vgate.verdict/1', verdict: 'pass' } },
+      ]);
+      assert.equal(unrelated.outcome, 'attention', kind);
+      assert.match(unrelated.problems.join(), /found 0/);
+
+      // Another check's report is not this kind's.
+      const other = kind === 'load' ? 'dast' : 'load';
+      const otherSchema = `vgate.${other}/1`;
+      assert.equal(
+        crossCheck(claim, [
+          {
+            path: `${other}.json`,
+            schema: otherSchema,
+            payload: { schema: otherSchema, verdict: 'pass', findings: [] },
+          },
+        ]).outcome,
+        'attention',
+        kind,
+      );
+
+      const two = crossCheck(claim, [
+        good,
+        {
+          path: 'again.json',
+          schema,
+          payload: { schema, verdict: 'breach', findings: [{ severity: 'block', id: 'x', detail: 'y' }] },
+        },
+      ]);
+      assert.equal(two.outcome, 'failed', 'the worse of the two, at least attention');
+      assert.match(two.problems.join(), /found 2/);
+      const twoGood = crossCheck(claim, [good, { ...good, path: 'again.json' }]);
+      assert.equal(twoGood.outcome, 'attention', kind);
+    }
+    // Other kinds are not held to this.
+    assert.equal(crossCheck({ outcome: 'passed', verdict: 'pass', kind: 'gate' }, []).outcome, 'passed');
   });
 
   test('crossCheck never lets a manifest look better than its evidence', () => {

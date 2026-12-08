@@ -3743,7 +3743,7 @@ export interface components {
             revokedAt?: string | null;
         };
         /** @enum {string} */
-        BundleKind: "gate" | "guard" | "decision" | "resources" | "mutation" | "migrations" | "smoke" | "canary" | "verification" | "reproduction" | "manual" | "journey" | "other";
+        BundleKind: "gate" | "guard" | "decision" | "resources" | "load" | "dast" | "invariants" | "mutation" | "migrations" | "smoke" | "canary" | "verification" | "reproduction" | "manual" | "journey" | "other";
         /** @enum {string} */
         Outcome: "passed" | "failed" | "attention" | "neutral";
         /** @enum {string} */
