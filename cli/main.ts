@@ -213,7 +213,7 @@ const CATALOGUE = {
       name: 'invariants',
       usage: `${CLI} invariants --service <name> [--env <environment>] [--only ID,...] [--json]`,
       about:
-        "Do the service's data rules hold? Evaluates <service dir>/invariants.yaml: each invariant is a read-only SQL query over the service's own database that returns the rows violating a rule (zero rows = holds). Every query runs on its own connection in a READ ONLY transaction the database enforces and always rolls back, so it is safe against production (a nightly read-only check). An error or timeout is inconclusive, never a pass. Writes reports/invariants.json and invariants.md for decide. Exit 0 pass or no invariants; 1 violated, inconclusive or a partial run (--only); 3 the sealed environment is not up.",
+        "Do the service's data rules hold? Evaluates <service dir>/invariants.yaml: each invariant is a read-only SQL query over the service's own database that returns the rows violating a rule (zero rows = holds). Every query runs on its own connection in a READ ONLY transaction the database enforces and always rolls back; outside a sealed environment the report shows counts only, never row values (use a SELECT-only role, ideally on a replica). An error or timeout is inconclusive, never a pass. Writes reports/invariants.json and invariants.md for decide. Exit 0 pass or no invariants; 1 violated, inconclusive or a partial run (--only); 3 the sealed environment is not up.",
     },
     {
       name: 'incident',
