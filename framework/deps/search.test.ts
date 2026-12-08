@@ -108,7 +108,7 @@ const refuseAll = (operation: string): never => {
 describe('SearchIndex reads', () => {
   it('expectDocument polls until the cluster has refreshed by itself, and never forces a refresh', async () => {
     const search = new SearchIndex({ url });
-    refreshDelayMs = 700;
+    refreshDelayMs = 3000; // wide enough that a loaded machine still counts before the refresh
     await search.index('orders', 'o-1', { orderId: 'o-1', status: 'PAID' });
     assert.equal((await search.get('orders', 'o-1'))?.source.status, 'PAID', 'get by id is real time');
     assert.equal(await search.count('orders'), 0, 'a count is not: it sees only what the cluster has refreshed');
