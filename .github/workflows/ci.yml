@@ -153,6 +153,51 @@ jobs:
           pnpm exec tsx --test framework/soap/soap-stub.test.ts framework/sim/sim.test.ts framework/deps/ibmmq.test.ts
           framework/deps/sftp-docker.test.ts
 
+  # M7's catalog kinds and quality checks against their real images (docs/catalog.md, docs/load.md, docs/dast.md,
+  # docs/invariants.md), one group per runner so each stays inside a runner's memory and disk. The Docker tests of
+  # SQL Server (and the Azure Service Bus emulator) accept Microsoft's licence for vgate's own CI by the operator's
+  # decision of 2026-12-08, as IBM MQ's above; vgate never accepts a licence for a user (acceptLicense: true).
+  catalog-containers:
+    name: catalog ${{ matrix.group }} in real containers
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: brokers and search
+            tests: >-
+              framework/deps/amqp10-docker.test.ts framework/deps/pulsar-docker.test.ts
+              framework/deps/pubsub-docker.test.ts framework/deps/elasticsearch-docker.test.ts
+              framework/deps/opensearch-docker.test.ts
+          - group: key-value, NATS, LDAP, secrets
+            tests: >-
+              framework/deps/valkey-docker.test.ts framework/deps/memcached-docker.test.ts
+              framework/deps/nats-docker.test.ts framework/deps/ldap-docker.test.ts framework/deps/vault-docker.test.ts
+              framework/deps/openbao-docker.test.ts
+          - group: databases
+            tests: >-
+              framework/deps/mariadb-docker.test.ts framework/deps/mssql-docker.test.ts
+              framework/deps/clickhouse-docker.test.ts framework/deps/cassandra-docker.test.ts
+              framework/deps/scylladb-docker.test.ts
+          - group: oracle
+            tests: framework/deps/oracle-docker.test.ts
+          - group: load, DAST, invariants
+            tests: cli/load-docker.test.ts cli/dast-docker.test.ts framework/invariants/invariants-docker.test.ts
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable pnpm && pnpm install --frozen-lockfile
+      - name: Generated contract types
+        run: >-
+          for spec in services/*/openapi.yaml; do pnpm exec openapi-typescript "$spec" -o "$(dirname "$spec")/generated/openapi.ts" --silent; done
+      - env:
+          VGATE_DOCKER_TESTS: '1'
+        # One test file at a time: the groups' containers would not fit a runner together.
+        run: pnpm exec tsx --test --test-concurrency=1 ${{ matrix.tests }}
+
   gate-mobile-android:
     name: gate example-mobile (android)
     runs-on: ubuntu-latest
