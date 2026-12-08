@@ -193,8 +193,9 @@ function sqlCode(sql: string): string | undefined {
       code += ' ';
       i = end + 2;
     } else if (c === '#' || (sql.startsWith('--', i) && (i + 2 >= sql.length || /\s/.test(sql[i + 2])))) {
-      const end = sql.indexOf('\n', i);
-      i = end < 0 ? sql.length : end;
+      // A line comment ends at \r as well as \n (MySQL, T-SQL and the others read a bare \r as a line end).
+      const end = sql.slice(i).search(/[\r\n]/);
+      i = end < 0 ? sql.length : i + end;
     } else {
       code += c;
       i += 1;

@@ -13,6 +13,13 @@ import { rabbitmq } from './rabbitmq.ts';
 import { s3 } from './s3.ts';
 import { sftp } from './sftp.ts';
 import type { DependencyKind } from './types.ts';
+// M7 catalog breadth (docs/catalog.md).
+import { cassandra } from './cassandra.ts';
+import { clickhouse } from './clickhouse.ts';
+import { mariadb } from './mariadb.ts';
+import { mssql } from './mssql.ts';
+import { oracle } from './oracle.ts';
+import { scylladb } from './scylladb.ts';
 
 export const CATALOG_EXTRA: DependencyKind[] = [
   mysql,
@@ -26,4 +33,11 @@ export const CATALOG_EXTRA: DependencyKind[] = [
   iso8583Sim,
   ibmmq,
   sftp,
+  // M7 catalog breadth (docs/catalog.md).
+  mariadb,
+  mssql,
+  oracle,
+  clickhouse,
+  cassandra,
+  scylladb,
 ];

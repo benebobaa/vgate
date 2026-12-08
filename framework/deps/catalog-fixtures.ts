@@ -9,6 +9,11 @@
  *   mysql     the mysql dependency                          (framework/deps/mysql.ts)
  *   mongo     the mongodb dependency                        (framework/deps/mongo.ts)
  *   broker    the rabbitmq dependency                       (framework/deps/amqp.ts)
+ *   mariadb   the mariadb dependency                        (framework/deps/mysql.ts)
+ *   mssql     the mssql dependency                          (framework/deps/mssql.ts)
+ *   oracle    the oracle dependency                         (framework/deps/oracle.ts)
+ *   clickhouse the clickhouse dependency                    (framework/deps/clickhouse.ts)
+ *   cassandra the cassandra (or scylladb) dependency        (framework/deps/cassandra.ts)
  *
  * Each is created on first use, once per worker, and fails with what the environment lacks when it has no such
  * dependency (or several). In a non-disposable environment every operation that changes a dependency is refused
@@ -24,6 +29,11 @@ import { MySqlDb } from './mysql.ts';
 import { S3Store } from './s3.ts';
 import { SqsQueues } from './sqs.ts';
 import type { DataPath } from '../http/client.ts';
+// M7 catalog breadth (databases).
+import { CassandraDb } from './cassandra.ts';
+import { ClickHouseDb } from './clickhouse.ts';
+import { MsSqlDb } from './mssql.ts';
+import { OracleDb } from './oracle.ts';
 
 export interface CatalogWorkerFixtures {
   inbox: Inbox;
@@ -32,6 +42,12 @@ export interface CatalogWorkerFixtures {
   mysql: MySqlDb;
   mongo: MongoDocs;
   broker: AmqpBroker;
+  // M7 catalog breadth (databases).
+  mariadb: MySqlDb;
+  mssql: MsSqlDb;
+  oracle: OracleDb;
+  clickhouse: ClickHouseDb;
+  cassandra: CassandraDb;
 }
 
 // The environment's dependencies, with the catalog's kinds among them (parsed by deps/config.ts).
@@ -89,6 +105,79 @@ export function createCatalogTest<P, D extends DataPath = undefined>() {
         const broker = await AmqpBroker.connect(dep.url, guardDependency(svc.env, name));
         await use(broker);
         await broker.close();
+      },
+      { scope: 'worker' },
+    ],
+    // M7 catalog breadth (databases).
+    mariadb: [
+      async ({ svc }, use) => {
+        const [name, dep] = soleEntryOf((svc.env.dependencies ?? {}) as Deps, ['mariadb'], 'mariadb', svc.env.name);
+        const db = MySqlDb.connect(dep.url, {
+          readOnly: !svc.env.disposable && !isAllowedDependencyWrite(name, 'write', svc.env.allowWrites),
+          guard: guardDependency(svc.env, name),
+          exactNumbers: true,
+        });
+        await use(db);
+        await db.close();
+      },
+      { scope: 'worker' },
+    ],
+    mssql: [
+      async ({ svc }, use) => {
+        const [name, dep] = soleEntryOf((svc.env.dependencies ?? {}) as Deps, ['mssql'], 'mssql', svc.env.name);
+        const db = MsSqlDb.connect(dep.url, {
+          readOnly: !svc.env.disposable && !isAllowedDependencyWrite(name, 'write', svc.env.allowWrites),
+          guard: guardDependency(svc.env, name),
+        });
+        await use(db);
+        await db.close();
+      },
+      { scope: 'worker' },
+    ],
+    oracle: [
+      async ({ svc }, use) => {
+        const [name, dep] = soleEntryOf((svc.env.dependencies ?? {}) as Deps, ['oracle'], 'oracle', svc.env.name);
+        const db = OracleDb.connect(dep.url, {
+          readOnly: !svc.env.disposable && !isAllowedDependencyWrite(name, 'write', svc.env.allowWrites),
+          guard: guardDependency(svc.env, name),
+        });
+        await use(db);
+        await db.close();
+      },
+      { scope: 'worker' },
+    ],
+    clickhouse: [
+      async ({ svc }, use) => {
+        const [name, dep] = soleEntryOf(
+          (svc.env.dependencies ?? {}) as Deps,
+          ['clickhouse'],
+          'clickhouse',
+          svc.env.name,
+        );
+        const db = ClickHouseDb.connect(dep.url, {
+          readOnly: !svc.env.disposable && !isAllowedDependencyWrite(name, 'write', svc.env.allowWrites),
+          guard: guardDependency(svc.env, name),
+        });
+        await use(db);
+        await db.close();
+      },
+      { scope: 'worker' },
+    ],
+    cassandra: [
+      async ({ svc }, use) => {
+        const [name, dep] = soleEntryOf(
+          (svc.env.dependencies ?? {}) as Deps,
+          ['cassandra', 'scylladb'],
+          'cassandra',
+          svc.env.name,
+        );
+        const db = CassandraDb.connect(dep.url, {
+          readOnly: !svc.env.disposable && !isAllowedDependencyWrite(name, 'write', svc.env.allowWrites),
+          guard: guardDependency(svc.env, name),
+          localDataCenter: dep.localDataCenter,
+        });
+        await use(db);
+        await db.close();
       },
       { scope: 'worker' },
     ],

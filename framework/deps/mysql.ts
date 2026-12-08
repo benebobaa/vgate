@@ -9,6 +9,11 @@ export interface MySqlOptions {
   readOnly?: boolean;
   /** Runs before a statement that is not a plain read (`<dependency>:write`). */
   guard?: DependencyGuard;
+  /**
+   * BIGINT and DECIMAL always come back as exact text, never as JS numbers that lose digits above 2^53 (the mariadb
+   * fixture sets it). Off by default so the mysql kind keeps returning BIGINT as numbers.
+   */
+  exactNumbers?: boolean;
 }
 
 /**
@@ -32,10 +37,12 @@ export class MySqlDb {
   /** `mysql://user:password@host:port/database` */
   static connect(url: string, options: MySqlOptions = {}): MySqlDb {
     // dateStrings: rows compare as the stored text, not as Dates shifted into the runner's time zone.
+    // exactNumbers (supportBigNumbers + bigNumberStrings): BIGINT and DECIMAL return exact text, not a rounded number.
     const pool = createPool({
       uri: options.readOnly ? singleStatements(url) : url,
       connectionLimit: 2,
       dateStrings: true,
+      ...(options.exactNumbers ? { supportBigNumbers: true, bigNumberStrings: true } : {}),
     });
     if (options.readOnly) {
       // Before the pool hands a connection out: the server refuses writes in this session, whatever the SQL says.
