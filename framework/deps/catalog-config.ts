@@ -9,6 +9,12 @@
  *   orders: { kind: mysql, url: '{orders.url}' }
  *   docs:   { kind: mongodb, url: '{docs.url}' }
  *   broker: { kind: rabbitmq, url: '{broker.url}' }
+ *
+ * M7 catalog breadth (docs/catalog.md):
+ *   jms:    { kind: activemq-artemis, url: '{jms.url}', managementUrl: '{jms.managementUrl}' }  # or activemq-classic
+ *   events: { kind: pulsar, httpUrl: '{events.httpUrl}', wsUrl: '{events.wsUrl}' }
+ *   gcp:    { kind: pubsub, endpoint: '{gcp.url}', project: '{gcp.project}' }
+ *   search: { kind: elasticsearch, url: '{search.url}' }               # or opensearch
  */
 
 export type CatalogDependency =
@@ -17,9 +23,28 @@ export type CatalogDependency =
   | { kind: 'aws'; endpoint: string; region: string; accessKey?: string; secretKey?: string }
   | { kind: 'mysql'; url: string }
   | { kind: 'mongodb'; url: string }
-  | { kind: 'rabbitmq'; url: string };
+  | { kind: 'rabbitmq'; url: string }
+  // M7 catalog breadth (docs/catalog.md).
+  | { kind: 'activemq-artemis' | 'activemq-classic'; url: string; managementUrl?: string }
+  | { kind: 'pulsar'; httpUrl: string; wsUrl?: string; token?: string }
+  | { kind: 'pubsub'; endpoint: string; project: string; token?: string }
+  | { kind: 'elasticsearch' | 'opensearch'; url: string; user?: string; password?: string; apiKey?: string };
 
-export const CATALOG_DEPENDENCY_KINDS = ['mailpit', 's3', 'aws', 'mysql', 'mongodb', 'rabbitmq'] as const;
+export const CATALOG_DEPENDENCY_KINDS = [
+  'mailpit',
+  's3',
+  'aws',
+  'mysql',
+  'mongodb',
+  'rabbitmq',
+  // M7 catalog breadth (docs/catalog.md).
+  'activemq-artemis',
+  'activemq-classic',
+  'pulsar',
+  'pubsub',
+  'elasticsearch',
+  'opensearch',
+] as const;
 
 type Raw = Record<string, unknown>;
 
@@ -34,6 +59,13 @@ function optional(raw: Raw, field: string, at: string): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== 'string' || value === '') throw new Error(`${at}.${field} must be a non-empty string`);
   return value;
+}
+
+/** A field no hook reads would be silently ignored: refuse it (M7 kinds). */
+function noUnknown(raw: Raw, allowed: string[], at: string): void {
+  const unknown = Object.keys(raw).filter((key) => !allowed.includes(key));
+  if (unknown.length > 0)
+    throw new Error(`${at}: unknown field(s) ${unknown.join(', ')} (allowed: ${allowed.join(', ')})`);
 }
 
 function url(raw: Raw, field: string, at: string, schemes: string[]): string {
@@ -71,6 +103,42 @@ export function parseCatalogDependency(kind: unknown, raw: Raw, at: string): Cat
       return { kind, url: url(raw, 'url', at, ['mongodb', 'mongodb+srv']) };
     case 'rabbitmq':
       return { kind, url: url(raw, 'url', at, ['amqp', 'amqps']) };
+    // M7 catalog breadth (docs/catalog.md).
+    case 'activemq-artemis':
+    case 'activemq-classic':
+      noUnknown(raw, ['kind', 'url', 'managementUrl'], at);
+      return {
+        kind,
+        url: url(raw, 'url', at, ['amqp', 'amqps']),
+        // The console's Jolokia API: the test helper asks it whether a queue exists before attaching (docs/catalog.md).
+        ...(raw.managementUrl === undefined ? {} : { managementUrl: url(raw, 'managementUrl', at, ['http', 'https']) }),
+      };
+    case 'pulsar':
+      noUnknown(raw, ['kind', 'httpUrl', 'wsUrl', 'token'], at);
+      return {
+        kind,
+        httpUrl: url(raw, 'httpUrl', at, ['http', 'https']),
+        wsUrl: raw.wsUrl === undefined ? undefined : url(raw, 'wsUrl', at, ['ws', 'wss']),
+        token: optional(raw, 'token', at),
+      };
+    case 'pubsub':
+      noUnknown(raw, ['kind', 'endpoint', 'project', 'token'], at);
+      return {
+        kind,
+        endpoint: url(raw, 'endpoint', at, ['http', 'https']),
+        project: text(raw, 'project', at),
+        token: optional(raw, 'token', at),
+      };
+    case 'elasticsearch':
+    case 'opensearch':
+      noUnknown(raw, ['kind', 'url', 'user', 'password', 'apiKey'], at);
+      return {
+        kind,
+        url: url(raw, 'url', at, ['http', 'https']),
+        user: optional(raw, 'user', at),
+        password: optional(raw, 'password', at),
+        apiKey: optional(raw, 'apiKey', at),
+      };
     default:
       return undefined;
   }

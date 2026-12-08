@@ -9,19 +9,27 @@
  *   mysql     the mysql dependency                          (framework/deps/mysql.ts)
  *   mongo     the mongodb dependency                        (framework/deps/mongo.ts)
  *   broker    the rabbitmq dependency                       (framework/deps/amqp.ts)
+ *   amqp10    the activemq-artemis or activemq-classic one  (framework/deps/amqp10.ts)
+ *   pulsar    the pulsar dependency                         (framework/deps/pulsar.ts)
+ *   pubsub    the pubsub dependency                         (framework/deps/pubsub.ts)
+ *   search    the elasticsearch or opensearch dependency    (framework/deps/search.ts)
  *
  * Each is created on first use, once per worker, and fails with what the environment lacks when it has no such
  * dependency (or several). In a non-disposable environment every operation that changes a dependency is refused
  * unless `allowWrites` lists `<dependency>:<operation>`, and a MySQL session is read-only (docs/after-deploy.md).
  */
 import { AmqpBroker } from './amqp.ts';
+import { Amqp10Broker } from './amqp10.ts';
 import { soleEntryOf, type CatalogDependency } from './catalog-config.ts';
 import { guardDependency, isAllowedDependencyWrite } from '../http/write-guard.ts';
 import { Inbox } from './email.ts';
 import { createDepsTest } from './fixtures.ts';
 import { MongoDocs } from './mongo.ts';
 import { MySqlDb } from './mysql.ts';
+import { PubSub } from './pubsub.ts';
+import { PulsarTopics } from './pulsar.ts';
 import { S3Store } from './s3.ts';
+import { SearchIndex } from './search.ts';
 import { SqsQueues } from './sqs.ts';
 import type { DataPath } from '../http/client.ts';
 
@@ -32,6 +40,11 @@ export interface CatalogWorkerFixtures {
   mysql: MySqlDb;
   mongo: MongoDocs;
   broker: AmqpBroker;
+  // M7 catalog breadth (docs/catalog.md).
+  amqp10: Amqp10Broker;
+  pulsar: PulsarTopics;
+  pubsub: PubSub;
+  search: SearchIndex;
 }
 
 // The environment's dependencies, with the catalog's kinds among them (parsed by deps/config.ts).
@@ -89,6 +102,57 @@ export function createCatalogTest<P, D extends DataPath = undefined>() {
         const broker = await AmqpBroker.connect(dep.url, guardDependency(svc.env, name));
         await use(broker);
         await broker.close();
+      },
+      { scope: 'worker' },
+    ],
+    // M7 catalog breadth (docs/catalog.md): each spy a test opens is closed with its helper, at the end of the worker.
+    amqp10: [
+      async ({ svc }, use) => {
+        const [name, dep] = soleEntryOf(
+          (svc.env.dependencies ?? {}) as Deps,
+          ['activemq-artemis', 'activemq-classic'],
+          'amqp10',
+          svc.env.name,
+        );
+        const broker = await Amqp10Broker.connect(dep.url, guardDependency(svc.env, name), {
+          // Whether a queue exists is asked of the console's Jolokia API, before any link is attached (attaching creates).
+          management: {
+            flavor: dep.kind === 'activemq-artemis' ? 'artemis' : 'classic',
+            ...(dep.managementUrl === undefined ? {} : { url: dep.managementUrl }),
+          },
+        });
+        await use(broker);
+        await broker.close();
+      },
+      { scope: 'worker' },
+    ],
+    pulsar: [
+      async ({ svc }, use) => {
+        const [name, dep] = soleEntryOf((svc.env.dependencies ?? {}) as Deps, ['pulsar'], 'pulsar', svc.env.name);
+        const topics = new PulsarTopics(dep, guardDependency(svc.env, name));
+        await use(topics);
+        await topics.close();
+      },
+      { scope: 'worker' },
+    ],
+    pubsub: [
+      async ({ svc }, use) => {
+        const [name, dep] = soleEntryOf((svc.env.dependencies ?? {}) as Deps, ['pubsub'], 'pubsub', svc.env.name);
+        const pubsub = new PubSub(dep, guardDependency(svc.env, name));
+        await use(pubsub);
+        await pubsub.close();
+      },
+      { scope: 'worker' },
+    ],
+    search: [
+      async ({ svc }, use) => {
+        const [name, dep] = soleEntryOf(
+          (svc.env.dependencies ?? {}) as Deps,
+          ['elasticsearch', 'opensearch'],
+          'search',
+          svc.env.name,
+        );
+        await use(new SearchIndex(dep, guardDependency(svc.env, name)));
       },
       { scope: 'worker' },
     ],
