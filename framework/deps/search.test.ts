@@ -54,9 +54,10 @@ before(async () => {
       if (kind === '_doc' && method === 'PUT') {
         const docs = indices.get(indexName) ?? new Map<string, Doc>();
         indices.set(indexName, docs);
-        const doc: Doc = { source: JSON.parse(raw) as Record<string, unknown>, searchable: false };
+        // No refresh delay means searchable at once: a 0 ms timer can lose the race with the next request.
+        const doc: Doc = { source: JSON.parse(raw) as Record<string, unknown>, searchable: refreshDelayMs === 0 };
         docs.set(id, doc);
-        setTimeout(() => (doc.searchable = true), refreshDelayMs);
+        if (refreshDelayMs > 0) setTimeout(() => (doc.searchable = true), refreshDelayMs);
         return reply(201, { _id: id, result: 'created' });
       }
       if (!index) return notFound();
