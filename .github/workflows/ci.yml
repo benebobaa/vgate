@@ -188,6 +188,9 @@ jobs:
               framework/deps/scylladb-docker.test.ts
           - group: oracle
             tests: framework/deps/oracle-docker.test.ts
+          # The emulator with the SQL Server it keeps its messages in; about five minutes (it waits out a dead-letter sweep).
+          - group: azure service bus
+            tests: framework/deps/servicebus-docker.test.ts
           - group: load, DAST, invariants
             tests: cli/load-docker.test.ts cli/dast-docker.test.ts framework/invariants/invariants-docker.test.ts
     steps:
