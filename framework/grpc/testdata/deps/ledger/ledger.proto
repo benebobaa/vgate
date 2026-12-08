@@ -1,0 +1,64 @@
+syntax = "proto3";
+
+package acme.ledger.v1;
+
+import "common/money.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+enum EntryStatus {
+  ENTRY_STATUS_UNSPECIFIED = 0;
+  POSTED = 1;
+  REJECTED = 2;
+}
+
+message DebitRequest {
+  string account_id = 1;
+  acme.common.v1.Money amount = 2;
+  optional string reference = 3;
+  repeated string tags = 4;
+  map<string, string> labels = 5;
+  bytes idempotency_key = 6;
+  oneof actor {
+    string user_id = 7;
+    string service_name = 8;
+  }
+}
+
+message DebitResponse {
+  string entry_id = 1;
+  EntryStatus entry_status = 2;
+  acme.common.v1.Money new_balance = 3;
+  optional string memo = 4;
+  google.protobuf.Timestamp posted_at = 5;
+}
+
+message ListEntriesRequest {
+  string account_id = 1;
+  int32 limit = 2;
+}
+
+message EntryEvent {
+  string entry_id = 1;
+  acme.common.v1.Money amount = 2;
+  EntryStatus entry_status = 3;
+}
+
+message HealthResponse {
+  string status = 1;
+  string version = 2;
+}
+
+// An error detail: a message type of the contract that a stub may attach to an error status (`error.details`).
+message AccountProblem {
+  string account_id = 1;
+  string reason = 2;
+}
+
+service Ledger {
+  rpc Debit (DebitRequest) returns (DebitResponse);
+  rpc StreamEntries (ListEntriesRequest) returns (stream EntryEvent);
+  rpc Health (google.protobuf.Empty) returns (HealthResponse);
+  rpc BatchDebit (stream DebitRequest) returns (DebitResponse);
+  rpc SyncEntries (stream EntryEvent) returns (stream EntryEvent);
+}

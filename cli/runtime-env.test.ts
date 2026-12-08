@@ -5,7 +5,16 @@ import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { checkTool } from './doctor.ts';
 import { capture } from './project.ts';
-import { PACKAGE_MANAGER_ENV, stepEnv, toolEnv, withoutJudgeSecrets, type Runtime } from './runtime.ts';
+import {
+  currentRuntime,
+  exposeRuntime,
+  PACKAGE_MANAGER_ENV,
+  prepare,
+  stepEnv,
+  toolEnv,
+  withoutJudgeSecrets,
+  type Runtime,
+} from './runtime.ts';
 
 const dirs: string[] = [];
 after(() => dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
@@ -66,5 +75,43 @@ describe('the judge secrets', () => {
         Object.keys(out).filter((k) => k.startsWith('VGATE_')),
         ['VGATE_SERVER'],
       );
+  });
+});
+
+describe('the runtime for code that runs in the CLI process itself', () => {
+  // `vgate up` writes a declared environment in the CLI process, not in a step: stepEnv's VGATE_RUNTIME never reaches it,
+  // and in the standalone binary the sources the grpc-sim and iso8583-sim kinds copy are not next to their own code.
+  it('exposeRuntime sets VGATE_RUNTIME for this process and never overrides a value that is already set', () => {
+    const env: NodeJS.ProcessEnv = {};
+    exposeRuntime({ root: '/runtime/a' } as Runtime, env);
+    assert.equal(env.VGATE_RUNTIME, '/runtime/a');
+    exposeRuntime({ root: '/runtime/b' } as Runtime, env);
+    assert.equal(env.VGATE_RUNTIME, '/runtime/a');
+  });
+
+  it('prepare, which every command that starts an environment calls, exposes the runtime it prepared', () => {
+    const runtime = currentRuntime();
+    const before = process.env.VGATE_RUNTIME;
+    delete process.env.VGATE_RUNTIME;
+    try {
+      // The project is the runtime itself: nothing is linked, nothing is written.
+      const ready = prepare(
+        {
+          root: runtime.root,
+          servicesDir: join(runtime.root, 'regression'),
+          reportsDir: join(runtime.root, 'reports'),
+          servicesDirName: 'regression',
+          declared: true,
+          policy: { autoMerge: 'none' },
+        },
+        runtime,
+        false,
+      );
+      assert.equal(ready.ok, true, ready.error ?? '');
+      assert.equal(process.env.VGATE_RUNTIME, runtime.root);
+    } finally {
+      if (before === undefined) delete process.env.VGATE_RUNTIME;
+      else process.env.VGATE_RUNTIME = before;
+    }
   });
 });

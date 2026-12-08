@@ -18,6 +18,7 @@ import type { StubRecord } from './stubs.ts';
 import { mqCoverage } from './ibmmq.ts';
 import type { DependencyConfig } from './config.ts';
 import { filesCoverage } from './sftp.ts';
+import { grpcCoverage } from '../grpc/stub.ts';
 import { iso8583Coverage } from '../iso8583/stub.ts';
 import { soapCoverage } from '../soap/soap-stub.ts';
 
@@ -54,6 +55,8 @@ export function legacyCoverage(deps: Record<string, DependencyConfig>, records: 
     switch (dep.kind) {
       case 'soap-stub':
         return soapCoverage(name, dep, own);
+      case 'grpc-stub':
+        return grpcCoverage(name, dep, own);
       case 'iso8583-stub':
         return iso8583Coverage(name, dep, own);
       case 'ibmmq':
@@ -66,7 +69,7 @@ export function legacyCoverage(deps: Record<string, DependencyConfig>, records: 
   });
 }
 
-const LEGACY_KINDS: readonly string[] = ['soap-stub', 'iso8583-stub', 'ibmmq', 'sftp'];
+const LEGACY_KINDS: readonly string[] = ['soap-stub', 'grpc-stub', 'iso8583-stub', 'ibmmq', 'sftp'];
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.dirname, 'coverage.ts')) {
   const args = parseArgs(process.argv.slice(2), ['strict']);

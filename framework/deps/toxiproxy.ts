@@ -5,6 +5,7 @@
  * which the serial `faults` project runs alone.
  */
 import type { DependencyConfig, HttpStubDependency, ToxiproxyDependency } from './config.ts';
+import type { GrpcStubDependency } from './legacy-config.ts';
 import { frameworkFetch } from '../http/write-guard.ts';
 
 export class Toxiproxy {
@@ -62,8 +63,8 @@ export class Toxiproxy {
 export function proxyOf(deps: Record<string, DependencyConfig>, name: string): string {
   const dep = deps[name];
   if (!dep) throw new Error(`No dependency "${name}" in this environment (have: ${Object.keys(deps).join(', ')})`);
-  const proxy = (dep as HttpStubDependency).proxy;
-  if (dep.kind !== 'http-stub' || !proxy)
+  const proxy = (dep as HttpStubDependency | GrpcStubDependency).proxy;
+  if ((dep.kind !== 'http-stub' && dep.kind !== 'grpc-stub') || !proxy)
     throw new Error(
       `Dependency "${name}" has no toxiproxy proxy: set its proxy field in service.yaml to inject faults`,
     );

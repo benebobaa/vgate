@@ -392,11 +392,21 @@ export function buildDefines(root: string): Record<string, string> {
   };
 }
 
+/**
+ * Tells code that runs in THIS process where the runtime is: stepEnv gives VGATE_RUNTIME to the steps vgate starts, but
+ * `vgate up` writes an environment in the CLI process itself (the grpc-sim and iso8583-sim kinds read vgate's sources
+ * from the runtime, and in the standalone binary this process's own directory holds none). A value already set wins.
+ */
+export function exposeRuntime(runtime: Runtime, env: NodeJS.ProcessEnv = process.env): void {
+  env.VGATE_RUNTIME ??= runtime.root;
+}
+
 /** Everything a command needs before it runs a step: the runtime installed, and the project linked to it. */
 export function prepare(project: ProjectConfig, runtime: Runtime, live: boolean): Prepared {
   const log = live ? (line: string) => process.stderr.write(`${line}\n`) : () => {};
   const installed = ensureRuntime(runtime, log);
   if (!installed.ok) return installed;
+  exposeRuntime(runtime);
   const linked = linkProject(project, runtime);
   for (const action of linked.actions) log(action);
   return { ok: linked.ok, actions: [...installed.actions, ...linked.actions], error: linked.error };

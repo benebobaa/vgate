@@ -4,6 +4,8 @@
  * `createLegacyTest<paths>()`:
  *
  *   soap.<name>     stubbed SOAP providers (test-scoped; stubs removed when the test ends)   (framework/soap)
+ *   grpc.<name>     stubbed gRPC providers (test-scoped and automatic: a session is open in every test, expectations
+ *                 are removed when it ends, a simulator violation fails it)                    (framework/grpc)
  *   iso8583.<name>  stubbed ISO 8583 hosts (test-scoped)                                     (framework/iso8583)
  *   mq              the ibmmq dependency's queues                                            (framework/deps/ibmmq.ts)
  *   files           the sftp dependency's folders (test-scoped view of one connection per worker;
@@ -16,6 +18,7 @@ import { ofKind } from './config.ts';
 import { stubRecorder } from './fixtures.ts';
 import { IbmMq } from './ibmmq.ts';
 import { SftpFiles } from './sftp.ts';
+import { GrpcStub, withGrpcStubs } from '../grpc/stub.ts';
 import { guardDependency } from '../http/write-guard.ts';
 import type { DataPath } from '../http/client.ts';
 import { Iso8583Stub } from '../iso8583/stub.ts';
@@ -23,6 +26,7 @@ import { SoapStub } from '../soap/soap-stub.ts';
 
 export interface LegacyTestFixtures {
   soap: Record<string, SoapStub>;
+  grpc: Record<string, GrpcStub>;
   iso8583: Record<string, Iso8583Stub>;
   /** The worker's SFTP connection; after each test, the files that test dropped and the service did not take are removed. */
   files: SftpFiles;
@@ -70,6 +74,17 @@ export function createLegacyTest<P, D extends DataPath = undefined>() {
       await use(named('soap-stub', stubs));
       await Promise.all(Object.values(stubs).map((stub) => stub.cleanup()));
     },
+    // Auto: a session is open in every test, so a violation from a call the app makes in a test that never names
+    // `grpc` still fails that test (framework/grpc/stub.ts, withGrpcStubs).
+    grpc: [
+      async ({ svc }, use, testInfo) => {
+        const record = stubRecorder(testInfo.workerIndex);
+        await withGrpcStubs(ofKind(svc.env.dependencies ?? {}, 'grpc-stub'), record, (stubs) =>
+          use(named('grpc-stub', stubs)),
+        );
+      },
+      { auto: true },
+    ],
     iso8583: async ({ svc }, use, testInfo) => {
       const record = stubRecorder(testInfo.workerIndex);
       const stubs = Object.fromEntries(

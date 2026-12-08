@@ -9,6 +9,7 @@
  */
 import { posix } from 'node:path';
 import { parse } from 'yaml';
+import { isWellKnownProto, parseProtoSource } from '../framework/grpc/proto.ts';
 import { WSDL_NS } from '../framework/soap/wsdl.ts';
 import { parseXml } from '../framework/xml/xml.ts';
 import type { RuleOutcome } from './guard.ts';
@@ -21,11 +22,12 @@ type Raw = Record<string, unknown>;
 const isObject = (value: unknown): value is Raw => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 export type ContractDependencyKind =
-  'http-stub' | 'kafka' | 'soap-stub' | 'iso8583-stub' | 'iso8583-sim' | 'ibmmq' | 'sftp';
+  'http-stub' | 'grpc-stub' | 'grpc-sim' | 'kafka' | 'soap-stub' | 'iso8583-stub' | 'iso8583-sim' | 'ibmmq' | 'sftp';
 
 /** Container-side catalog kinds that stand in for a provider -> their contract path option names. */
 export const CONTAINER_CONTRACT_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   'iso8583-sim': ['spec'],
+  'grpc-sim': ['contract'],
 };
 
 /** Container-side catalog path options that are explicitly not provider contracts. */
@@ -36,6 +38,8 @@ export interface Iso8583StubSpecRef {
   dependency: string;
   adminUrl: string;
   specPath: string;
+  /** `grpc-stub` declarations share this list: their contract is checked against the `grpc-sim`'s the same way. */
+  kind?: 'iso8583-stub' | 'grpc-stub';
 }
 
 export interface ProviderContractRef {
@@ -97,6 +101,124 @@ function addFileRef(files: Map<string, ProviderContractRef[]>, filePath: string,
   const existing = files.get(filePath);
   if (existing) existing.push(ref);
   else files.set(filePath, [ref]);
+}
+
+function walkProto(
+  filePath: string,
+  rootDir: string,
+  ref: ProviderContractRef,
+  readFile: FileReader,
+  visited: Set<string>,
+  files: Map<string, ProviderContractRef[]>,
+  errors: ProviderContractError[],
+): void {
+  addFileRef(files, filePath, ref);
+  if (visited.has(filePath)) return;
+  visited.add(filePath);
+
+  const contents = readFile(filePath);
+  if (contents === undefined) {
+    errors.push({ file: filePath, dependency: ref.dependency, kind: ref.kind, detail: 'cannot be read' });
+    return;
+  }
+
+  let parsed: { imports: string[]; weakImports: string[] };
+  try {
+    parsed = parseProtoSource(contents);
+  } catch (error) {
+    errors.push({
+      file: filePath,
+      dependency: ref.dependency,
+      kind: ref.kind,
+      detail: `failed to parse proto: ${(error as Error).message}`,
+    });
+    return;
+  }
+
+  const currentDir = posix.dirname(filePath);
+  const allImports = [...parsed.imports, ...parsed.weakImports];
+  for (const rawImport of allImports) {
+    const target = rawImport.trim();
+    if (target === '') {
+      errors.push({
+        file: filePath,
+        dependency: ref.dependency,
+        kind: ref.kind,
+        detail: 'proto import path is empty',
+      });
+      continue;
+    }
+    if (URL_SCHEME.test(target)) {
+      errors.push({
+        file: filePath,
+        dependency: ref.dependency,
+        kind: ref.kind,
+        detail: `proto import "${target}" is a URL; vendor the .proto locally`,
+      });
+      continue;
+    }
+    if (target.startsWith('/') || target.startsWith('\\')) {
+      errors.push({
+        file: filePath,
+        dependency: ref.dependency,
+        kind: ref.kind,
+        detail: `proto import "${target}" is an absolute path; vendor it inside ${rootDir}`,
+      });
+      continue;
+    }
+
+    const clean = target.replace(/\\/g, '/');
+    const relCurrent = posix.normalize(posix.join(currentDir, clean));
+    const relRoot = posix.normalize(posix.join(rootDir, clean));
+    const currentInBounds = isInsideDir(rootDir, relCurrent);
+    const rootInBounds = isInsideDir(rootDir, relRoot);
+
+    if (isWellKnownProto(clean)) {
+      const localCopy =
+        currentInBounds && readFile(relCurrent) !== undefined
+          ? relCurrent
+          : rootInBounds && readFile(relRoot) !== undefined
+            ? relRoot
+            : undefined;
+      if (localCopy) {
+        walkProto(localCopy, rootDir, ref, readFile, visited, files, errors);
+      }
+      continue;
+    }
+
+    if (!currentInBounds && !rootInBounds) {
+      errors.push({
+        file: filePath,
+        dependency: ref.dependency,
+        kind: ref.kind,
+        detail: `proto import "${target}" escapes deps directory ${rootDir}`,
+      });
+      continue;
+    }
+
+    const chosen =
+      currentInBounds && readFile(relCurrent) !== undefined
+        ? relCurrent
+        : rootInBounds && readFile(relRoot) !== undefined
+          ? relRoot
+          : undefined;
+
+    if (!chosen) {
+      if (!currentInBounds) {
+        errors.push({
+          file: filePath,
+          dependency: ref.dependency,
+          kind: ref.kind,
+          detail: `proto import "${target}" escapes deps directory ${rootDir}`,
+        });
+        continue;
+      }
+      walkProto(relCurrent, rootDir, ref, readFile, visited, files, errors);
+      continue;
+    }
+
+    walkProto(chosen, rootDir, ref, readFile, visited, files, errors);
+  }
 }
 
 function walkXsd(
@@ -448,10 +570,27 @@ export function collectProviderContracts(
       }
       const ref: ProviderContractRef = { env: 'environment', dependency: depName, kind: depKind, slot: optionName };
       bindings.set(`environment|${depName}|${optionName}`, { ...ref, path: resolved, declaredIn: serviceYamlFile });
-      if (depKind === 'iso8583-sim' && optionName === 'spec') {
+      if (
+        (depKind === 'iso8583-sim' && optionName === 'spec') ||
+        (depKind === 'grpc-sim' && optionName === 'contract')
+      ) {
         simSpecs.set(depName, resolved);
       }
-      checkYamlOrJsonContract(resolved, ref, readFile, files, errors);
+      if (depKind === 'grpc-sim') {
+        const depsRoot = dir === '' ? 'deps' : `${dir}/deps`;
+        // The same sandbox as the simulator's files() and the test side: <service>/deps, never a nested deps/.
+        if (!isInsideDir(depsRoot, resolved)) {
+          errors.push({
+            file: serviceYamlFile,
+            dependency: depName,
+            kind: depKind,
+            detail: `environment.dependencies.${depName}.${optionName} "${rawPath}" must be a .proto file inside ${depsRoot}/`,
+          });
+        }
+        walkProto(resolved, depsRoot, ref, readFile, new Set(), files, errors);
+      } else {
+        checkYamlOrJsonContract(resolved, ref, readFile, files, errors);
+      }
     }
   }
 
@@ -494,6 +633,31 @@ export function collectProviderContracts(
         case 'http-stub': {
           const hit = recordBinding('http-stub', 'contract', depRaw.contract);
           if (hit) checkYamlOrJsonContract(hit.path, hit.ref, readFile, files, errors);
+          break;
+        }
+        case 'grpc-stub': {
+          const hit = recordBinding('grpc-stub', 'contract', depRaw.contract);
+          if (hit) {
+            const depsRoot = dir === '' ? 'deps' : `${dir}/deps`;
+            if (!isInsideDir(depsRoot, hit.path)) {
+              errors.push({
+                file: serviceYamlFile,
+                dependency: depName,
+                kind: 'grpc-stub',
+                detail: `environments.${envName}.dependencies.${depName}.contract "${String(depRaw.contract)}" must be a .proto file inside ${depsRoot}/`,
+              });
+            }
+            walkProto(hit.path, depsRoot, hit.ref, readFile, new Set(), files, errors);
+            if (typeof depRaw.adminUrl === 'string') {
+              isoStubSpecs.push({
+                env: envName,
+                dependency: depName,
+                adminUrl: depRaw.adminUrl,
+                specPath: hit.path,
+                kind: 'grpc-stub',
+              });
+            }
+          }
           break;
         }
         case 'kafka': {
@@ -710,7 +874,7 @@ export function providerContractsRule(input: ProviderContractsRuleInput): RuleOu
     }
   }
 
-  // Check that every test-side iso8583-stub referencing `{<sim>.adminUrl}` uses the same spec as its simulator.
+  // Check that every test-side iso8583-stub or grpc-stub referencing `{<sim>.adminUrl}` uses the same spec as its simulator.
   for (const stub of head.isoStubSpecs) {
     const match = /\{([a-z][a-z0-9-]*)\.adminUrl\}/i.exec(stub.adminUrl);
     if (!match) continue;
@@ -719,7 +883,7 @@ export function providerContractsRule(input: ProviderContractsRuleInput): RuleOu
     if (simSpec !== undefined && simSpec !== stub.specPath) {
       find(
         serviceYamlFile,
-        `${stub.dependency} (iso8583-stub) / ${simName} (iso8583-sim): the simulator and the tests read different specifications (${simSpec} vs ${stub.specPath})`,
+        `${stub.dependency} (${stub.kind ?? 'iso8583-stub'}) / ${simName} (${stub.kind === 'grpc-stub' ? 'grpc-sim' : 'iso8583-sim'}): the simulator and the tests read different ${stub.kind === 'grpc-stub' ? 'contracts' : 'specifications'} (${simSpec} vs ${stub.specPath})`,
       );
     }
   }

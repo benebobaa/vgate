@@ -5,12 +5,13 @@
  * which read them from service.yaml themselves, so a missing sandbox secret never stops the gate.
  *
  *   kyc:       { kind: soap-stub, adminUrl: '{kyc.adminUrl}', contract: deps/kyc/screening.wsdl, service: Screening, proxy: kyc }
+ *   ledger:    { kind: grpc-stub, adminUrl: '{ledger.adminUrl}', contract: deps/ledger/ledger.proto, proxy: ledger }
  *   corebank:  { kind: iso8583-stub, adminUrl: '{corebank.adminUrl}', spec: deps/corebank.iso8583.yaml, proxy: corebank }
  *   clearing:  { kind: ibmmq, restUrl: '{clearing.restUrl}', queueManager: QM1, user: '{clearing.appUser}',
  *                password: '{clearing.appPassword}', queues: { CLEARING.OUT: { schema: deps/clearing/pacs008.xsd } } }
  *   drop:      { kind: sftp, url: '{drop.url}', folders: { outbound: { format: deps/files/settlement.format.yaml } } }
  */
-import { resolve } from 'node:path';
+import { isAbsolute, relative, resolve } from 'node:path';
 
 /** A SOAP provider replaced by WireMock; every stub and call is held to its WSDL and the XSDs it imports. */
 export interface SoapStubDependency {
@@ -39,6 +40,24 @@ export interface Iso8583StubDependency {
   proxy?: string;
   /** Absolute directory holding recorded sandbox answers (`<serviceDir>/deps/recordings/<dependency>`). */
   recordings?: string;
+}
+
+/**
+ * A gRPC provider replaced by vgate's gRPC simulator (the `grpc-sim` container kind); every expectation, reply and
+ * request is held to the provider's `.proto` and the files it imports.
+ */
+export interface GrpcStubDependency {
+  kind: 'grpc-stub';
+  /** The simulator's admin API base URL (`{name.adminUrl}`). */
+  adminUrl: string;
+  /** Absolute path of the provider's vendored `.proto` contract (under `<serviceDir>/deps/`). */
+  contract: string;
+  /** Absolute path of `<serviceDir>/deps`: the .proto's imports may not leave this directory. */
+  depsDir: string;
+  /** Restricts the contract to one proto service (`acme.ledger.v1.Ledger`) when the file declares several. */
+  service?: string;
+  /** The toxiproxy proxy between the service and the simulator. */
+  proxy?: string;
 }
 
 /** An IBM MQ queue manager; messages on each listed queue are held to that queue's schema (XSD or JSON Schema). */
@@ -90,12 +109,13 @@ export interface SftpDependency {
   hostKey?: string;
 }
 
-export type LegacyDependency = SoapStubDependency | Iso8583StubDependency | IbmMqDependency | SftpDependency;
+export type LegacyDependency =
+  SoapStubDependency | GrpcStubDependency | Iso8583StubDependency | IbmMqDependency | SftpDependency;
 
-export const LEGACY_DEPENDENCY_KINDS = ['soap-stub', 'iso8583-stub', 'ibmmq', 'sftp'] as const;
+export const LEGACY_DEPENDENCY_KINDS = ['soap-stub', 'grpc-stub', 'iso8583-stub', 'ibmmq', 'sftp'] as const;
 
 /** Kinds that replace a real provider: only allowed on a disposable environment (like http-stub). */
-export const STUB_KINDS: readonly string[] = ['soap-stub', 'iso8583-stub'];
+export const STUB_KINDS: readonly string[] = ['soap-stub', 'grpc-stub', 'iso8583-stub'];
 
 type Raw = Record<string, unknown>;
 
@@ -203,6 +223,26 @@ export function parseLegacyDependency(
         proxy: optional(raw, 'proxy', at),
         recordings: resolve(dir, 'deps/recordings', depName),
       };
+    case 'grpc-stub': {
+      const allowed = ['kind', 'adminUrl', 'contract', 'service', 'proxy'];
+      const unknown = Object.keys(raw).filter((key) => !allowed.includes(key));
+      if (unknown.length > 0)
+        throw new Error(`${at}: unknown field(s) ${unknown.join(', ')} (allowed: ${allowed.join(', ')})`);
+      const rawContract = text(raw, 'contract', at);
+      const depsDir = resolve(dir, 'deps');
+      const contract = resolve(dir, rawContract);
+      const inside = relative(depsDir, contract);
+      if (!/\.proto$/i.test(contract) || inside === '' || inside.startsWith('..') || isAbsolute(inside))
+        throw new Error(`${at}.contract must be a .proto file inside deps/ (got ${JSON.stringify(rawContract)})`);
+      return {
+        kind,
+        adminUrl: url(raw, 'adminUrl', at, ['http', 'https']),
+        contract,
+        depsDir,
+        service: optional(raw, 'service', at),
+        proxy: optional(raw, 'proxy', at),
+      };
+    }
     case 'iso8583-stub':
       return {
         kind,
