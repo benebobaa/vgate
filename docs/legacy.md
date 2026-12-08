@@ -363,7 +363,8 @@ An invented domestic transfer service, in TypeScript like the other examples:
 - A service that is itself an ISO 8583 host (the tests as the acquirer): a sealed environment publishes one app
   port, the HTTP one. The client exists (drift uses it); a second published app port comes later.
 - EBCDIC encodings, BCD lengths and ISO 8583 TPDU headers: the specification format leaves room for them.
-- JMS brokers other than IBM MQ (ActiveMQ Artemis, in M7's catalog breadth), native MQ clients in the test helper.
+- JMS brokers other than IBM MQ (ActiveMQ Artemis and Classic are in M7's catalog breadth, docs/catalog.md), native MQ
+  clients in the test helper.
 - Server and dashboard: drift and provider coverage stay CI artifacts in M6; pushing them as evidence is a later step.
 - Recording through the service (a proxy between the service and a real provider while the suite runs): recordings
   come from the sandbox requests only, so a recording never contains another team's live traffic.
