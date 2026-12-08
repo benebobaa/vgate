@@ -157,7 +157,7 @@ jobs:
           VGATE_IBMMQ_ACCEPT_LICENSE: '1'
         run: >-
           pnpm exec tsx --test framework/soap/soap-stub.test.ts framework/sim/sim.test.ts framework/deps/ibmmq.test.ts
-          framework/deps/sftp-docker.test.ts framework/grpc/sim-docker.test.ts
+          framework/deps/sftp-docker.test.ts framework/deps/ftp-docker.test.ts framework/grpc/sim-docker.test.ts
 
   # M7's catalog kinds and quality checks against their real images (docs/catalog.md, docs/load.md, docs/dast.md,
   # docs/invariants.md), one group per runner so each stays inside a runner's memory and disk. The Docker tests of
