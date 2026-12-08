@@ -32,6 +32,7 @@ import { mariadb } from './mariadb.ts';
 import { mssql } from './mssql.ts';
 import { oracle } from './oracle.ts';
 import { scylladb } from './scylladb.ts';
+import { servicebus } from './servicebus.ts';
 
 export const CATALOG_EXTRA: DependencyKind[] = [
   mysql,
@@ -50,6 +51,7 @@ export const CATALOG_EXTRA: DependencyKind[] = [
   activemqClassic,
   pulsar,
   pubsub,
+  servicebus,
   elasticsearch,
   opensearch,
   valkey,

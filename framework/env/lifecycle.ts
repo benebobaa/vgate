@@ -238,21 +238,25 @@ export async function envUp(options: EnvOptions): Promise<EnvState> {
       // Older builds of this app are superseded: removing them now keeps one image per service on the machine.
       if (appImage) await removeSupersededImages(appImage);
     }
+    // What a dependency was given as a password, key or token never goes into an error: a failed start prints the
+    // containers' logs, and a service may log its own configuration.
+    const secrets = secretValuesOf(planned.dependencies);
     const infrastructure = ['dns', 'edge', ...Object.keys(options.decl.dependencies)];
     const started = await compose(state, ['up', '-d', '--remove-orphans', ...infrastructure], options.live);
     if (started.code !== 0) {
-      lastError = started.out;
+      lastError = maskSecrets(started.out, secrets);
       await envDown(options.reportsDir, options.service);
       mkdirSync(dir, { recursive: true });
       if (/overlap|address already in use|port is already allocated|Pool overlaps/i.test(started.out)) continue;
-      throw new Error(`The environment of ${options.service} did not start:\n${tailOf(started.out, 30)}`);
+      throw new Error(`The environment of ${options.service} did not start:\n${tailOf(lastError, 30)}`);
     }
 
     try {
       await waitAndSetUp(planned, state, options);
       if (planned.appInside) {
         const app = await compose(state, ['up', '-d', '--no-deps', 'app'], options.live);
-        if (app.code !== 0) throw new Error(`The app of ${options.service} did not start:\n${tailOf(app.out, 30)}`);
+        if (app.code !== 0)
+          throw new Error(`The app of ${options.service} did not start:\n${tailOf(maskSecrets(app.out, secrets), 30)}`);
       } else {
         // A host app listens on a fixed port: something already there (another checkout's app) would answer the
         // health check and be tested in this code's place. Refuse instead of adopting it.
@@ -281,7 +285,7 @@ export async function envUp(options: EnvOptions): Promise<EnvState> {
     } catch (error) {
       const logs = await compose(state, ['logs', '--no-color', '--tail', '40']);
       await envDown(options.reportsDir, options.service);
-      throw new Error(`${(error as Error).message}\n${tailOf(logs.out, 60)}`, { cause: error });
+      throw new Error(maskSecrets(`${(error as Error).message}\n${tailOf(logs.out, 60)}`, secrets), { cause: error });
     }
   }
   throw new Error(`The environment of ${options.service} did not start after 3 attempts:\n${tailOf(lastError, 30)}`);
@@ -695,4 +699,32 @@ function isDescendant(pid: number, ancestor: number): boolean {
 
 export function tailOf(text: string, lines: number): string {
   return text.split('\n').filter(Boolean).slice(-lines).join('\n');
+}
+
+const SECRET_NAME = /PASSWORD|SECRET|TOKEN|KEY/i;
+/** Shorter values would mask ordinary words (a flag set to "on"). */
+const MIN_SECRET_LENGTH = 4;
+
+/**
+ * The values of the planned dependencies' environment variables whose names say they are secrets (PASSWORD, SECRET,
+ * TOKEN, KEY), in the forms a log line may print them: as given and URL-encoded. Longest first, so a secret that holds
+ * another is masked whole.
+ */
+export function secretValuesOf(dependencies: Array<Pick<PlannedDependency, 'kind' | 'ctx'>>): string[] {
+  const values = new Set<string>();
+  for (const dep of dependencies) {
+    for (const [name, value] of Object.entries(dep.kind.environment?.(dep.ctx) ?? {})) {
+      if (!SECRET_NAME.test(name) || value.length < MIN_SECRET_LENGTH) continue;
+      values.add(value);
+      values.add(encodeURIComponent(value));
+    }
+  }
+  return [...values].sort((a, b) => b.length - a.length);
+}
+
+/** `text` with every one of `secrets` replaced by `***`. */
+export function maskSecrets(text: string, secrets: string[]): string {
+  let out = text;
+  for (const secret of secrets) out = out.replaceAll(secret, '***');
+  return out;
 }

@@ -14,10 +14,12 @@
  *   jms:    { kind: activemq-artemis, url: '{jms.url}', managementUrl: '{jms.managementUrl}' }  # or activemq-classic
  *   events: { kind: pulsar, httpUrl: '{events.httpUrl}', wsUrl: '{events.wsUrl}' }
  *   gcp:    { kind: pubsub, endpoint: '{gcp.url}', project: '{gcp.project}' }
+ *   azure:  { kind: servicebus, connectionString: '{azure.connectionString}' }
  *   search: { kind: elasticsearch, url: '{search.url}' }               # or opensearch
  */
 
 import { validateNatsStreams, type NatsStreamSpec } from '../env/catalog/nats.ts';
+import { parseServiceBusConnectionString } from './servicebus.ts';
 
 export type CatalogDependency =
   | { kind: 'mailpit'; apiUrl: string }
@@ -30,6 +32,7 @@ export type CatalogDependency =
   | { kind: 'activemq-artemis' | 'activemq-classic'; url: string; managementUrl?: string }
   | { kind: 'pulsar'; httpUrl: string; wsUrl?: string; token?: string }
   | { kind: 'pubsub'; endpoint: string; project: string; token?: string }
+  | { kind: 'servicebus'; connectionString: string; spySubscription?: string }
   | { kind: 'elasticsearch' | 'opensearch'; url: string; user?: string; password?: string; apiKey?: string }
   // M7 catalog breadth: key-value, streams, NATS, directory, secrets.
   | { kind: 'valkey'; url: string }
@@ -58,6 +61,7 @@ export const CATALOG_DEPENDENCY_KINDS = [
   'activemq-classic',
   'pulsar',
   'pubsub',
+  'servicebus',
   'elasticsearch',
   'opensearch',
   // M7 catalog breadth: key-value, streams, NATS, directory, secrets.
@@ -159,6 +163,20 @@ export function parseCatalogDependency(kind: unknown, raw: Raw, at: string): Cat
         project: text(raw, 'project', at),
         token: optional(raw, 'token', at),
       };
+    case 'servicebus': {
+      noUnknown(raw, ['kind', 'connectionString', 'spySubscription'], at);
+      const connectionString = text(raw, 'connectionString', at);
+      // `{name.export}` is filled in once the run's environment is up; a literal one is checked now, without quoting it
+      // (it holds the key).
+      if (!/\{[a-z][\w-]*\.[\w-]+\}/i.test(connectionString)) {
+        try {
+          parseServiceBusConnectionString(connectionString);
+        } catch (error) {
+          throw new Error(`${at}.connectionString: ${(error as Error).message}`, { cause: error });
+        }
+      }
+      return { kind, connectionString, spySubscription: optional(raw, 'spySubscription', at) };
+    }
     case 'elasticsearch':
     case 'opensearch':
       noUnknown(raw, ['kind', 'url', 'user', 'password', 'apiKey'], at);
