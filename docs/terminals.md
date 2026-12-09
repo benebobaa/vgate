@@ -258,6 +258,29 @@ check writes itself:
 It runs in the test process, not in a sealed environment: the full service (a container, a `service.yaml`, the gate and
 patches applied to a built image) is a separate piece of work.
 
+## Guard: `terminal-contract-changed`
+
+A terminal's `spec` is the service's own inbound ISO 8583 contract: it decides which requests a terminal may send and
+which answers the service may give. An agent that may edit it can make its own change pass, so a change to it goes to a
+person (guard rule `terminal-contract-changed`, docs/guard.md). It follows the provider-contract rule
+(`provider-contract-changed`) and not `contract-breaking`: an OpenAPI contract is judged by direction, because a new
+optional field is additive for its consumers, but a terminal specification has no safe direction. A new response code,
+an optional field or a message makes an answer legal that was not, which is how a stub's contract is loosened. So any
+change counts, compared as bytes with line endings normalised.
+
+Needs a human:
+
+- a `spec` file is changed, deleted or unreadable at head;
+- a terminal now points at another `spec` path (even to a byte-identical file), or a new terminal brings a `spec` that
+  was not a terminal specification at base;
+- a terminal entry is removed from `service.yaml` (a terminal that is no longer played is a scenario nobody runs);
+- a terminal's `type`, `terminalId` or `target` changes;
+- a `spec` that is not a file inside the service directory (absolute, a URL, or leaving it), or a `service.yaml` that
+  does not parse at head or at base. These are findings, never skipped.
+
+Info, not a finding: a new terminal on a specification that was already a terminal specification at base, and a change
+to `merchantId`, `timeoutMs`, `reversalRetries`, `currency`, `utcOffsetMinutes` or `startStan`.
+
 ## Not done
 
 - **Issuer key derivation and cryptograms.** The ARQC/ARPC, session keys and the issuer's master keys are not
@@ -271,6 +294,3 @@ patches applied to a built image) is a separate piece of work.
 - **Not proven on real hosts.** The reversal reason codes (`68` late, `22` malfunction, `17` customer cancellation),
   field 90 and field 95 follow ISO 8583:1987 as its descriptions are commonly published; every host profiles them
   differently, so the service's own specification is the authority and a field it does not define is simply not sent.
-- **The guard for the terminal specification.** `provider-contract-changed` (docs/guard.md) does not yet hold a terminal's
-  `spec`, which is the service's own contract: an agent that may edit it may make any answer legal. A change to it needs
-  the same human review until the guard covers it.
