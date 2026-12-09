@@ -35,6 +35,8 @@ import { mssql } from './mssql.ts';
 import { oracle } from './oracle.ts';
 import { scylladb } from './scylladb.ts';
 import { servicebus } from './servicebus.ts';
+// M8 physical world (docs/otp.md).
+import { smsSink } from './sms-sink.ts';
 
 export const CATALOG_EXTRA: DependencyKind[] = [
   mysql,
@@ -70,4 +72,6 @@ export const CATALOG_EXTRA: DependencyKind[] = [
   cassandra,
   scylladb,
   ftp,
+  // M8 physical world (docs/otp.md).
+  smsSink,
 ];

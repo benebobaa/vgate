@@ -8,6 +8,7 @@ import { readState } from './env/lifecycle.ts';
 import { hasPlaceholders, resolveDeep } from './env/placeholders.ts';
 import { project, readProject } from './project.ts';
 import { parseMobile } from './mobile/config.ts';
+import { parseSms, type SmsConfig } from './sms/config.ts';
 import type { MobileConfig } from './mobile/types.ts';
 import { parseUi, type UiConfig } from './ui/config.ts';
 
@@ -180,6 +181,8 @@ export interface EnvironmentConfig {
   dependencies?: Record<string, DependencyConfig>;
   /** Signed webhooks the tests send to the service, by provider name (docs/webhooks.md). */
   webhooks?: Record<string, WebhookConfig>;
+  /** Where a stage environment's one-time codes are read from: a SIM that a `vgate sim-agent` watches (docs/otp.md). */
+  sms?: SmsConfig;
   /**
    * Set when the service declares an `environment` (docs/environments.md): whether this run's environment is up, so
    * its `{name.key}` placeholders above are resolved. Down, they stay as written and nothing answers at baseUrl.
@@ -512,6 +515,7 @@ export function loadService(
       declared,
       users,
       webhooks: env.webhooks === undefined ? undefined : (record(env.webhooks) as EnvironmentConfig['webhooks']),
+      sms: parseSms(env.sms, `${name} service.yaml environments.${envName}.sms`),
       disposable: env.disposable === true,
       allowWrites: parseAllowWrites(env.allowWrites, `${name} service.yaml environments.${envName}.allowWrites`),
       allowLoad: (() => {

@@ -16,6 +16,9 @@
  *   gcp:    { kind: pubsub, endpoint: '{gcp.url}', project: '{gcp.project}' }
  *   azure:  { kind: servicebus, connectionString: '{azure.connectionString}' }
  *   search: { kind: elasticsearch, url: '{search.url}' }               # or opensearch
+ *
+ * M8 physical world (docs/otp.md):
+ *   sms:    { kind: sms-sink, adminUrl: '{sms.adminUrl}' }
  */
 
 import { validateNatsStreams, type NatsStreamSpec } from '../env/catalog/nats.ts';
@@ -47,7 +50,9 @@ export type CatalogDependency =
   | { kind: 'oracle'; url: string }
   | { kind: 'clickhouse'; url: string }
   | { kind: 'cassandra'; url: string; localDataCenter?: string }
-  | { kind: 'scylladb'; url: string; localDataCenter?: string };
+  | { kind: 'scylladb'; url: string; localDataCenter?: string }
+  // M8 physical world (docs/otp.md).
+  | { kind: 'sms-sink'; adminUrl: string };
 
 export const CATALOG_DEPENDENCY_KINDS = [
   'mailpit',
@@ -78,6 +83,8 @@ export const CATALOG_DEPENDENCY_KINDS = [
   'clickhouse',
   'cassandra',
   'scylladb',
+  // M8 physical world (docs/otp.md).
+  'sms-sink',
 ] as const;
 
 type Raw = Record<string, unknown>;
@@ -247,6 +254,10 @@ export function parseCatalogDependency(kind: unknown, raw: Raw, at: string): Cat
         url: url(raw, 'url', at, ['cassandra', 'scylla', 'scylladb']),
         localDataCenter: optional(raw, 'localDataCenter', at),
       };
+    // M8 physical world (docs/otp.md).
+    case 'sms-sink':
+      onlyFields(raw, ['kind', 'adminUrl'], at);
+      return { kind, adminUrl: url(raw, 'adminUrl', at, ['http', 'https']) };
     default:
       return undefined;
   }
