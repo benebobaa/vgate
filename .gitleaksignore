@@ -20,3 +20,13 @@ f14cc5fb60d4387d28905b3e62a753363c666991:cli/load.test.ts:generic-api-key:22
 83569dc6316d7394f6db6cf10362e47f4163b7eb:framework/env/catalog/activemq-classic.ts:curl-auth-user:127
 83569dc6316d7394f6db6cf10362e47f4163b7eb:framework/env/catalog/activemq-classic.ts:curl-auth-user:136
 8f8a011e8a680168ffadc8b5a3c093d7272d68c6:framework/invariants/runner.test.ts:aws-access-token:249
+# The same reviewed M7 false positives in the squash merge of #30 (26aa732), whose commit id the ones above do not match.
+26aa73241009d5db5b8d4007e61a9b0224eb725a:cli/dast-docker.test.ts:generic-api-key:27
+26aa73241009d5db5b8d4007e61a9b0224eb725a:cli/dast-run.test.ts:generic-api-key:31
+26aa73241009d5db5b8d4007e61a9b0224eb725a:cli/dast-run.test.ts:generic-api-key:408
+26aa73241009d5db5b8d4007e61a9b0224eb725a:cli/load.test.ts:generic-api-key:22
+26aa73241009d5db5b8d4007e61a9b0224eb725a:framework/deps/ftp-docker.test.ts:curl-auth-user:326
+26aa73241009d5db5b8d4007e61a9b0224eb725a:framework/env/catalog/activemq-classic.ts:curl-auth-user:127
+26aa73241009d5db5b8d4007e61a9b0224eb725a:framework/env/catalog/activemq-classic.ts:curl-auth-user:136
+26aa73241009d5db5b8d4007e61a9b0224eb725a:framework/grpc/proto.test.ts:jwt:203
+26aa73241009d5db5b8d4007e61a9b0224eb725a:framework/invariants/runner.test.ts:aws-access-token:249

@@ -210,8 +210,14 @@ export async function startMemorySftp(
     });
   };
 
-  const key = utils.generateKeyPairSync('ed25519').private;
-  const parsed = utils.parseKey(key);
+  // ssh2 (1.17) writes an ed25519 key it cannot read back about once in 270 (measured: 73 of 20 000 "Malformed OpenSSH
+  // private key"), so a key is made again until it parses; ten failures in a row would be another fault.
+  let key = '';
+  let parsed: ReturnType<typeof utils.parseKey> = new Error('no host key made');
+  for (let attempt = 0; attempt < 10 && parsed instanceof Error; attempt++) {
+    key = utils.generateKeyPairSync('ed25519').private;
+    parsed = utils.parseKey(key);
+  }
   if (parsed instanceof Error) throw parsed;
   const hostKey = `SHA256:${createHash('sha256').update(parsed.getPublicSSH()).digest('base64').replace(/=+$/, '')}`;
   const server = new Server({ hostKeys: [key] }, (client) => {
