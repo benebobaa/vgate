@@ -464,7 +464,9 @@ application user can log in over TCP. Test side: `{ kind: oracle, url }`. Helper
   that includes a date column throws: alias them. Column names come back upper-case.
 - In a non-disposable environment (unless `allowWrites` lists `<name>:write`) every query runs after
   `SET TRANSACTION READ ONLY`, and anything but a single `SELECT` is refused client-side, because Oracle commits before
-  DDL. A function that commits in an autonomous transaction is not caught.
+  DDL. A function that commits in an autonomous transaction is not caught. A read that meets ORA-01466 (a table
+  created or altered in the last few seconds is newer than the read-only snapshot) runs again in a new read-only
+  transaction, up to ten times 500 ms apart.
 - A JS `Date` bind goes through the driver's local-time conversion: bind a string and `TO_DATE` or `TO_TIMESTAMP` it.
 
 ### clickhouse
