@@ -7,6 +7,9 @@
  *   grpc.<name>     stubbed gRPC providers (test-scoped and automatic: a session is open in every test, expectations
  *                 are removed when it ends, a simulator violation fails it)                    (framework/grpc)
  *   iso8583.<name>  stubbed ISO 8583 hosts (test-scoped)                                     (framework/iso8583)
+ *   terminals.<name> payment terminals and ATMs played against the service as an ISO 8583 host (test-scoped; connections
+ *                 closed and the masked transcript attached when the test ends)              (framework/terminal)
+ *   cards.<name>    the invented test cards of environments.<env>.cards                       (framework/terminal/cards.ts)
  *   mq              the ibmmq dependency's queues                                            (framework/deps/ibmmq.ts)
  *   files           the sftp or ftp dependency's folders (test-scoped view of one connection per worker;
  *                   what the test dropped and the service did not take is removed after it)   (framework/deps/batch-files.ts)
@@ -25,11 +28,17 @@ import { guardDependency } from '../http/write-guard.ts';
 import type { DataPath } from '../http/client.ts';
 import { Iso8583Stub } from '../iso8583/stub.ts';
 import { SoapStub } from '../soap/soap-stub.ts';
+import { loadCards, type TestCard } from '../terminal/cards.ts';
+import { Terminal } from '../terminal/terminal.ts';
 
 export interface LegacyTestFixtures {
   soap: Record<string, SoapStub>;
   grpc: Record<string, GrpcStub>;
   iso8583: Record<string, Iso8583Stub>;
+  /** The terminals and ATMs of the environment (docs/terminals.md); a name that is not there fails with the names that are. */
+  terminals: Record<string, Terminal>;
+  /** The invented test cards of the environment's `cards` file. */
+  cards: Record<string, TestCard>;
   /** The worker's SFTP or FTP connection; after each test, the files that test dropped and the service did not take are removed. */
   files: BatchFiles;
 }
@@ -97,6 +106,30 @@ export function createLegacyTest<P, D extends DataPath = undefined>() {
       );
       await use(named('iso8583-stub', stubs));
       await Promise.all(Object.values(stubs).map((stub) => stub.cleanup()));
+    },
+    terminals: async ({ svc }, use, testInfo) => {
+      const terminals = Object.fromEntries(
+        Object.entries(svc.env.terminals ?? {}).map(([name, config]) => [
+          name,
+          Terminal.forConfig(name, config, { guard: guardDependency(svc.env, name) }),
+        ]),
+      );
+      await use(named('terminal', terminals));
+      // What each terminal sent and received (masked: card numbers, track 2 and PIN blocks never reach it).
+      const transcripts = Object.fromEntries(
+        Object.entries(terminals)
+          .filter(([, terminal]) => terminal.transcript.length > 0)
+          .map(([name, terminal]) => [name, terminal.transcript]),
+      );
+      if (Object.keys(transcripts).length > 0)
+        await testInfo.attach('terminal-transcript.json', {
+          body: JSON.stringify(transcripts, null, 2),
+          contentType: 'application/json',
+        });
+      await Promise.all(Object.values(terminals).map((terminal) => terminal.close()));
+    },
+    cards: async ({ svc }, use) => {
+      await use(named('card', svc.env.cards ? loadCards(svc.env.cards) : {}));
     },
     mq: [
       async ({ svc }, use, workerInfo) => {

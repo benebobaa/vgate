@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { parseEnvironment, type EnvironmentDecl } from './declare.ts';
+import { appPortKeys, parseEnvironment, type EnvironmentDecl } from './declare.ts';
 import { dnsAddress, plan, projectName, type PlanInput } from './generate.ts';
 import { parseOutbound } from './lifecycle.ts';
 import { hasPlaceholders, resolveDeep, resolvePlaceholders } from './placeholders.ts';
@@ -144,6 +144,80 @@ describe('plan', () => {
     assert.notEqual(projectName('orders', 'a1'), projectName('orders', 'b2'));
     assert.equal(dnsAddress('10.64.200.0/24'), '10.64.200.53');
     assert.throws(() => dnsAddress('10.0.0.0/16'), /a\.b\.c\.0\/24/);
+  });
+});
+
+describe('named app ports (a service that is itself an ISO 8583 host)', () => {
+  const withPorts = (ports: unknown, over: Record<string, unknown> = {}): EnvironmentDecl =>
+    parseEnvironment(
+      { app: { build: { context: 'services/switch' }, port: 8080, ports, env: {}, ...over }, dependencies: {} },
+      dirs,
+    )!;
+
+  it('parses names to ports and refuses what would clash or be unclear', () => {
+    assert.deepEqual(withPorts({ iso8583: 8583, admin: 9000 }).app.ports, { iso8583: 8583, admin: 9000 });
+    assert.deepEqual(withPorts(undefined).app.ports, {});
+    assert.throws(() => withPorts([8583]), /must be a map of name -> port/);
+    assert.throws(() => withPorts({ 'iso-8583': 8583 }), /letters and digits only/);
+    assert.throws(() => withPorts({ url: 8583 }), /"url" is the name of another \{app\.url\} placeholder/);
+    assert.throws(() => withPorts({ port: 8583 }), /"port" is the name of another/);
+    assert.throws(() => withPorts({ iso: 70000 }), /must be the port the app listens on \(1-65535\)/);
+    assert.throws(() => withPorts({ iso: '8583' }), /must be the port the app listens on/);
+    assert.throws(() => withPorts({ iso: 8080 }), /port 8080 is already app\.port/);
+    assert.throws(() => withPorts({ a: 8583, b: 8583 }), /port 8583 is already app\.ports\.a/);
+    assert.deepEqual(appPortKeys(withPorts({ iso8583: 8583 }).app), ['app.iso8583']);
+  });
+
+  it('publishes each named port through the edge and exports {app.<name>} as host:port', () => {
+    const decl = withPorts({ iso8583: 8583 }, { image: 'x:1', build: undefined });
+    const ports = new Map<string, number>([
+      ['edge.api', 42001],
+      ['app', 42002],
+      ['app.iso8583', 42003],
+    ]);
+    const p = plan({
+      service: 'switch',
+      runId: 'r1',
+      decl,
+      hostPort: (key) => ports.get(key) ?? 0,
+      subnet: '10.77.3.0/24',
+      envDir: '/tmp/env',
+    });
+    assert.equal(p.external.app.url, 'http://127.0.0.1:42002');
+    assert.equal(p.external.app.iso8583, '127.0.0.1:42003');
+    assert.ok(p.edgeConfig.some((proxy) => proxy.name === 'pub-app-iso8583' && proxy.upstream === 'app:8583'));
+    const compose = p.compose as { services: { edge: { ports: string[] } } };
+    assert.ok(compose.services.edge.ports.some((mapping) => mapping.startsWith('127.0.0.1:42003:')));
+    // the tests' side of the placeholder resolves, and it is the same variable a terminal's target names
+    assert.deepEqual(resolveDeep({ target: '{app.iso8583}' }, p.external, 'here'), { target: '127.0.0.1:42003' });
+    assert.throws(
+      () =>
+        plan({
+          service: 'switch',
+          runId: 'r1',
+          decl,
+          hostPort: (key) => (key === 'app.iso8583' ? 0 : (ports.get(key) ?? 0)),
+          subnet: '10.77.3.0/24',
+          envDir: '/tmp/env',
+        }),
+      /host port for app\.iso8583 must be chosen per run/,
+    );
+  });
+
+  it('an app run as a host command keeps its own fixed port', () => {
+    const decl = parseEnvironment(
+      { sealed: false, app: { command: 'node switch.js', port: 8080, ports: { iso8583: 8583 } } },
+      dirs,
+    )!;
+    const p = plan({
+      service: 'switch',
+      runId: 'r1',
+      decl,
+      hostPort: (key) => (key === 'edge.api' ? 42001 : 0),
+      subnet: '10.77.3.0/24',
+      envDir: '/tmp/env',
+    });
+    assert.equal(p.external.app.iso8583, '127.0.0.1:8583');
   });
 });
 

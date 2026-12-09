@@ -453,8 +453,9 @@ An invented domestic transfer service, in TypeScript like the other examples:
 
 ## Not in M6
 
-- A service that is itself an ISO 8583 host (the tests as the acquirer): a sealed environment publishes one app
-  port, the HTTP one. The client exists (drift uses it); a second published app port comes later.
+- A service that is itself an ISO 8583 host (the tests as the terminal or ATM): M8, [terminals.md](terminals.md). It
+  adds named app ports (`environment.app.ports`, [environments.md](environments.md)) so the sealed environment publishes
+  the service's ISO 8583 listener to the tests.
 - EBCDIC encodings, BCD lengths and ISO 8583 TPDU headers: the specification format leaves room for them.
 - JMS brokers other than IBM MQ (ActiveMQ Artemis and Classic are in M7's catalog breadth, docs/catalog.md), native MQ
   clients in the test helper.
