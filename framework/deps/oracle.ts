@@ -153,6 +153,8 @@ export interface OracleRunner {
 export class ThinOracleRunner implements OracleRunner {
   private poolPromise: Promise<Pool> | undefined;
   private closed = false;
+  /** @internal How often a read-only read meeting ORA-01466 runs again (about 5 s in all); tests shorten the delay. */
+  protected snapshotRetry = { attempts: 10, delayMs: 500 };
 
   constructor(private readonly cfg: ParsedOracleUrl) {}
 
@@ -192,15 +194,25 @@ export class ThinOracleRunner implements OracleRunner {
       return info.statementType === oracledb.STMT_TYPE_SELECT && info.metaData ? dateSelect(sql, info.metaData) : sql;
     };
     try {
-      if (readOnly) {
-        // Server-enforced read-only transaction: Oracle refuses any write with ORA-01456.
-        await conn.execute('SET TRANSACTION READ ONLY');
-      }
-      try {
-        const result = await conn.execute<Row>(await prepare(), binds as BindParameters, opts);
-        return (result.rows ?? []).map((row) => ({ ...row }));
-      } finally {
-        if (readOnly) await conn.rollback().catch(() => undefined);
+      for (let attempt = 1; ; attempt++) {
+        if (readOnly) {
+          // Server-enforced read-only transaction: Oracle refuses any write with ORA-01456.
+          await conn.execute('SET TRANSACTION READ ONLY');
+        }
+        try {
+          const result = await conn.execute<Row>(await prepare(), binds as BindParameters, opts);
+          return (result.rows ?? []).map((row) => ({ ...row }));
+        } catch (error) {
+          // ORA-01466: a read-only transaction may not read a table whose definition is newer than its snapshot (a
+          // table created or altered in the last few seconds, as a migration or init.sql just did). It passes once the
+          // snapshot is later, so the read runs again in a new read-only transaction; it is a read, so running it again
+          // cannot change what it finds. Seen on CI right after init.sql.
+          const retry = readOnly && (error as { code?: string }).code === 'ORA-01466';
+          if (!retry || attempt >= this.snapshotRetry.attempts) throw error;
+        } finally {
+          if (readOnly) await conn.rollback().catch(() => undefined);
+        }
+        await new Promise((resolve) => setTimeout(resolve, this.snapshotRetry.delayMs));
       }
     } finally {
       await conn.close().catch(() => undefined);

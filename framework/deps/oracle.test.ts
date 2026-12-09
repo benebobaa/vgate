@@ -244,6 +244,65 @@ describe('OracleDb helper', () => {
     });
   });
 
+  describe('ORA-01466 (a table newer than the read-only snapshot)', () => {
+    const tableTooNew = () =>
+      Object.assign(new Error('ORA-01466: unable to read data - table definition has changed'), {
+        code: 'ORA-01466',
+      });
+    /** A connection whose query fails with `failures` errors first, then returns one row. */
+    const runner = (failures: Error[], attempts = 10) => {
+      const calls: string[] = [];
+      const connection = {
+        getStatementInfo: () => Promise.resolve({ statementType: oracledb.STMT_TYPE_SELECT, metaData: [] }),
+        execute: (text: string) => {
+          calls.push(text);
+          if (text === 'SET TRANSACTION READ ONLY') return Promise.resolve({});
+          const failure = failures.shift();
+          return failure ? Promise.reject(failure) : Promise.resolve({ rows: [{ N: 1 }] });
+        },
+        rollback: () => {
+          calls.push('ROLLBACK');
+          return Promise.resolve();
+        },
+        close: () => Promise.resolve(),
+      };
+      class Fake extends ThinOracleRunner {
+        protected override snapshotRetry = { attempts, delayMs: 1 };
+        protected override pool() {
+          return Promise.resolve({ getConnection: () => Promise.resolve(connection) } as unknown as Pool);
+        }
+      }
+      return { runner: new Fake(parseOracleUrl('oracle://u:p@127.0.0.1:1521/FREEPDB1')), calls };
+    };
+
+    it('runs the read again in a new read-only transaction until the snapshot is late enough', async () => {
+      const { runner: r, calls } = runner([tableTooNew(), tableTooNew()]);
+      assert.deepEqual(await r.execute('SELECT n FROM t', {}, true), [{ N: 1 }]);
+      // Every attempt is its own read-only transaction, rolled back before the next.
+      assert.deepEqual(calls, [
+        ...['SET TRANSACTION READ ONLY', 'SELECT n FROM t', 'ROLLBACK'],
+        ...['SET TRANSACTION READ ONLY', 'SELECT n FROM t', 'ROLLBACK'],
+        ...['SET TRANSACTION READ ONLY', 'SELECT n FROM t', 'ROLLBACK'],
+      ]);
+    });
+
+    it('gives up after its attempts, and never retries another error or a session that is not read-only', async () => {
+      const always = runner(Array.from({ length: 5 }, tableTooNew), 3);
+      await assert.rejects(always.runner.execute('SELECT n FROM t', {}, true), /ORA-01466/);
+      assert.equal(always.calls.filter((c) => c === 'SELECT n FROM t').length, 3);
+
+      const other = runner([
+        Object.assign(new Error('ORA-00942: table or view does not exist'), { code: 'ORA-00942' }),
+      ]);
+      await assert.rejects(other.runner.execute('SELECT n FROM t', {}, true), /ORA-00942/);
+      assert.equal(other.calls.filter((c) => c === 'SELECT n FROM t').length, 1);
+
+      const writable = runner([tableTooNew()]);
+      await assert.rejects(writable.runner.execute('SELECT n FROM t', {}, false), /ORA-01466/);
+      assert.equal(writable.calls.filter((c) => c === 'SELECT n FROM t').length, 1);
+    });
+  });
+
   it('parses oracle:// URLs without leaking credentials on error', () => {
     assert.deepEqual(parseOracleUrl('oracle://bank_app:p%23ss@127.0.0.1:51521/FREEPDB1'), {
       user: 'bank_app',

@@ -77,15 +77,27 @@ connection.once('connection_open', async () => {
       sender.send({ message_id: messageId, content_type: 'application/json', application_properties: properties ?? {}, ...(ttl ? { ttl } : {}), body: rhea.message.data_section(Buffer.from(body)) });
     });
   } else if (mode === 'burst') {
-    // many messages down one link: 'prefix1' ... 'prefixN'
+    // many messages down one link: 'prefix1' ... 'prefixN'. The emulator throttles a fast burst on a busy machine and
+    // rejects some of it (seen on CI); a rejected message was not enqueued and gets no sequence number, so it is sent
+    // again after a pause, as a client SDK does when the broker is busy.
     const { prefix, count } = JSON.parse(payload);
     const sender = connection.open_sender({ target: { address: entity } });
-    let sent = 0, accepted = 0;
-    sender.on('sendable', () => {
-      while (sender.sendable() && sent < count) { sent++; sender.send({ message_id: prefix + sent, body: rhea.message.data_section(Buffer.from(prefix + sent)) }); }
-    });
+    const pending = Array.from({ length: count }, (_, i) => prefix + (i + 1));
+    const ids = new Map();
+    let accepted = 0, retries = 0;
+    const pump = () => {
+      while (sender.sendable() && pending.length > 0) {
+        const id = pending.shift();
+        ids.set(sender.send({ message_id: id, body: rhea.message.data_section(Buffer.from(id)) }), id);
+      }
+    };
+    sender.on('sendable', pump);
     sender.on('accepted', () => { if (++accepted === count) done(0, 'sent ' + count); });
-    sender.on('rejected', () => done(5, 'rejected'));
+    sender.on('rejected', (c) => {
+      if (++retries > count) return done(5, 'rejected');
+      pending.unshift(ids.get(c.delivery));
+      setTimeout(pump, 2000);
+    });
   } else if (mode === 'peek') {
     // A raw peek of whatever path is named: what the emulator itself answers, with nothing of the helper's in between.
     const replyTo = 'peek-' + randomUUID();
