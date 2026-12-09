@@ -191,6 +191,8 @@ jobs:
           # The emulator with the SQL Server it keeps its messages in; about five minutes (it waits out a dead-letter sweep).
           - group: azure service bus
             tests: framework/deps/servicebus-docker.test.ts
+          - group: SMS sink and terminal app ports
+            tests: framework/sms/sms-docker.test.ts framework/env/app-ports-docker.test.ts
           - group: load, DAST, invariants
             tests: cli/load-docker.test.ts cli/dast-docker.test.ts framework/invariants/invariants-docker.test.ts
     steps:
