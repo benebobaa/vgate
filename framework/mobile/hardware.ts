@@ -17,7 +17,7 @@
  * - `pm clear <package>` prints `Success`; `am force-stop <package>`.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { AndroidDriver } from './android.ts';
 import {
@@ -199,6 +199,13 @@ export interface DeviceLock {
   lease: string;
   /** The absolute state file of the lease (`reports/stack/<service>.mobile.json`); absent while `up` runs. */
   state?: string;
+  /**
+   * What the phone had before this holder changed anything (settings, and the per-app locale tag). It is written to the
+   * lock, atomically, before the first change, so a gate that is killed (SIGKILL, power loss) leaves the owner's real
+   * values behind: the next holder of a stale lock restores THESE, never what it reads from the phone now (those are
+   * vgate's own values). It stays in the lock through the lease and goes away with the lock when `down` succeeds.
+   */
+  restore?: HardwareRestore;
 }
 
 export interface LockEnv {
@@ -209,8 +216,13 @@ export interface LockEnv {
 
 export const lockPath = (dir: string, serial: string): string => join(dir, `android-${serialHash(serial)}.lock`);
 
-/** An unreadable lock this old was left by a crashed writer, not by one still writing it. */
-const UNREADABLE_STALE_MS = 30_000;
+function validRestore(value: unknown): value is HardwareRestore {
+  if (typeof value !== 'object' || value === null) return false;
+  const { settings, appLocale } = value as { settings?: unknown; appLocale?: unknown };
+  if (typeof settings !== 'object' || settings === null || Array.isArray(settings)) return false;
+  if (!Object.values(settings).every((v) => v === null || typeof v === 'string')) return false;
+  return appLocale === undefined || typeof appLocale === 'string';
+}
 
 function readLock(file: string): DeviceLock | 'unreadable' | undefined {
   let text: string;
@@ -222,7 +234,13 @@ function readLock(file: string): DeviceLock | 'unreadable' | undefined {
   }
   try {
     const lock = JSON.parse(text) as Partial<DeviceLock>;
-    if (typeof lock.pid === 'number' && typeof lock.service === 'string' && typeof lock.lease === 'string')
+    // A record of the original settings that cannot be read makes the whole lock unreadable: never guess them.
+    if (
+      typeof lock.pid === 'number' &&
+      typeof lock.service === 'string' &&
+      typeof lock.lease === 'string' &&
+      (lock.restore === undefined || validRestore(lock.restore))
+    )
       return lock as DeviceLock;
   } catch {
     // below
@@ -247,7 +265,40 @@ const lockHeld = (lock: DeviceLock, hash: string, env: LockEnv): boolean =>
 
 export type Acquired = { ok: true; tookOver?: DeviceLock } | { ok: false; holder: DeviceLock | 'unreadable' };
 
-/** Takes the lock with O_EXCL. A stale one (its process gone, its lease unlisted) is taken over, a live one never. */
+/**
+ * Creates the lock file whole and exclusively: the content is written to a private temp file, then hard-linked to the
+ * lock name (fails with EEXIST when the lock exists, like O_EXCL). A killed writer therefore never leaves a half-written
+ * lock. Where the file system has no hard links it falls back to O_EXCL.
+ */
+function createExclusive(file: string, record: DeviceLock): void {
+  const text = `${JSON.stringify(record)}\n`;
+  const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  writeFileSync(tmp, text, { mode: 0o600 });
+  try {
+    linkSync(tmp, file);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw error;
+  } finally {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // already gone
+    }
+  }
+  const fd = openSync(file, 'wx', 0o600);
+  try {
+    writeFileSync(fd, text);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Takes the lock exclusively. A stale one (its process gone, its lease unlisted) is taken over, a live one never. The
+ * original-settings record of a stale lock is carried into the new lock in the same write, so it is never lost. A lock
+ * that cannot be read is never taken: it may hold the owner's original settings, and vgate does not guess them.
+ */
 export function acquireLock(env: LockEnv, serial: string, record: DeviceLock): Acquired {
   mkdirSync(env.dir, { recursive: true, mode: 0o700 });
   const file = lockPath(env.dir, serial);
@@ -255,28 +306,16 @@ export function acquireLock(env: LockEnv, serial: string, record: DeviceLock): A
   let tookOver: DeviceLock | undefined;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const fd = openSync(file, 'wx', 0o600);
-      try {
-        writeFileSync(fd, `${JSON.stringify(record)}\n`);
-      } finally {
-        closeSync(fd);
-      }
+      createExclusive(file, tookOver?.restore && !record.restore ? { ...record, restore: tookOver.restore } : record);
       return { ok: true, ...(tookOver ? { tookOver } : {}) };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
     const held = readLock(file);
     if (held === undefined) continue; // released between our two looks
-    if (held === 'unreadable') {
-      let mtime: number;
-      try {
-        mtime = statSync(file).mtimeMs;
-      } catch {
-        continue;
-      }
-      if (env.now() - mtime < UNREADABLE_STALE_MS) return { ok: false, holder: 'unreadable' };
-    } else if (lockHeld(held, hash, env)) return { ok: false, holder: held };
-    else tookOver = held;
+    if (held === 'unreadable') return { ok: false, holder: held };
+    if (lockHeld(held, hash, env)) return { ok: false, holder: held };
+    tookOver = held;
     try {
       unlinkSync(file);
     } catch (error) {
@@ -298,15 +337,25 @@ export function releaseLock(env: LockEnv, serial: string, lease: string | undefi
   }
 }
 
-/** Rewrites the lock as a lease, atomically. */
-export function leaseLock(env: LockEnv, serial: string, lease: string, stateFile: string): void {
+/** Rewrites the lock this holder owns with more fields, atomically (temp file, then rename). */
+function updateLock(env: LockEnv, serial: string, lease: string, patch: Partial<DeviceLock>): void {
   const file = lockPath(env.dir, serial);
   const held = readLock(file);
   if (held === undefined || held === 'unreadable' || held.lease !== lease)
     throw new Error(`the lock on device ${serialHash(serial)} is no longer this gate's`);
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify({ ...held, state: stateFile })}\n`, { mode: 0o600 });
+  writeFileSync(tmp, `${JSON.stringify({ ...held, ...patch })}\n`, { mode: 0o600 });
   renameSync(tmp, file);
+}
+
+/** Rewrites the lock as a lease, atomically; the record of the original settings stays in it. */
+export function leaseLock(env: LockEnv, serial: string, lease: string, stateFile: string): void {
+  updateLock(env, serial, lease, { state: stateFile });
+}
+
+/** Writes what the phone had before vgate changes anything into the lock, atomically. Call it before the first change. */
+export function recordRestore(env: LockEnv, serial: string, lease: string, restore: HardwareRestore): void {
+  updateLock(env, serial, lease, { restore });
 }
 
 /** The lock on a device without taking it: who holds it now, or undefined when nobody does (stale locks do not count). */
@@ -317,12 +366,16 @@ export function currentHolder(env: LockEnv, serial: string): DeviceLock | 'unrea
   return lockHeld(held, serialHash(serial), env) ? held : undefined;
 }
 
-/** Who holds a device, for a message. */
-export function describeHolder(holder: DeviceLock | 'unreadable'): string {
-  if (holder === 'unreadable') return 'another gate (its lock file is unreadable)';
+/**
+ * Who holds a device, for a message. A lease names its service and state file and says how to free the phone; a lock
+ * that cannot be read says which file and why vgate does not take it.
+ */
+export function describeHolder(holder: DeviceLock | 'unreadable', file?: string): string {
+  if (holder === 'unreadable')
+    return `a lock file that cannot be read${file ? ` (${file})` : ''}: it may hold the settings the phone had before vgate changed them, which vgate does not guess; check the animation scales and the stay-awake setting on the phone, then delete the file`;
   return holder.state
-    ? `service ${holder.service} since ${holder.startedAt} (run vgate down for it where it was started)`
-    : `service ${holder.service} (pid ${holder.pid}, since ${holder.startedAt})`;
+    ? `service ${holder.service} since ${holder.startedAt} (its lease is listed in ${holder.state}; free the phone with \`vgate down --hardware --service ${holder.service}\` run in that project, or delete that state file once nobody uses it)`
+    : `service ${holder.service} (pid ${holder.pid}, since ${holder.startedAt}; its gate is still running)`;
 }
 
 // ------------------------------------------------------------------------------------------------- the driver
@@ -450,26 +503,49 @@ export class AndroidHardwareDriver extends AndroidDriver implements HardwareCapa
         lease,
       });
       if (!acquired.ok) {
-        why.push(`${tag} (${props.model}) is in use by ${describeHolder(acquired.holder)}`);
+        why.push(
+          `${tag} (${props.model}) is in use by ${describeHolder(acquired.holder, lockPath(this.o.lockDir, d.serial))}`,
+        );
         continue;
       }
+      const left = acquired.tookOver?.restore;
       try {
+        if (left) {
+          // A gate that was killed after it changed this phone never gave it back: what the phone holds now is vgate's
+          // values, not the owner's. Put the owner's back first, from the record in the lock, never from the phone.
+          const back = await this.putBack(d.serial, left.settings);
+          if (back.problems.length > 0) {
+            // The lock stays (its record is the only copy of the owner's settings) and goes stale when this process ends.
+            why.push(
+              maskSerial(
+                `${tag} (${props.model}): an earlier gate of service ${acquired.tookOver?.service} was killed after it changed this phone, and its settings could not be put back (${back.problems.join('; ')}); its lock is kept with the original settings, run vgate up again`,
+                d.serial,
+              ),
+            );
+            continue;
+          }
+          if (left.appLocale !== undefined && context.appId)
+            await this.shell(d.serial, `cmd locale set-app-locales ${context.appId}`, 30_000);
+        }
         const problem = await this.environmentProblem(d.serial, props, context);
         if (problem) {
           releaseLock(this.lockEnv(), d.serial, lease);
           why.push(`${tag} (${props.model}): ${problem}`);
           continue;
         }
-        const settings = await this.readSettings(d.serial);
+        // The originals of an earlier killed gate win over what the phone says now.
+        const settings = left ? left.settings : await this.readSettings(d.serial);
         const density = await this.readDensity(d.serial);
         const restore: HardwareRestore = {
           settings,
           ...(props.sdk >= APP_LOCALE_API ? { appLocale: bcp47(context.locale) } : {}),
         };
+        // Before anything on the phone changes, the originals go into the lock (atomic rewrite).
+        recordRestore(this.lockEnv(), d.serial, lease, restore);
         const notes: string[] = [];
         if (acquired.tookOver)
           notes.push(
-            `${tag}: took over a stale lock (held by service ${acquired.tookOver.service}, pid ${acquired.tookOver.pid}, since ${acquired.tookOver.startedAt}; its process is gone)`,
+            `${tag}: took over a stale lock (held by service ${acquired.tookOver.service}, pid ${acquired.tookOver.pid}, since ${acquired.tookOver.startedAt}; its process is gone)${left ? ', put back the settings it had changed and kept its record of the original ones' : ''}`,
           );
         context.claimed.add(d.serial);
         context.log(
@@ -617,10 +693,27 @@ export class AndroidHardwareDriver extends AndroidDriver implements HardwareCapa
         );
       serial = resolved.id;
     }
+    if (device.appId) await this.shell(serial, `am force-stop ${device.appId}`, 30_000);
+    const { restored, problems } = await this.putBack(serial, device.restore?.settings ?? {});
+    if (problems.length > 0)
+      throw new Error(
+        maskSerial(
+          `could not put back ${problems.length} setting${problems.length === 1 ? '' : 's'} on ${device.name} (${problems.join('; ')}); its lock is kept`,
+          serial,
+        ),
+      );
+    releaseLock(this.lockEnv(), serial, device.lease);
+    return [`${device.name}: ${restored.length} settings restored`];
+  }
+
+  /** Puts recorded settings back (a key that was never set is deleted); what already has its old value is left alone. */
+  private async putBack(
+    serial: string,
+    settings: Record<string, string | null>,
+  ): Promise<{ restored: string[]; problems: string[] }> {
     const problems: string[] = [];
     const restored: string[] = [];
-    if (device.appId) await this.shell(serial, `am force-stop ${device.appId}`, 30_000);
-    for (const [key, value] of Object.entries(device.restore?.settings ?? {})) {
+    for (const [key, value] of Object.entries(settings)) {
       // Only what vgate changed is put back: a setting that already has its old value (a refused `put`, an earlier
       // `down` that got this far) is left alone.
       const now = await this.shell(serial, `settings get global ${key}`, 15_000);
@@ -639,15 +732,7 @@ export class AndroidHardwareDriver extends AndroidDriver implements HardwareCapa
       if (run.code === 0) restored.push(key);
       else problems.push(`${key}: ${firstLine(outputOf(run)) || 'no answer'}`);
     }
-    if (problems.length > 0)
-      throw new Error(
-        maskSerial(
-          `could not put back ${problems.length} setting${problems.length === 1 ? '' : 's'} on ${device.name} (${problems.join('; ')}); its lock is kept`,
-          serial,
-        ),
-      );
-    releaseLock(this.lockEnv(), serial, device.lease);
-    return [`${device.name}: ${restored.length} settings restored`];
+    return { restored, problems };
   }
 
   /**
@@ -665,6 +750,8 @@ export class AndroidHardwareDriver extends AndroidDriver implements HardwareCapa
     const devices: SurveyedDevice[] = [];
     for (const d of attached) {
       const info: SurveyedDevice = { hash: serialHash(d.serial), state: d.state };
+      const holder = currentHolder(this.lockEnv(), d.serial);
+      if (holder) info.heldBy = describeHolder(holder, lockPath(this.o.lockDir, d.serial));
       if (d.state === 'device') {
         try {
           info.props = await this.readProps(d.serial);
@@ -680,6 +767,7 @@ export class AndroidHardwareDriver extends AndroidDriver implements HardwareCapa
       const why: string[] = [];
       const pin = pins.get(entry.name);
       let serves: SurveyedDevice | undefined;
+      let held: string | undefined;
       for (const [i, d] of attached.entries()) {
         const info = devices[i];
         if (pin !== undefined && d.serial !== pin) continue;
@@ -696,9 +784,9 @@ export class AndroidHardwareDriver extends AndroidDriver implements HardwareCapa
           why.push(`device ${info.hash} (${info.props.model}): ${mismatch}`);
           continue;
         }
-        const holder = currentHolder(this.lockEnv(), d.serial);
-        if (holder) {
-          why.push(`device ${info.hash} (${info.props.model}) is in use by ${describeHolder(holder)}`);
+        if (info.heldBy) {
+          why.push(`device ${info.hash} (${info.props.model}) is in use by ${info.heldBy}`);
+          held = info.heldBy;
           continue;
         }
         let problem: string | undefined;
@@ -724,7 +812,7 @@ export class AndroidHardwareDriver extends AndroidDriver implements HardwareCapa
       if (!serves && pin !== undefined && !attached.some((d) => d.serial === pin))
         why.push(`${HARDWARE_ENV} pins it to device ${serialHash(pin)}, which adb does not list`);
       if (!serves && attached.length === 0) why.push('no real Android device is attached');
-      served.push({ name: entry.name, serves: serves?.hash, why });
+      served.push({ name: entry.name, serves: serves?.hash, why, ...(!serves && held ? { held } : {}) });
     }
     return { devices, entries: served };
   }
@@ -738,6 +826,8 @@ export interface SurveyedDevice {
   problem?: string;
   /** The entry that would get this device. */
   serves?: string;
+  /** Who holds it now (service, lease and how to free it), when somebody does. */
+  heldBy?: string;
 }
 
 export interface SurveyedEntry {
@@ -745,6 +835,8 @@ export interface SurveyedEntry {
   /** The hash of the device that would serve it. */
   serves?: string;
   why: string[];
+  /** Who holds a device that matched it, when that is why nothing serves it. */
+  held?: string;
 }
 
 export interface HardwareSurvey {

@@ -14,6 +14,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -609,7 +610,9 @@ describe('hardware: the lock', () => {
     const blocked = await stackAction(second, 'up', true);
     assert.equal(blocked.ok, false);
     assert.match(blocked.summary, new RegExp(`device ${hash(SER_A)} \\(SM-A155F\\) is in use by service cups since`));
-    assert.match(blocked.summary, /run vgate down for it where it was started/);
+    assert.match(blocked.summary, /its lease is listed in \S+cups\.mobile\.json/);
+    assert.match(blocked.summary, /`vgate down --hardware --service cups` run in that project/);
+    assert.match(blocked.summary, /or delete that state file once nobody uses it/);
     assert.equal(readMobileState(second.reports, second.service)?.devices.length, 0);
 
     // With a second matching phone, it takes that one.
@@ -633,7 +636,10 @@ describe('hardware: the lock', () => {
     writeFileSync(lockPath(s.lockDir, SER_A), JSON.stringify(held));
     const up = await stackAction(s, 'up', true);
     assert.equal(up.ok, false);
-    assert.match(up.summary, /is in use by service orders \(pid 7001, since 2026-12-09T09:00:00.000Z\)/);
+    assert.match(
+      up.summary,
+      /is in use by service orders \(pid 7001, since 2026-12-09T09:00:00.000Z; its gate is still running\)/,
+    );
     assert.deepEqual(JSON.parse(readFileSync(lockPath(s.lockDir, SER_A), 'utf8')), held, 'the lock is as it was');
     assert.deepEqual(settingsOf(p), ORIGINAL, 'and so is the phone');
   });
@@ -764,6 +770,233 @@ describe('hardware: the lock', () => {
     assert.deepEqual(settingsOf(p), ['0', '0', '0', '7']);
     await stackAction(s, 'down');
     assert.deepEqual(settingsOf(p), ORIGINAL, 'the settings before the first up, not the ones the first up set');
+  });
+});
+
+describe('hardware: a gate that was killed after it changed the phone', () => {
+  /** The owner's own settings: none of them what vgate sets, one never set at all. */
+  const OWNER = { window_animation_scale: '1.5', transition_animation_scale: '0.5', animator_duration_scale: '2.0' };
+  const ownersPhone = (s: Scenario, over: Parameters<FakeWorld['addUsbDevice']>[1] = {}) => {
+    const p = phone(s, SER_A, over);
+    for (const [key, value] of Object.entries(OWNER)) p.settings.set(key, value);
+    p.settings.delete('stay_on_while_plugged_in');
+    return p;
+  };
+  const ownerValues = (p: FakeUsbDevice) =>
+    [...Object.keys(OWNER), 'stay_on_while_plugged_in'].map((k) => p.settings.get(k) ?? 'null');
+  const OWNER_VALUES = ['1.5', '0.5', '2.0', 'null'];
+  const lockOf = (s: Scenario) => JSON.parse(readFileSync(lockPath(s.lockDir, SER_A), 'utf8')) as DeviceLock;
+  const stateFile = (s: Scenario) => join(s.reports, 'stack', 'cups.mobile.json');
+  /** SIGKILL or a power cut after `up` finished: no down, the process is gone, and the state file no longer lists the phone. */
+  const kill = (s: Scenario) => {
+    s.world.markDead(4242);
+    rmSync(stateFile(s));
+  };
+
+  it('writes the original settings into the lock before the first change on the phone', async () => {
+    const s = scenario({ emulator: false });
+    const p = ownersPhone(s);
+    const real = s.world.exec;
+    let seen: DeviceLock | undefined;
+    s.hooks.exec = {
+      run: (command, args, options) => {
+        if (args.join(' ').includes('settings put global') && !seen) seen = lockOf(s);
+        return real.run(command, args, options);
+      },
+      start: (command, args, options) => real.start(command, args, options),
+    };
+    assert.equal((await stackAction(s, 'up', true)).ok, true);
+    assert.deepEqual(seen?.restore, {
+      settings: {
+        window_animation_scale: '1.5',
+        transition_animation_scale: '0.5',
+        animator_duration_scale: '2.0',
+        stay_on_while_plugged_in: null,
+      },
+      appLocale: 'id-ID',
+    });
+    assert.deepEqual(
+      seen?.restore?.settings,
+      lockOf(s).restore?.settings,
+      'and it is still there once the lease is written',
+    );
+    assert.ok(lockOf(s).state, 'the lease');
+    // down puts the owner's values back and the record goes with the lock.
+    assert.equal((await stackAction(s, 'down')).ok, true);
+    assert.deepEqual(ownerValues(p), OWNER_VALUES);
+    assert.equal(existsSync(lockPath(s.lockDir, SER_A)), false);
+  });
+
+  it("after a kill, the next up puts the first run's originals back, never vgate's own values", async () => {
+    const s = scenario({ emulator: false });
+    const p = ownersPhone(s);
+    await stackAction(s, 'up', true);
+    assert.deepEqual(settingsOf(p), ['0', '0', '0', '7'], "vgate's values are on the phone");
+    kill(s); // no down
+
+    const up = await stackAction(s, 'up', true);
+    assert.equal(up.ok, true, up.summary);
+    assert.match(
+      (up.data as { notes: string[] }).notes.join('\n'),
+      /took over a stale lock .*put back the settings it had changed/,
+    );
+    // The record was never read off the phone: the originals are still the owner's.
+    assert.deepEqual(readMobileState(s.reports, s.service)?.devices[0].restore?.settings, {
+      window_animation_scale: '1.5',
+      transition_animation_scale: '0.5',
+      animator_duration_scale: '2.0',
+      stay_on_while_plugged_in: null,
+    });
+    assert.deepEqual(lockOf(s).restore?.settings, readMobileState(s.reports, s.service)?.devices[0].restore?.settings);
+    assert.equal((await stackAction(s, 'down')).ok, true);
+    assert.deepEqual(ownerValues(p), OWNER_VALUES);
+    assert.equal(existsSync(lockPath(s.lockDir, SER_A)), false);
+  });
+
+  it('a kill in the middle of up (before the lease) is the same: the lock is stale, its record is used', async () => {
+    const s = scenario({ emulator: false });
+    const p = ownersPhone(s);
+    const real = s.world.exec;
+    s.hooks.exec = {
+      run: (command, args, options) =>
+        args.includes('install') && args.includes('-r') ? new Promise(() => {}) : real.run(command, args, options),
+      start: (command, args, options) => real.start(command, args, options),
+    };
+    void stackAction(s, 'up', true); // never returns: SIGKILL
+    for (let i = 0; i < 400 && !s.world.calls.some((c) => c.includes(' install -r ')); i++)
+      await new Promise((done) => setImmediate(done));
+    assert.deepEqual(settingsOf(p), ['0', '0', '0', '7']);
+    assert.equal(lockOf(s).state, undefined, 'no lease yet');
+    s.world.markDead(4242);
+
+    s.hooks.exec = real;
+    const up = await stackAction(s, 'up', true);
+    assert.equal(up.ok, true, up.summary);
+    assert.equal((await stackAction(s, 'down')).ok, true);
+    assert.deepEqual(ownerValues(p), OWNER_VALUES);
+  });
+
+  it("a chain of two kills in a row still gives back the first run's originals", async () => {
+    const s = scenario({ emulator: false });
+    const p = ownersPhone(s);
+    await stackAction(s, 'up', true);
+    kill(s);
+    assert.equal((await stackAction(s, 'up', true)).ok, true);
+    assert.deepEqual(settingsOf(p), ['0', '0', '0', '7'], 'the second run changed it again');
+    kill(s);
+    const third = await stackAction(s, 'up', true);
+    assert.equal(third.ok, true, third.summary);
+    assert.equal(readMobileState(s.reports, s.service)?.devices[0].restore?.settings.window_animation_scale, '1.5');
+    assert.equal((await stackAction(s, 'down')).ok, true);
+    assert.deepEqual(ownerValues(p), OWNER_VALUES);
+  });
+
+  it('when the old settings cannot be put back, the device is refused, the lock keeps the record, and a later up recovers', async () => {
+    const s = scenario({ emulator: false });
+    const p = ownersPhone(s);
+    await stackAction(s, 'up', true);
+    kill(s);
+    p.failSettingsPut = true;
+    const up = await stackAction(s, 'up', true);
+    assert.equal(up.ok, false);
+    assert.match(up.summary, /was killed after it changed this phone, and its settings could not be put back/);
+    assert.match(up.summary, /its lock is kept with the original settings/);
+    assert.equal(lockOf(s).restore?.settings.window_animation_scale, '1.5', "the only copy of the owner's settings");
+    assert.doesNotMatch(up.summary, new RegExp(SER_A));
+
+    // The failed process ends; the phone answers again.
+    s.world.markDead(4242);
+    p.failSettingsPut = false;
+    assert.equal((await stackAction(s, 'up', true)).ok, true);
+    assert.equal((await stackAction(s, 'down')).ok, true);
+    assert.deepEqual(ownerValues(p), OWNER_VALUES);
+  });
+
+  it('a lock that cannot be read refuses the device with the file and what to do, and is left alone', async () => {
+    for (const text of [
+      '',
+      '{"pid": 1',
+      JSON.stringify({ pid: 1, service: 'x', lease: 'l', restore: { settings: { a: 7 } } }),
+    ]) {
+      const s = scenario({ emulator: false });
+      const p = ownersPhone(s);
+      mkdirSync(s.lockDir, { recursive: true });
+      writeFileSync(lockPath(s.lockDir, SER_A), text);
+      const old = new Date(Date.now() - 7 * 86_400_000);
+      utimesSync(lockPath(s.lockDir, SER_A), old, old);
+      const up = await stackAction(s, 'up', true);
+      assert.equal(up.ok, false, text);
+      assert.match(up.summary, /a lock file that cannot be read \(.*android-[0-9a-f]{12}\.lock\)/);
+      assert.match(
+        up.summary,
+        /does not guess; check the animation scales and the stay-awake setting on the phone, then delete the file/,
+      );
+      assert.equal(readFileSync(lockPath(s.lockDir, SER_A), 'utf8'), text);
+      assert.deepEqual(ownerValues(p), OWNER_VALUES, 'the phone was not touched');
+      assert.equal(
+        p.shellLog.some((l) => /settings (put|delete)/.test(l)),
+        false,
+      );
+    }
+  });
+
+  it('a lock without a record (nothing was changed) is taken over as before, from what the phone has', async () => {
+    const s = scenario({ emulator: false });
+    const p = ownersPhone(s);
+    mkdirSync(s.lockDir, { recursive: true });
+    writeFileSync(
+      lockPath(s.lockDir, SER_A),
+      JSON.stringify({ pid: 7003, startedAt: '2026-12-08T09:00:00.000Z', service: 'orders', lease: 'old' }),
+    );
+    s.world.markDead(7003);
+    assert.equal((await stackAction(s, 'up', true)).ok, true);
+    await stackAction(s, 'down');
+    assert.deepEqual(ownerValues(p), OWNER_VALUES);
+  });
+});
+
+describe('hardware: a lease left behind by a state file', () => {
+  it('names the service and the state file, and how to free the phone, in up and in doctor', async () => {
+    const lockDir = join(temp(), 'shared-locks');
+    const first = scenario({ emulator: false, lockDir });
+    phone(first, SER_A);
+    await stackAction(first, 'up', true); // an up without its down
+    const file = join(first.reports, 'stack', 'cups.mobile.json');
+
+    const second = scenario({ emulator: false, lockDir });
+    phone(second, SER_A);
+    const up = await stackAction(second, 'up', true);
+    assert.equal(up.ok, false);
+    const wording = (text: string) => {
+      assert.ok(text.includes(`its lease is listed in ${file}`), text);
+      assert.match(text, /service cups since/);
+      assert.match(text, /`vgate down --hardware --service cups` run in that project/);
+      assert.match(text, /or delete that state file once nobody uses it/);
+    };
+    wording(up.summary);
+
+    const checks = (
+      (
+        await doctor(readProject(second.root), currentRuntime(), {
+          env: 'local',
+          fix: false,
+          hardware: true,
+          mobile: second.hooks,
+        })
+      ).data as {
+        checks: Array<{ id: string; status: string; detail: string; fix?: string }>;
+      }
+    ).checks;
+    const device = checks.find((c) => c.id === `service:cups:device:${hash(SER_A)}`)!;
+    wording(device.detail);
+    const entry = checks.find((c) => c.id === 'service:cups:hardware:galaxy-a15')!;
+    assert.equal(entry.status, 'fail');
+    wording(entry.detail);
+    wording(entry.fix ?? '');
+
+    // Deleting that state file frees the phone, as the message says; the hold rule itself is unchanged.
+    rmSync(file);
+    assert.equal((await stackAction(second, 'up', true)).ok, true);
   });
 });
 

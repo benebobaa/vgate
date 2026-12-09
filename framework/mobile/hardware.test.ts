@@ -1,5 +1,15 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -9,6 +19,7 @@ import { buildFacts, hardwareNotSelected, hardwareSelectedIn, judgeMobile, mobil
 import {
   acquireLock,
   currentHolder,
+  describeHolder,
   hardwarePins,
   isEmulatorSerial,
   leaseLock,
@@ -16,6 +27,7 @@ import {
   matchHardware,
   maskSerial,
   parseAdbDevicesLong,
+  recordRestore,
   releaseLock,
   serialHash,
   type DeviceLock,
@@ -280,17 +292,79 @@ describe('hardware: the lock on a device', () => {
     releaseLock(env(dir), 'S1', 'lease-1');
   });
 
-  it('waits for a lock file still being written, and clears one a crashed writer left empty', () => {
+  it("is never taken when it cannot be read, however old: it may hold the owner's original settings", () => {
     const dir = temp();
     const file = lockPath(dir, 'S1');
     mkdirSync(dir, { recursive: true });
-    writeFileSync(file, '');
-    const fresh = acquireLock(env(dir), 'S1', record());
-    assert.equal(fresh.ok, false);
-    assert.equal((fresh as { holder: unknown }).holder, 'unreadable');
-    const old = new Date(Date.now() - 120_000);
-    utimesSync(file, old, old);
-    assert.equal(acquireLock(env(dir), 'S1', record()).ok, true);
+    for (const text of ['', '{"pid": 999', '{"pid":999,"service":"cups","lease":"l","restore":{"settings":{"a":1}}}']) {
+      writeFileSync(file, text);
+      const old = new Date(Date.now() - 86_400_000);
+      utimesSync(file, old, old);
+      const got = acquireLock(env(dir), 'S1', record());
+      assert.equal(got.ok, false, text);
+      assert.equal((got as { holder: unknown }).holder, 'unreadable');
+      assert.equal(readFileSync(file, 'utf8'), text, 'left exactly as it was');
+    }
+    assert.match(
+      describeHolder('unreadable', file),
+      /cannot be read \(.*android-[0-9a-f]{12}\.lock\).*delete the file/,
+    );
+  });
+
+  it('is written whole: a lock never exists half-written, and no temp file stays behind', () => {
+    const dir = temp();
+    acquireLock(env(dir), 'S1', record({ restore: { settings: { a: '1.0', b: null }, appLocale: 'id-ID' } }));
+    assert.deepEqual(
+      readdirSync(dir).filter((f) => !f.endsWith('.lock')),
+      [],
+    );
+    assert.deepEqual((JSON.parse(readFileSync(lockPath(dir, 'S1'), 'utf8')) as DeviceLock).restore, {
+      settings: { a: '1.0', b: null },
+      appLocale: 'id-ID',
+    });
+  });
+
+  it('keeps the record of the original settings through the lease, hands it to whoever takes a stale lock, and drops it on release', () => {
+    const dir = temp();
+    const restore = { settings: { window_animation_scale: '1.0', stay_on_while_plugged_in: null }, appLocale: 'id-ID' };
+    acquireLock(env(dir), 'S1', record({ pid: 999 }));
+    recordRestore(env(dir), 'S1', 'lease-1', restore);
+    assert.deepEqual((JSON.parse(readFileSync(lockPath(dir, 'S1'), 'utf8')) as DeviceLock).restore, restore);
+    // Recording for a lock that is not ours fails: nothing is written.
+    assert.throws(() => recordRestore(env(dir), 'S1', 'other', { settings: {} }), /no longer this gate's/);
+    const state = join(temp(), 'cups.mobile.json');
+    leaseLock(env(dir), 'S1', 'lease-1', state);
+    const leased = JSON.parse(readFileSync(lockPath(dir, 'S1'), 'utf8')) as DeviceLock;
+    assert.equal(leased.state, state);
+    assert.deepEqual(leased.restore, restore, 'the lease rewrite keeps it');
+    // The state does not exist: the lease is stale. The next holder gets the record, in the same write that takes the lock.
+    const next = acquireLock(env(dir), 'S1', record({ pid: 200, lease: 'lease-2' }));
+    assert.equal(next.ok, true);
+    assert.deepEqual((next as { tookOver?: DeviceLock }).tookOver?.restore, restore);
+    const now = JSON.parse(readFileSync(lockPath(dir, 'S1'), 'utf8')) as DeviceLock;
+    assert.equal(now.lease, 'lease-2');
+    assert.deepEqual(now.restore, restore, 'carried into the new lock');
+    // A lock without a record stays without one.
+    releaseLock(env(dir), 'S1', 'lease-2');
+    assert.equal(existsSync(lockPath(dir, 'S1')), false, 'the record goes with the lock');
+    acquireLock(env(dir), 'S1', record({ pid: 999 }));
+    const plain = acquireLock(env(dir), 'S1', record({ pid: 200, lease: 'lease-3' }));
+    assert.equal((JSON.parse(readFileSync(lockPath(dir, 'S1'), 'utf8')) as DeviceLock).restore, undefined);
+    assert.equal(plain.ok, true);
+  });
+
+  it('says who holds a lease, in which state file, and how to free the phone', () => {
+    const text = describeHolder({
+      pid: 999,
+      startedAt: '2026-12-09T10:00:00.000Z',
+      service: 'cups',
+      lease: 'l',
+      state: '/work/shop/reports/stack/cups.mobile.json',
+    });
+    assert.match(text, /service cups since 2026-12-09T10:00:00.000Z/);
+    assert.match(text, /listed in \/work\/shop\/reports\/stack\/cups\.mobile\.json/);
+    assert.match(text, /`vgate down --hardware --service cups` run in that project/);
+    assert.match(text, /or delete that state file once nobody uses it/);
   });
 });
 

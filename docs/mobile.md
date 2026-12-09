@@ -257,6 +257,20 @@ and content carry the hash of the serial, never the serial.
 - `up` gives back every phone it holds on every other way out: a failed install, a thrown error, SIGINT or SIGTERM. Each
   is restored first, then its lock released. A phone that could not be put back keeps its lock, so nobody is handed a
   half-configured phone, and `down` can be run again.
+- A lease whose `up` was never followed by `down` (the reports directory still exists) holds the phone for as long as
+  its state file lists it. The "in use" reason, and `vgate doctor --hardware`, name the service and the state file and
+  say how to free the phone: `vgate down --hardware --service <svc>` run in that project, or delete that state file once
+  nobody uses it.
+- **A killed gate does not lose the owner's settings.** Before the first change, `up` writes what the phone had
+  (settings and per-app locale) into the lock, atomically, and the record stays through the lease. When a later `up` takes
+  over a stale lock that carries a record (the gate was killed with SIGKILL, or the machine lost power), it puts those
+  settings back first, from the record and never from what the phone reports now (those are vgate's own values), and
+  uses the record as its own restore values, so a chain of kills still ends with the owner's original settings. If the
+  settings cannot be put back, the device is refused and the lock keeps the record. `down` removes the record with the
+  lock.
+- A lock file that cannot be read (empty, cut short, a record that does not parse) is never taken over, however old: it
+  may hold the owner's settings and vgate does not guess them. The reason names the file; check the animation scales and
+  the stay-awake setting on the phone, then delete the file.
 - A lock is never broken: a live holder is waited for or refused.
 
 ### What vgate changes, and gives back

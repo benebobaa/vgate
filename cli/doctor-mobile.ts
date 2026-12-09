@@ -241,7 +241,13 @@ export async function hardwareChecks(
       checks.push({
         id: id(`device:${d.hash}`),
         status: 'ok',
-        detail: `device ${d.hash}: ${what}; ${d.serves ? `would serve ${d.serves}` : 'serves no hardware entry of this service'}`,
+        detail: `device ${d.hash}: ${what}; ${
+          d.heldBy
+            ? `in use by ${d.heldBy}`
+            : d.serves
+              ? `would serve ${d.serves}`
+              : 'serves no hardware entry of this service'
+        }`,
       });
   }
   for (const entry of survey.entries) {
@@ -257,7 +263,9 @@ export async function hardwareChecks(
             id: id(`hardware:${entry.name}`),
             status: 'fail',
             detail: `${entry.name}: no attached device serves it${entry.why.length > 0 ? ` (${entry.why.join('; ')})` : ''}`,
-            fix: `Attach an Android phone with model ${want.match.model}${want.match.manufacturer ? ` (${want.match.manufacturer})` : ''}${want.match.minOs ? ` on Android ${want.match.minOs} or newer` : ''}, enable USB debugging and accept the prompt on the phone`,
+            fix: entry.held
+              ? `A matching device is in use: ${entry.held}`
+              : `Attach an Android phone with model ${want.match.model}${want.match.manufacturer ? ` (${want.match.manufacturer})` : ''}${want.match.minOs ? ` on Android ${want.match.minOs} or newer` : ''}, enable USB debugging and accept the prompt on the phone`,
           },
     );
   }
