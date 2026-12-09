@@ -28,6 +28,7 @@
  *   oracle    the oracle dependency                         (framework/deps/oracle.ts)
  *   clickhouse the clickhouse dependency                    (framework/deps/clickhouse.ts)
  *   cassandra the cassandra (or scylladb) dependency        (framework/deps/cassandra.ts)
+ *   sms       the sms-sink dependency, or a leased SIM      (framework/sms/sms.ts, docs/otp.md; test-scoped)
  *
  * Each is created on first use, once per worker, and fails with what the environment lacks when it has no such
  * dependency (or several). Spies (`streams.spy`, `nats.spy`) live until `spy.stop()` or until the worker ends, when
@@ -61,6 +62,8 @@ import { CassandraDb } from './cassandra.ts';
 import { ClickHouseDb } from './clickhouse.ts';
 import { MsSqlDb } from './mssql.ts';
 import { OracleDb } from './oracle.ts';
+// M8 physical world (docs/otp.md).
+import { Sms } from '../sms/sms.ts';
 
 export interface CatalogWorkerFixtures {
   inbox: Inbox;
@@ -89,12 +92,29 @@ export interface CatalogWorkerFixtures {
   cassandra: CassandraDb;
 }
 
+export interface CatalogTestFixtures {
+  /**
+   * The one-time codes the service sent by SMS: the sealed environment's `sms-sink`, or at a stage gate a SIM leased
+   * for this test (`sms.simFarm`). Test-scoped, because "after the test started" and "the SIM is this test's" are
+   * per-test facts; the lease goes back when the test ends, passed or failed.
+   */
+  sms: Sms;
+}
+
 // The environment's dependencies, with the catalog's kinds among them (parsed by deps/config.ts).
 type Deps = Record<string, { kind: string } | CatalogDependency>;
 
 /** `D` is createTest's: where the envelope's success data sits, for the type of `expectSuccess`. */
 export function createCatalogTest<P, D extends DataPath = undefined>() {
-  return createDepsTest<P, D>().extend<object, CatalogWorkerFixtures>({
+  return createDepsTest<P, D>().extend<CatalogTestFixtures, CatalogWorkerFixtures>({
+    sms: async ({ svc }, use) => {
+      const sms = await Sms.forEnvironment(svc.env);
+      try {
+        await use(sms);
+      } finally {
+        await sms.close();
+      }
+    },
     inbox: [
       async ({ svc }, use) => {
         const [name, dep] = soleEntryOf((svc.env.dependencies ?? {}) as Deps, ['mailpit'], 'inbox', svc.env.name);
