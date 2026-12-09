@@ -7,11 +7,18 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { dirname, join, relative } from 'node:path';
 import type { ServiceConfig } from '../config.ts';
 import { insideService } from './config.ts';
-import { AndroidDriver } from './android.ts';
-import type { Device, DeviceDriver, DriverOptions } from './driver.ts';
+import { hardwareOf, type Device, type DeviceDriver, type DriverOptions } from './driver.ts';
 import { firstLine, outputOf, type Executor } from './exec.ts';
+import { AndroidHardwareDriver, hardwarePins, hashedId, maskSerial } from './hardware.ts';
 import { IosDriver } from './ios.ts';
-import type { AndroidDevice, IosDevice, MobileConfig, MobilePlatform, MobilePlatformConfig } from './types.ts';
+import type {
+  AndroidDevice,
+  AndroidHardware,
+  IosDevice,
+  MobileConfig,
+  MobilePlatform,
+  MobilePlatformConfig,
+} from './types.ts';
 import { MOBILE_PLATFORMS } from './types.ts';
 
 export interface StateDevice extends Device {
@@ -43,15 +50,44 @@ export function readMobileState(reportsDir: string, service: string): MobileStat
   }
 }
 
+/**
+ * A real device's serial is never written to a file: the state holds its hash (`hw:<12 hex>`), and `gate` and `down`
+ * find the serial again among the attached devices.
+ */
+export const publicDevice = (device: StateDevice): StateDevice =>
+  device.hardware && device.serial ? { ...device, id: hashedId(device.serial) } : device;
+
+export const publicState = (state: MobileState): MobileState => ({
+  ...state,
+  devices: state.devices.map(publicDevice),
+});
+
 function writeMobileState(reportsDir: string, state: MobileState): void {
   const file = mobileStatePath(reportsDir, state.service);
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`);
+  writeFileSync(file, `${JSON.stringify(publicState(state), null, 2)}\n`);
 }
 
 export function driverFor(platform: MobilePlatform, options: DriverOptions): DeviceDriver {
-  return platform === 'android' ? new AndroidDriver(options) : new IosDriver(options);
+  // The Android driver also drives real devices (hardware.ts); an emulator behaves exactly as without it.
+  return platform === 'android' ? new AndroidHardwareDriver(options) : new IosDriver(options);
 }
+
+/** Termination signals, replaceable by the tests: the handler runs, then the process ends as it would have. */
+export interface SignalSource {
+  on(handler: (signal: NodeJS.Signals) => Promise<void>): () => void;
+}
+
+export const processSignals: SignalSource = {
+  on(handler) {
+    const listeners = (['SIGINT', 'SIGTERM'] as const).map((signal) => {
+      const listener = () => void handler(signal).finally(() => process.exit(signal === 'SIGINT' ? 130 : 143));
+      process.on(signal, listener);
+      return [signal, listener] as const;
+    });
+    return () => listeners.forEach(([signal, listener]) => process.off(signal, listener));
+  },
+};
 
 export const ATTACH_ENV: Record<MobilePlatform, string> = {
   android: 'VGATE_ANDROID_SERIAL',
@@ -101,6 +137,10 @@ export interface UpOptions {
   exec: Executor;
   env: NodeJS.ProcessEnv;
   log: (line: string) => void;
+  /** Real devices are selected (`--hardware` / VGATE_MOBILE_HARDWARE=1): `up` claims them, otherwise it leaves them. */
+  hardware?: boolean;
+  /** Where termination signals come from; the process's by default. */
+  signals?: SignalSource;
 }
 
 export interface UpResult {
@@ -114,7 +154,7 @@ export interface UpResult {
 }
 
 async function buildIfMissing(
-  cfg: MobilePlatformConfig<unknown>,
+  cfg: MobilePlatformConfig<unknown, unknown>,
   platform: MobilePlatform,
   svc: ServiceConfig,
   options: UpOptions,
@@ -150,9 +190,111 @@ async function buildIfMissing(
   return undefined;
 }
 
+/** What `up` holds while it runs: the devices it claimed and has not yet handed on as leases. */
+interface HardwareRun {
+  svc: ServiceConfig;
+  reportsDir: string;
+  state: MobileState;
+  inFlight: StateDevice[];
+  errors: string[];
+  notes: string[];
+  options: UpOptions;
+}
+
+const serialOf = (device: StateDevice): string | undefined => (device.hardware ? device.id : undefined);
+
+/** Puts back what `up` changed on a real device, releases its lock and forgets it; false when that did not succeed. */
+async function abandonHardware(run: HardwareRun, device: StateDevice, reason: string | undefined): Promise<boolean> {
+  const { state, options } = run;
+  let restored = true;
+  try {
+    await options.driver(device.platform).down(device);
+  } catch (error) {
+    restored = false;
+    run.errors.push(`android ${device.name}: ${maskSerial((error as Error).message, serialOf(device))}`);
+  }
+  run.inFlight.splice(0, run.inFlight.length, ...run.inFlight.filter((d) => d !== device));
+  // A phone that could not be put back stays in the state: `down` must find it, and its lock is kept.
+  if (restored) state.devices = state.devices.filter((d) => d !== device);
+  if (reason !== undefined) {
+    run.errors.push(`android ${device.name}: ${reason}`);
+    state.failed.push({ platform: device.platform, name: device.name, reason });
+  }
+  writeMobileState(run.reportsDir, state);
+  return restored;
+}
+
+/** Claims and configures the real devices of the entries, each with its own phone. */
+async function claimHardware(
+  run: HardwareRun,
+  entries: AndroidHardware[],
+  cfg: MobilePlatformConfig<AndroidDevice, AndroidHardware>,
+  driver: DeviceDriver,
+): Promise<StateDevice[]> {
+  const { svc, reportsDir, state, options } = run;
+  const mobile = svc.mobile as MobileConfig;
+  const failAll = (reason: string) => {
+    for (const entry of entries) {
+      run.errors.push(`android ${entry.name}: ${reason}`);
+      state.failed.push({ platform: 'android', name: entry.name, reason });
+    }
+  };
+  const hw = hardwareOf(driver);
+  if (!hw) {
+    failAll('this machine cannot drive real devices');
+    return [];
+  }
+  let pins: Map<string, string>;
+  try {
+    pins = hardwarePins(options.env, entries);
+  } catch (error) {
+    failAll((error as Error).message);
+    return [];
+  }
+  const claimed = new Set<string>();
+  const devices: StateDevice[] = [];
+  for (const entry of entries) {
+    const context = {
+      service: svc.name,
+      locale: mobile.locale,
+      timezone: mobile.timezone,
+      appId: cfg.appId,
+      claimed,
+      pin: pins.get(entry.name),
+      log: options.log,
+    };
+    let claim;
+    try {
+      claim = await hw.claimHardware(entry, context);
+    } catch (error) {
+      claim = { reason: (error as Error).message };
+    }
+    if ('reason' in claim) {
+      run.errors.push(`android ${entry.name}: ${claim.reason}`);
+      state.failed.push({ platform: 'android', name: entry.name, reason: claim.reason });
+      continue;
+    }
+    const { notes, ...record } = claim.device;
+    run.notes.push(...notes);
+    const device: StateDevice = { ...record, appId: cfg.appId };
+    run.inFlight.push(device);
+    state.devices.push(device);
+    // Before the first change: what to put back is on disk even if this process dies on the next line.
+    writeMobileState(reportsDir, state);
+    try {
+      await hw.configureHardware(device);
+      devices.push(device);
+      options.log(`android ${entry.name}: configured (${device.serial})`);
+    } catch (error) {
+      await abandonHardware(run, device, maskSerial((error as Error).message, device.id));
+    }
+  }
+  return devices;
+}
+
 /** Brings every device of every runnable platform up, clean, with the app installed fresh. */
 export async function mobileUp(options: UpOptions): Promise<UpResult> {
-  const { svc, reportsDir, log } = options;
+  const { svc, reportsDir } = options;
   const mobile = svc.mobile as MobileConfig;
   const errors: string[] = [];
   const notes: string[] = [];
@@ -174,14 +316,52 @@ export async function mobileUp(options: UpOptions): Promise<UpResult> {
     skipped: [],
     failed: [],
   };
+  const run: HardwareRun = { svc, reportsDir, state, inFlight: [], errors, notes, options };
+  // Real devices taken by this process and not yet handed on: an interruption gives them back first.
+  const off = (options.signals ?? processSignals).on(async () => {
+    for (const device of [...run.inFlight]) await abandonHardware(run, device, 'interrupted: the phone was given back');
+  });
+  try {
+    await bringUp(run, mobile);
+    writeMobileState(reportsDir, state);
+    // The phones are leased from here on: `gate` and `down` are other processes, and the lock outlives this one.
+    const stateFile = mobileStatePath(reportsDir, svc.name);
+    for (const device of [...run.inFlight]) {
+      const hw = hardwareOf(options.driver(device.platform));
+      const failed = state.failed.some((f) => f.platform === device.platform && f.name === device.name);
+      if (!hw || failed) continue;
+      try {
+        hw.commitLease(device, stateFile);
+        run.inFlight.splice(run.inFlight.indexOf(device), 1);
+      } catch (error) {
+        await abandonHardware(run, device, maskSerial((error as Error).message, device.id));
+      }
+    }
+  } catch (error) {
+    for (const device of [...run.inFlight]) await abandonHardware(run, device, undefined);
+    throw error;
+  } finally {
+    off();
+  }
+  // Whatever is still held here failed: the lock is not leased, so it is given back.
+  for (const device of [...run.inFlight]) await abandonHardware(run, device, undefined);
+  writeMobileState(reportsDir, state);
+  return { ok: errors.length === 0, state: publicState(state), errors, notes, replaced };
+}
 
+async function bringUp(run: HardwareRun, mobile: MobileConfig): Promise<void> {
+  const { svc, reportsDir, state, errors, notes, options } = run;
+  const { log } = options;
   for (const platform of MOBILE_PLATFORMS) {
-    const cfg = mobile[platform] as MobilePlatformConfig<AndroidDevice | IosDevice> | undefined;
+    const cfg = mobile[platform] as MobilePlatformConfig<AndroidDevice | IosDevice, AndroidHardware> | undefined;
     if (!cfg) continue;
+    const entries = platform === 'android' ? (cfg.hardware ?? []) : [];
     const driver = options.driver(platform);
     const unsupported = driver.unsupported();
     if (unsupported) {
       for (const device of cfg.devices) state.skipped.push({ platform, name: device.name, reason: unsupported });
+      if (options.hardware)
+        for (const entry of entries) state.skipped.push({ platform, name: entry.name, reason: unsupported });
       log(`${platform}: skipped (${unsupported})`);
       continue;
     }
@@ -219,11 +399,21 @@ export async function mobileUp(options: UpOptions): Promise<UpResult> {
         state.failed.push({ platform, name: device.name, reason });
       }
     }
-    if (up.length === 0) continue;
+    let real: StateDevice[] = [];
+    if (entries.length > 0) {
+      if (options.hardware)
+        real = await claimHardware(run, entries, cfg as MobilePlatformConfig<AndroidDevice, AndroidHardware>, driver);
+      else
+        notes.push(
+          `real devices not selected: ${entries.map((e) => e.name).join(', ')} (vgate up --hardware, or VGATE_MOBILE_HARDWARE=1, runs them)`,
+        );
+    }
+    if (up.length === 0 && real.length === 0) continue;
     const problem = await buildIfMissing(cfg, platform, svc, options);
     if (problem) {
       errors.push(`${platform}: ${problem}`);
       for (const device of up) state.failed.push({ platform, name: device.name, reason: problem });
+      for (const device of real) await abandonHardware(run, device, problem);
       continue;
     }
     for (const device of up) {
@@ -237,40 +427,70 @@ export async function mobileUp(options: UpOptions): Promise<UpResult> {
         // The device stays in `devices` (it exists, `down` must find it) and is listed as failed (it cannot run flows).
       }
     }
+    for (const device of real) {
+      try {
+        await driver.install(device, cfg.app, cfg.appId);
+        log(`${platform} ${device.name}: ${cfg.appId} installed fresh`);
+      } catch (error) {
+        // A real phone is given back at once: settings restored, lock released, nothing left half-configured.
+        await abandonHardware(run, device, maskSerial((error as Error).message, device.id));
+      }
+    }
   }
-  writeMobileState(reportsDir, state);
-  return { ok: errors.length === 0, state, errors, notes, replaced };
 }
 
 export interface DownResult {
   /** What was deleted (emulators, AVDs, simulators). */
   removed: string[];
-  /** Devices left alone because `up` attached to them. */
+  /** Devices left alone because `up` attached to them, and real devices (given back, never deleted). */
   kept: string[];
+  /** Real devices whose settings were put back, one entry each. */
+  restored: string[];
   errors: string[];
 }
 
-/** Uninstalls the app, then shuts down and deletes only the devices `up` created. */
+/**
+ * Uninstalls the app, then shuts down and deletes only the devices `up` created. A real device is never deleted:
+ * what `up` changed on it is put back, and its lock is released. This does not depend on `--hardware`: the state says
+ * what `up` did, and `down` undoes all of it.
+ */
 export async function mobileDown(
   options: Pick<UpOptions, 'svc' | 'reportsDir' | 'driver' | 'log'>,
   state: MobileState | undefined = readMobileState(options.reportsDir, options.svc.name),
 ): Promise<DownResult> {
-  const out: DownResult = { removed: [], kept: [], errors: [] };
+  const out: DownResult = { removed: [], kept: [], restored: [], errors: [] };
   if (!state) return out;
   const remaining: StateDevice[] = [];
   for (const device of state.devices) {
     const driver = options.driver(device.platform);
-    try {
-      await driver.uninstall(device, device.appId);
-    } catch (error) {
-      out.errors.push(`${device.platform} ${device.name}: uninstall: ${(error as Error).message}`);
+    let live: StateDevice = device;
+    if (device.hardware) {
+      // The state holds the serial's hash: find the phone among the attached devices.
+      const hw = hardwareOf(driver);
+      const found = hw ? await hw.resolveHardware(device) : { problem: 'this machine cannot drive real devices' };
+      if ('problem' in found) {
+        out.errors.push(
+          `${device.platform} ${device.name}: ${found.problem}; what vgate changed on it was not put back and its lock is kept (run down again with the phone attached)`,
+        );
+        remaining.push(device);
+        continue;
+      }
+      live = { ...device, id: found.id };
     }
     try {
-      const removed = await driver.down(device);
-      if (device.created) out.removed.push(...removed.map((r) => `${r} (${device.name})`));
+      await driver.uninstall(live, device.appId);
+    } catch (error) {
+      out.errors.push(
+        `${device.platform} ${device.name}: uninstall: ${maskSerial((error as Error).message, serialOf(live))}`,
+      );
+    }
+    try {
+      const removed = await driver.down(live);
+      if (device.hardware) out.restored.push(`${device.platform} ${device.name} (device ${device.serial})`);
+      else if (device.created) out.removed.push(...removed.map((r) => `${r} (${device.name})`));
       else out.kept.push(`${device.platform} ${device.name} (${device.id}, attached)`);
     } catch (error) {
-      out.errors.push(`${device.platform} ${device.name}: ${(error as Error).message}`);
+      out.errors.push(`${device.platform} ${device.name}: ${maskSerial((error as Error).message, serialOf(live))}`);
       remaining.push(device);
     }
   }

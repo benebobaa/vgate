@@ -1,5 +1,5 @@
 /** The verdict's `mobile` facts and the rules that turn them into pass or fail (docs/mobile.md, "vgate gate"). */
-import type { MobileConfig, MobileFacts, MobileFinding } from './types.ts';
+import { HARDWARE_NOT_SELECTED, type MobileConfig, type MobileFacts, type MobileFinding } from './types.ts';
 
 /** The most findings the verdict's facts carry; the rest are in reports/mobile/findings.jsonl. */
 export const FACT_FINDINGS = 20;
@@ -30,8 +30,8 @@ export interface MobileJudgement {
 /**
  * The verdict passes only when every runnable device ran, every flow passed on every device that ran, none of the
  * `failOn` kinds was recorded, no finding of an enabled a11y rule was recorded, and at least one flow ran (a gate that
- * ran nothing verified nothing). Only devices marked `skipped` (unsupported host platform or unselected via
- * VGATE_MOBILE_PLATFORMS) may be not run without failing.
+ * ran nothing verified nothing). Only devices marked `skipped` (unsupported host platform, unselected via
+ * VGATE_MOBILE_PLATFORMS, or a real device that was not selected) may be not run without failing.
  */
 export function judgeMobile(facts: MobileFacts, config: Pick<MobileConfig, 'failOn'>): MobileJudgement {
   const reasons: string[] = [];
@@ -46,5 +46,21 @@ export function judgeMobile(facts: MobileFacts, config: Pick<MobileConfig, 'fail
   return { pass: reasons.length === 0, reasons };
 }
 
-/** Every declared platform ran: every declared device booted and was driven. */
-export const mobileRanEverything = (facts: MobileFacts): boolean => facts.devices.every((d) => d.ran);
+/** A real device the run did not select: hardware is opt-in, so it is neither a failure nor a gap in the gate. */
+export const hardwareNotSelected = (device: MobileFacts['devices'][number]): boolean =>
+  device.hardware === true && device.skipped === true && device.reason === HARDWARE_NOT_SELECTED;
+
+/**
+ * Whether the run selected real devices: some real device of the facts was run or was meant to run. A verdict whose
+ * every real device is `hardware not selected` made no claim about hardware.
+ */
+export const hardwareSelectedIn = (facts: MobileFacts): boolean =>
+  facts.devices.some((d) => d.hardware === true && !hardwareNotSelected(d));
+
+/**
+ * Every declared platform ran: every declared device booted and was driven. A real device that was not selected is
+ * the one exception (hardware is opt-in: a PR gate without it stays complete); one that was selected and did not run
+ * is not.
+ */
+export const mobileRanEverything = (facts: MobileFacts): boolean =>
+  facts.devices.every((d) => d.ran || hardwareNotSelected(d));

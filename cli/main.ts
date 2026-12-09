@@ -90,6 +90,7 @@ const BOOLEANS = [
   'once',
   'unsafe-worktree',
   'check',
+  'hardware',
 ] as const;
 
 /** Everything `help` says, as data: `help --json` is how an agent discovers the tool. */
@@ -105,9 +106,9 @@ const CATALOGUE = {
     },
     {
       name: 'doctor',
-      usage: `${CLI} doctor [--service <name>] [--fix]`,
+      usage: `${CLI} doctor [--service <name>] [--fix] [--hardware]`,
       about:
-        'Is this machine and project ready to run the gate? Every failed check names its fix; --fix runs the ones that only touch this project.',
+        'Is this machine and project ready to run the gate? Every failed check names its fix; --fix runs the ones that only touch this project. --hardware also lists the attached real Android devices and which hardware entry each would serve.',
     },
     {
       name: 'hook',
@@ -134,8 +135,9 @@ const CATALOGUE = {
     },
     {
       name: 'up',
-      usage: `${CLI} up --service <name> | --journey <name>`,
-      about: "Start the service's local stack or the journey's sealed environment and wait until it is healthy.",
+      usage: `${CLI} up --service <name> [--hardware] | --journey <name>`,
+      about:
+        "Start the service's local stack or the journey's sealed environment and wait until it is healthy. For a mobile service, --hardware (or VGATE_MOBILE_HARDWARE=1) also claims its real Android devices (mobile.android.hardware).",
     },
     {
       name: 'status',
@@ -144,7 +146,7 @@ const CATALOGUE = {
     },
     {
       name: 'gate',
-      usage: `${CLI} gate --service <name> [--steps ${STEPS.join(',')}] | ${CLI} gate --journey <name> [--env local|<env>] [--member-digest <member>=<sha256:...>]... [--steps ${JOURNEY_STEPS.join(',')}]`,
+      usage: `${CLI} gate --service <name> [--steps ${STEPS.join(',')}] [--hardware] | ${CLI} gate --journey <name> [--env local|<env>] [--member-digest <member>=<sha256:...>]... [--steps ${JOURNEY_STEPS.join(',')}]`,
       about: `Run the service or cross-service journey gate (every step, even after a failure) and write the verdict to ${VERDICT_FILE}. --steps runs a subset; such a verdict is marked incomplete.`,
     },
     {
@@ -261,8 +263,9 @@ const CATALOGUE = {
     },
     {
       name: 'down',
-      usage: `${CLI} down --service <name> | --journey <name>`,
-      about: "Stop the service's local stack or remove the journey's sealed environment.",
+      usage: `${CLI} down --service <name> [--hardware] | --journey <name>`,
+      about:
+        "Stop the service's local stack or remove the journey's sealed environment. A mobile service's real devices are given back (settings restored, locks released), never deleted.",
     },
     {
       name: 'reset',
@@ -880,7 +883,12 @@ async function run(argv: string[]): Promise<Result> {
   if (command === 'doctor') {
     // All services when none is named; a named one must exist.
     const service = serviceFlag === undefined ? undefined : resolveService(root, serviceFlag);
-    return doctor(project, runtime, { service, env: envName, fix: args.fix === true });
+    return doctor(project, runtime, {
+      service,
+      env: envName,
+      fix: args.fix === true,
+      hardware: args.hardware === true,
+    });
   }
 
   // Every command that judges or runs the project needs the version it is pinned to.
@@ -937,6 +945,7 @@ async function run(argv: string[]): Promise<Result> {
       .filter(Boolean);
     const memberDigests = repeatedFlag(argv, 'member-digest');
     if (journeyFlag !== undefined) {
+      if (args.hardware === true) throw new UsageError('--hardware belongs to a mobile service, not to a journey');
       if (args.steps === true) throw new UsageError(`--steps needs a value: ${JOURNEY_STEPS.join(',')}`);
       return journeyGate(project, runtime, {
         journey: journeyFlag,
@@ -948,7 +957,13 @@ async function run(argv: string[]): Promise<Result> {
     }
     if (memberDigests.length > 0) throw new UsageError('--member-digest belongs to --journey');
     if (args.steps === true) throw new UsageError(`--steps needs a value: ${STEPS.join(',')}`);
-    return gate(project, runtime, { service: resolveService(root, serviceFlag), env: envName, steps, live });
+    return gate(project, runtime, {
+      service: resolveService(root, serviceFlag),
+      env: envName,
+      steps,
+      live,
+      hardware: args.hardware === true,
+    });
   }
   if (command === 'affected' || command === 'risk' || command === 'decide') {
     if (args.base === true) throw new UsageError('--base needs a git ref, e.g. origin/main');
@@ -1074,6 +1089,7 @@ async function run(argv: string[]): Promise<Result> {
   }
   if ((STACK_ACTIONS as readonly string[]).includes(command)) {
     if (journeyFlag !== undefined) {
+      if (args.hardware === true) throw new UsageError('--hardware belongs to a mobile service, not to a journey');
       if (command === 'up') return journeyUpCommand(project, journeyFlag, { live });
       if (command === 'down') return journeyDownCommand(project, journeyFlag, { live });
       if (command === 'status') return journeyStatusCommand(project, journeyFlag, { live });
@@ -1087,6 +1103,7 @@ async function run(argv: string[]): Promise<Result> {
       action: command as StackAction,
       yes: args.yes === true,
       live,
+      hardware: args.hardware === true,
     });
   }
   throw new UsageError(`Unknown command "${command}". Commands: ${CATALOGUE.commands.map((c) => c.name).join(', ')}`);

@@ -3,7 +3,7 @@
  * answer in a form a caller can act on without reading logs: which step failed, which tests, which documented
  * responses are still unreached, and where the evidence is. The same verdict is written to reports/verdict.json.
  */
-import { mobileRanEverything } from '../framework/mobile/facts.ts';
+import { hardwareNotSelected, mobileRanEverything } from '../framework/mobile/facts.ts';
 import type { MobileFacts } from '../framework/mobile/types.ts';
 import { createHash } from 'node:crypto';
 import {
@@ -34,7 +34,14 @@ import { clearInvariantsJunit, gateInvariants } from './invariants.ts';
 import { mergeSummaries, parseJunit, testcaseNames, type TestSummary } from './junit.ts';
 import { CLI, EXIT, UsageError, tail, type Result } from './output.ts';
 import { prepare, stepEnv, withoutJudgeSecrets, type Runtime } from './runtime.ts';
-import { mobileCoverageStep, mobileKit, mobilePreflight, mobileTestStep, type MobileHooks } from './mobile.ts';
+import {
+  declaresHardware,
+  mobileCoverageStep,
+  mobileKit,
+  mobilePreflight,
+  mobileTestStep,
+  type MobileHooks,
+} from './mobile.ts';
 import { runStreamed, type Streamed } from './stack.ts';
 import { envOutbound, type Outbound } from '../framework/env/lifecycle.ts';
 import type { UiFindings } from '../framework/ui/fixtures.ts';
@@ -278,6 +285,8 @@ export interface GateOptions {
   live: boolean;
   /** Tests only: fake adb/simctl/Maestro for a mobile service (cli/mobile.ts). */
   mobile?: MobileHooks;
+  /** `--hardware`: the service's real devices run too (`mobile.android.hardware`; docs/mobile.md). */
+  hardware?: boolean;
 }
 
 /**
@@ -549,11 +558,14 @@ export function summarise(verdict: Verdict): string {
   if (verdict.mobile) {
     const m = verdict.mobile;
     const ran = m.devices.filter((d) => d.ran).length;
-    const notRun = m.devices.length - ran;
+    // A real device that was not selected is opt-in, not a gap: it is said apart from the devices that failed to run.
+    const unselected = m.devices.filter(hardwareNotSelected).length;
+    const notRun = m.devices.length - ran - unselected;
     const passed = m.flows.filter((f) => f.result === 'pass').length;
     parts.push(
       `mobile: ${passed}/${m.flows.length} flow runs on ${ran} device${ran === 1 ? '' : 's'}` +
         (notRun > 0 ? `, ${notRun} not run` : '') +
+        (unselected > 0 ? `, ${unselected} real device${unselected === 1 ? '' : 's'} not selected` : '') +
         `, ${m.crashes} crashes, ${m.anrs} ANRs, ${m.a11y} accessibility findings`,
     );
   }
@@ -651,6 +663,10 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
   } catch (error) {
     return notReady((error as Error).message, { service, environment: env }, [`${CLI} doctor --service ${service}`]);
   }
+  if (options.hardware === true && !declaresHardware(svc))
+    throw new UsageError(
+      `--hardware: ${service} declares no real device (mobile.android.hardware in its service.yaml): there is nothing to select`,
+    );
   // The judge is the runtime: installed once per version, and reached from the project through its links.
   const ready = prepare(project, runtime, options.live);
   if (!ready.ok) {
@@ -667,7 +683,7 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
   }
 
   // A mobile service needs its devices up and Maestro installed before its `test` step can verify anything.
-  const kit = svc.mobile ? mobileKit(options.mobile) : undefined;
+  const kit = svc.mobile ? mobileKit(options.mobile, options.hardware === true) : undefined;
   let maestro: Awaited<ReturnType<typeof mobilePreflight>>['maestro'];
   if (kit && steps.includes('test')) {
     const preflight = await mobilePreflight(svc, reports, kit, options.mobile ?? {});

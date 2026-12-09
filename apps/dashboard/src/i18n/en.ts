@@ -357,6 +357,8 @@ export const en = {
       notRun: 'Did not run',
       notRunWhy: (reason: string) => `Did not run: ${reason}`,
       noModel: 'Unknown',
+      hardware: 'Real device',
+      notSelected: 'Not selected',
       flowsOn: (platform: string, device: string) => `Flows on ${device} (${platform})`,
       flow: 'Flow',
       result: 'Result',

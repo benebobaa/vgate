@@ -6,7 +6,8 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { ServiceConfig } from '../framework/config.ts';
-import { driverFor, readMobileState } from '../framework/mobile/lifecycle.ts';
+import { driverFor, readMobileState, type SignalSource } from '../framework/mobile/lifecycle.ts';
+import { HARDWARE_SELECT_ENV } from '../framework/mobile/hardware.ts';
 import { driverOptions, type DeviceDriver, type DriverOptions } from '../framework/mobile/driver.ts';
 import { defaultExecutor, type Executor } from '../framework/mobile/exec.ts';
 import { judgeMobile } from '../framework/mobile/facts.ts';
@@ -15,7 +16,7 @@ import { mobileCoverage, writeMobileCoverage } from '../framework/mobile/coverag
 import { findMaestro, MAESTRO_VERSION, type MaestroInstall } from '../framework/mobile/maestro.ts';
 import { runMobile } from '../framework/mobile/run.ts';
 import { MOBILE_PLATFORMS, type MobileFacts, type MobilePlatform } from '../framework/mobile/types.ts';
-import { CLI } from './output.ts';
+import { CLI, UsageError } from './output.ts';
 
 /** What the tests replace: the executor, the driver's timing and host, Maestro's location, the environment. */
 export interface MobileHooks {
@@ -29,6 +30,8 @@ export interface MobileHooks {
   /** The sha256 a Maestro download must have; the pinned release's by default (tests pin their fake's). */
   maestroSha256?: string;
   kvm?: () => boolean;
+  /** Where termination signals come from during `up`; the process's by default (tests drive their own). */
+  signals?: SignalSource;
 }
 
 export interface MobileKit {
@@ -36,9 +39,27 @@ export interface MobileKit {
   options: DriverOptions;
   driver: (platform: MobilePlatform) => DeviceDriver;
   env: NodeJS.ProcessEnv;
+  /** Real devices are selected (`--hardware` or VGATE_MOBILE_HARDWARE=1). */
+  hardware: boolean;
+  signals?: SignalSource;
 }
 
-export function mobileKit(hooks: MobileHooks = {}): MobileKit {
+/**
+ * Whether the real devices run: the `--hardware` flag, or `VGATE_MOBILE_HARDWARE=1` (a lab machine sets it once).
+ * Unselected, they are recorded as skipped and never make a gate partial: hardware is opt-in.
+ */
+export function hardwareSelected(env: NodeJS.ProcessEnv, flag = false): boolean {
+  if (flag) return true;
+  const raw = (env[HARDWARE_SELECT_ENV] ?? '').trim();
+  if (raw === '' || raw === '0') return false;
+  if (raw === '1') return true;
+  throw new UsageError(`${HARDWARE_SELECT_ENV} is "${raw}": use 1 to run the real devices, or leave it unset`);
+}
+
+/** Does the service declare any real device? (`--hardware` with none is a usage error.) */
+export const declaresHardware = (svc: ServiceConfig): boolean => (svc.mobile?.android?.hardware?.length ?? 0) > 0;
+
+export function mobileKit(hooks: MobileHooks = {}, hardware = false): MobileKit {
   const exec = hooks.exec ?? defaultExecutor;
   const env = hooks.env ?? process.env;
   const options = driverOptions(exec, { env, ...hooks.driver });
@@ -47,6 +68,8 @@ export function mobileKit(hooks: MobileHooks = {}): MobileKit {
     exec,
     options,
     env,
+    hardware: hardwareSelected(env, hardware),
+    signals: hooks.signals,
     driver: (platform) => {
       let found = drivers.get(platform);
       if (!found) drivers.set(platform, (found = selected(driverFor(platform, options), env)));
@@ -118,20 +141,26 @@ export async function mobilePreflight(
     };
   const state = readMobileState(reportsDir, svc.name);
   const missing: string[] = [];
+  let missingHardware = false;
   for (const platform of MOBILE_PLATFORMS) {
     const cfg = mobile[platform];
     if (!cfg || kit.driver(platform).unsupported()) continue;
-    for (const device of cfg.devices) {
-      const known =
-        state?.devices.some((d) => d.platform === platform && d.name === device.name) ||
-        state?.failed.some((d) => d.platform === platform && d.name === device.name);
-      if (!known) missing.push(`${platform} ${device.name}`);
-    }
+    const known = (name: string) =>
+      state?.devices.some((d) => d.platform === platform && d.name === name) ||
+      state?.failed.some((d) => d.platform === platform && d.name === name);
+    for (const device of cfg.devices) if (!known(device.name)) missing.push(`${platform} ${device.name}`);
+    // Real devices are looked for only when selected: otherwise the gate records them as skipped.
+    if (kit.hardware)
+      for (const device of cfg.hardware ?? [])
+        if (!known(device.name)) {
+          missing.push(`${platform} ${device.name} (real device)`);
+          missingHardware = true;
+        }
   }
   if (missing.length > 0)
     return {
       problem: `The devices of ${svc.name} are not up (${missing.join(', ')}): nothing was verified`,
-      next: [`${CLI} up --service ${svc.name}`],
+      next: [`${CLI} up --service ${svc.name}${missingHardware ? ' --hardware' : ''}`],
     };
   return { next: [], maestro };
 }
@@ -168,6 +197,7 @@ export async function mobileTestStep(
       maestro,
       baseUrl: svc.env.baseUrl,
       log,
+      hardware: kit.hardware,
     });
     const judged = judgeMobile(run.facts, svc.mobile!);
     for (const device of run.facts.devices.filter((d) => !d.ran))

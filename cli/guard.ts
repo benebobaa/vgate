@@ -1279,6 +1279,27 @@ export function mobileConfigRule(file: string, base: string | undefined, head: s
           find(`mobile.ios.devices.${name}.runtime changed: ${shown(d0.runtime)} -> ${shown(d1.runtime)}`);
       }
     }
+    if (platform === 'android') {
+      // Real devices (docs/mobile.md): dropping an entry, or changing which phone it matches, weakens the stage gate.
+      const hardwareOf = (p: Record<string, unknown>) =>
+        Array.isArray(p.hardware)
+          ? p.hardware.filter((h): h is Record<string, unknown> => isObject(h) && typeof h.name === 'string')
+          : [];
+      const hardwareNow = new Map(hardwareOf(p1).map((h) => [h.name as string, h]));
+      for (const h0 of hardwareOf(p0)) {
+        const name = h0.name as string;
+        const h1 = hardwareNow.get(name);
+        if (!h1) {
+          find(`mobile.android.hardware: ${name} no longer runs the flows`);
+          continue;
+        }
+        const m0 = isObject(h0.match) ? h0.match : {};
+        const m1 = isObject(h1.match) ? h1.match : {};
+        for (const key of ['model', 'manufacturer', 'minOs'] as const)
+          if (m0[key] !== m1[key])
+            find(`mobile.android.hardware.${name}.match.${key} changed: ${shown(m0[key])} -> ${shown(m1[key])}`);
+      }
+    }
   }
   return result;
 }

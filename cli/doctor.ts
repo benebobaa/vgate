@@ -8,7 +8,7 @@ import { join, relative } from 'node:path';
 import { loadService, type ServiceConfig } from '../framework/config.ts';
 import { BROWSERS, type BrowserName } from '../framework/ui/config.ts';
 import { PROJECT_FILE, type ProjectConfig } from '../framework/project.ts';
-import { CLI, EXIT, type Result } from './output.ts';
+import { CLI, EXIT, UsageError, type Result } from './output.ts';
 import { detectInstaller, dockerInstallHint, installCommand, onPath, pnpmInstallHint } from './packages.ts';
 import { capture, listServices } from './project.ts';
 import {
@@ -23,7 +23,7 @@ import {
 } from './runtime.ts';
 import { checkPin, VERSION } from './version.ts';
 import { fixAndroidImages, fixMaestro, mobileChecks, type MobileDoctorContext } from './doctor-mobile.ts';
-import type { MobileHooks } from './mobile.ts';
+import { declaresHardware, hardwareSelected, type MobileHooks } from './mobile.ts';
 import { defaultExecutor } from '../framework/mobile/exec.ts';
 
 /** `skipped`: the check does not apply on this machine (iOS on Linux); it is not a failure. */
@@ -556,6 +556,8 @@ export interface DoctorOptions {
   fix: boolean;
   /** Tests only: fake adb/simctl/Maestro for mobile services (cli/mobile.ts). */
   mobile?: MobileHooks;
+  /** `--hardware`: also list the attached real Android devices and which hardware entry each would serve. */
+  hardware?: boolean;
 }
 
 export async function doctor(project: ProjectConfig, runtime: Runtime, options: DoctorOptions): Promise<Result> {
@@ -568,7 +570,23 @@ export async function doctor(project: ProjectConfig, runtime: Runtime, options: 
     maestroHome: options.mobile?.maestroHome,
     maestroSha256: options.mobile?.maestroSha256,
     kvm: options.mobile?.kvm,
+    hardware: hardwareSelected(options.mobile?.env ?? process.env, options.hardware === true),
+    lockDir: options.mobile?.driver?.lockDir,
+    alive: options.mobile?.driver?.alive,
   };
+  if (options.hardware === true) {
+    const declared = services.some((name) => {
+      try {
+        return declaresHardware(loadService(name, options.env, project.root));
+      } catch {
+        return false;
+      }
+    });
+    if (!declared)
+      throw new UsageError(
+        '--hardware: no service declares a real device (mobile.android.hardware in a service.yaml): there is nothing to list',
+      );
+  }
   let checks = await collect(project, runtime, services, options.env, mobile);
 
   const fixed: string[] = [];

@@ -7,7 +7,7 @@ import { envDown, envStatus, envUp, readState } from '../framework/env/lifecycle
 import type { ProjectConfig } from '../framework/project.ts';
 import { mobileDown, mobileUp, readMobileState } from '../framework/mobile/lifecycle.ts';
 import { stackUp } from './doctor.ts';
-import { mobileKit, type MobileHooks } from './mobile.ts';
+import { declaresHardware, mobileKit, type MobileHooks } from './mobile.ts';
 import { CLI, EXIT, UsageError, tail, type Result } from './output.ts';
 import { prepare, stepEnv, withoutJudgeSecrets, type Runtime } from './runtime.ts';
 import { sweepMutate } from './mutate.ts';
@@ -66,6 +66,8 @@ export interface StackOptions {
   live: boolean;
   /** Tests only: fake adb/simctl/Maestro for a mobile service (cli/mobile.ts). */
   mobile?: MobileHooks;
+  /** `--hardware`: the service's real devices (`mobile.android.hardware`) are used too (docs/mobile.md). */
+  hardware?: boolean;
 }
 
 /**
@@ -110,13 +112,19 @@ async function mobileAwareStackAction(
   } catch {
     // The generic path reports an unreadable service.yaml.
   }
+  if (options.hardware === true && !svc?.mobile)
+    throw new UsageError(`--hardware: ${options.service} is not a mobile service`);
   if (!svc?.mobile) return stackAction(project, runtime, options);
   const { action, service } = options;
+  if (options.hardware === true && !declaresHardware(svc))
+    throw new UsageError(
+      `--hardware: ${service} declares no real device (mobile.android.hardware in its service.yaml): there is nothing to select`,
+    );
   if (action === 'reset')
     throw new UsageError(
       `${service} is a mobile service: its devices are wiped by every \`${CLI} up\`, and reset has no other data to wipe`,
     );
-  const kit = mobileKit(options.mobile);
+  const kit = mobileKit(options.mobile, options.hardware === true);
   const hasBackend = svc.environment !== undefined || existsSync(join(project.servicesDir, service, 'stack.sh'));
   const log = (line: string) => {
     if (options.live) process.stderr.write(`${line}\n`);
@@ -127,7 +135,8 @@ async function mobileAwareStackAction(
     const state = readMobileState(project.reportsDir, service);
     const backend = hasBackend ? await stackAction(project, runtime, options) : undefined;
     const lines = (state?.devices ?? []).map(
-      (d) => `${d.platform.padEnd(7)} ${d.name}  ${d.id}  ${d.created ? 'created by vgate' : 'attached'}`,
+      (d) =>
+        `${d.platform.padEnd(7)} ${d.name}  ${d.hardware ? `device ${d.serial}` : d.id}  ${d.hardware ? 'real device, leased' : d.created ? 'created by vgate' : 'attached'}`,
     );
     return {
       command: action,
@@ -150,6 +159,9 @@ async function mobileAwareStackAction(
       exitCode: ok ? EXIT.ok : EXIT.notReady,
       summary:
         `${service}: devices ${down.removed.length > 0 ? `removed (${down.removed.join(', ')})` : 'nothing of vgate to remove'}` +
+        (down.restored.length > 0
+          ? `; real devices given back, settings restored, locks released (${down.restored.join(', ')})`
+          : '') +
         (down.kept.length > 0 ? `; left alone: ${down.kept.join(', ')}` : '') +
         (down.errors.length > 0 ? `; ${down.errors.length} problems: ${down.errors.join('; ')}` : '') +
         (backend ? `; backend: ${backend.summary.replace(`${service}: `, '')}` : ''),
@@ -164,7 +176,13 @@ async function mobileAwareStackAction(
     const backend = await stackAction(project, runtime, options);
     if (!backend.ok) return backend;
   }
-  const up = await mobileUp({ ...devices, exec: kit.exec, env: kit.env });
+  const up = await mobileUp({
+    ...devices,
+    exec: kit.exec,
+    env: kit.env,
+    hardware: kit.hardware,
+    signals: kit.signals,
+  });
   const seconds = ((Date.now() - started) / 1000).toFixed(1);
   const failedKeys = new Set(up.state.failed.map((f) => `${f.platform}/${f.name}`));
   const ran = up.state.devices.filter((d) => !failedKeys.has(`${d.platform}/${d.name}`)).length;

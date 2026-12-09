@@ -7,7 +7,9 @@ import { accessSync, constants, existsSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import type { ServiceConfig } from '../framework/config.ts';
 import { androidHome, cmdlineToolsBin, imageArch, systemImage, systemImageDir } from '../framework/mobile/android.ts';
+import { driverOptions } from '../framework/mobile/driver.ts';
 import { firstLine, outputOf, type Executor } from '../framework/mobile/exec.ts';
+import { AndroidHardwareDriver, hardwarePins } from '../framework/mobile/hardware.ts';
 import { listFlows } from '../framework/mobile/flows.ts';
 import { runtimeId } from '../framework/mobile/ios.ts';
 import { findMaestro, installMaestro, MAESTRO_VERSION, maestroOnPathVersion } from '../framework/mobile/maestro.ts';
@@ -28,6 +30,11 @@ export interface MobileDoctorContext {
   maestroSha256?: string;
   /** Is /dev/kvm usable? Replaced by the tests. */
   kvm?: () => boolean;
+  /** `--hardware`: also check the real devices (attached, matched to the entries, leased by nobody). */
+  hardware?: boolean;
+  /** Where the locks on real devices live, and whether a process is alive: the tests use their own. */
+  lockDir?: string;
+  alive?: (pid: number) => boolean;
 }
 
 const MIN_JAVA = [17, 0, 0];
@@ -101,13 +108,17 @@ export function androidChecks(svc: ServiceConfig, ctx: MobileDoctorContext, id: 
   const home = androidHome(ctx.env);
   const missing: string[] = [];
   let sdkOk = false;
+  // A service of real devices only needs adb: no emulator, no AVD tools, no KVM.
+  const emulators = android.devices.length > 0;
   if (!home) missing.push('ANDROID_HOME is not set');
   else {
     if (!existsSync(join(home, 'platform-tools', 'adb'))) missing.push('platform-tools (adb)');
-    if (!existsSync(join(home, 'emulator', 'emulator'))) missing.push('emulator');
-    const bin = cmdlineToolsBin(home);
-    if (!bin) missing.push('cmdline-tools (avdmanager)');
-    else if (!existsSync(join(bin, 'sdkmanager'))) missing.push('cmdline-tools (sdkmanager)');
+    if (emulators) {
+      if (!existsSync(join(home, 'emulator', 'emulator'))) missing.push('emulator');
+      const bin = cmdlineToolsBin(home);
+      if (!bin) missing.push('cmdline-tools (avdmanager)');
+      else if (!existsSync(join(bin, 'sdkmanager'))) missing.push('cmdline-tools (sdkmanager)');
+    }
     sdkOk = missing.length === 0;
   }
   // With the command-line tools there, the rest (platform-tools, emulator) is sdkmanager's to install: --fix does it.
@@ -142,7 +153,7 @@ export function androidChecks(svc: ServiceConfig, ctx: MobileDoctorContext, id: 
           },
     );
   }
-  if (ctx.platform === 'linux') {
+  if (ctx.platform === 'linux' && emulators) {
     const writable = (ctx.kvm ?? kvmWritable)();
     checks.push(
       writable
@@ -152,6 +163,101 @@ export function androidChecks(svc: ServiceConfig, ctx: MobileDoctorContext, id: 
             status: 'fail',
             detail: '/dev/kvm is missing or not writable: an emulator without KVM is far too slow',
             fix: 'Enable virtualization, then: sudo usermod -aG kvm $USER (in CI: the KVM udev rule of the android emulator runner)',
+          },
+    );
+  }
+  return checks;
+}
+
+/**
+ * `vgate doctor --hardware`: the real devices attached to this machine, what each reports, and which hardware entry
+ * of the service each would serve (nothing is locked or changed). An `unauthorized` phone says how to fix it.
+ */
+export async function hardwareChecks(
+  svc: ServiceConfig,
+  ctx: MobileDoctorContext,
+  id: (what: string) => string,
+): Promise<Check[]> {
+  const mobile = svc.mobile;
+  const entries = mobile?.android?.hardware ?? [];
+  if (!mobile || entries.length === 0) return [];
+  const unselected = unselectedReason('android', ctx.env);
+  if (unselected) return [{ id: id('hardware'), status: 'skipped', detail: unselected }];
+  const home = androidHome(ctx.env);
+  if (!home || !existsSync(join(home, 'platform-tools', 'adb')))
+    return [
+      {
+        id: id('hardware'),
+        status: 'fail',
+        detail: 'adb is not available, so no real device can be listed',
+        fix: 'Install the Android SDK platform-tools and export ANDROID_HOME',
+      },
+    ];
+  const options = driverOptions(ctx.exec, {
+    env: ctx.env,
+    platform: ctx.platform,
+    arch: ctx.arch,
+    ...(ctx.lockDir ? { lockDir: ctx.lockDir } : {}),
+    ...(ctx.alive ? { alive: ctx.alive } : {}),
+  });
+  let survey;
+  try {
+    const pins = hardwarePins(ctx.env, entries);
+    survey = await new AndroidHardwareDriver(options).survey(
+      entries,
+      { service: svc.name, locale: mobile.locale, timezone: mobile.timezone },
+      pins,
+    );
+  } catch (error) {
+    return [
+      {
+        id: id('hardware'),
+        status: 'fail',
+        detail: (error as Error).message,
+        fix: 'Check that adb works (adb devices -l) and the VGATE_ANDROID_HARDWARE pins',
+      },
+    ];
+  }
+  const checks: Check[] = [];
+  for (const d of survey.devices) {
+    const what = d.props
+      ? `${d.props.model} (${d.props.manufacturer}), Android ${d.props.release} (API ${d.props.sdk}), state ${d.state}`
+      : `state ${d.state}`;
+    if (d.state !== 'device')
+      checks.push({
+        id: id(`device:${d.hash}`),
+        status: 'fail',
+        detail: `device ${d.hash}: ${what}`,
+        fix: d.problem ?? 'Check the cable and USB debugging',
+      });
+    else if (!d.props)
+      checks.push({
+        id: id(`device:${d.hash}`),
+        status: 'fail',
+        detail: `device ${d.hash}: ${what}, but it does not answer: ${d.problem ?? ''}`,
+        fix: 'Unplug and replug the phone, or run adb kill-server',
+      });
+    else
+      checks.push({
+        id: id(`device:${d.hash}`),
+        status: 'ok',
+        detail: `device ${d.hash}: ${what}; ${d.serves ? `would serve ${d.serves}` : 'serves no hardware entry of this service'}`,
+      });
+  }
+  for (const entry of survey.entries) {
+    const want = entries.find((e) => e.name === entry.name)!;
+    checks.push(
+      entry.serves
+        ? {
+            id: id(`hardware:${entry.name}`),
+            status: 'ok',
+            detail: `${entry.name}: device ${entry.serves} would serve it`,
+          }
+        : {
+            id: id(`hardware:${entry.name}`),
+            status: 'fail',
+            detail: `${entry.name}: no attached device serves it${entry.why.length > 0 ? ` (${entry.why.join('; ')})` : ''}`,
+            fix: `Attach an Android phone with model ${want.match.model}${want.match.manufacturer ? ` (${want.match.manufacturer})` : ''}${want.match.minOs ? ` on Android ${want.match.minOs} or newer` : ''}, enable USB debugging and accept the prompt on the phone`,
           },
     );
   }
@@ -262,6 +368,7 @@ export async function mobileChecks(svc: ServiceConfig, ctx: MobileDoctorContext)
     await javaCheck(id('java'), ctx),
     await maestroCheck(id('maestro'), ctx),
     ...androidChecks(svc, ctx, id),
+    ...(ctx.hardware ? await hardwareChecks(svc, ctx, id) : []),
     ...(await iosChecks(svc, ctx, id)),
   ];
 }
