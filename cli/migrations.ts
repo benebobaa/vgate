@@ -32,6 +32,7 @@ import { writeSignedOrPlainJson } from '../packages/verification/signing.ts';
 import { loadService, type ServiceConfig } from '../framework/config.ts';
 import { runLabels, runMigration, statePath, type EnvState } from '../framework/env/lifecycle.ts';
 import { kindOf } from '../framework/env/catalog/index.ts';
+import { appPortKeys } from '../framework/env/declare.ts';
 import { mainProjectArgs } from '../framework/ui/projects.ts';
 import { plan, writeKindFiles, type Plan } from '../framework/env/generate.ts';
 import {
@@ -252,7 +253,7 @@ export async function planEnvironment(
   const decl = svc.environment;
   if (!decl) throw new Error(`${svc.name} declares no environment`);
   // The host ports plan() asks for, as lifecycle.ts chooses them: free ones, per run.
-  const keys = ['edge.api', 'app'];
+  const keys = ['edge.api', 'app', ...appPortKeys(decl.app)];
   for (const [name, dep] of Object.entries(decl.dependencies)) {
     const kind = kindOf(dep.kind);
     for (const port of kind?.published ?? Object.keys(kind?.ports ?? {})) keys.push(`${name}.${port}`);

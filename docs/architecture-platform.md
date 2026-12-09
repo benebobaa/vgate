@@ -150,7 +150,9 @@ signs off; `stakeholder` views and signs off; `engineer` views and uploads manua
 
 The goal is that no test is executed by hand: every kind of system a team ships or depends on has an automated way to
 be exercised and judged, and people decide intent and sign off. What stays human is judgement (is this the right
-product, does it feel right), reviewing what exploratory agents find, and, until M8, the physical world.
+product, does it feel right), reviewing what exploratory agents find, and, until M8, the physical world. M8's payment
+terminals and ATMs, played at the ISO 8583 level against a service that is itself a host, are in
+[terminals.md](terminals.md).
 
 Every protocol simulator and journey is built and verified against invented reference systems (a fictional shop, a
 fictional core banking simulator), never against or with material from a real company.

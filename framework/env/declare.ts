@@ -25,9 +25,21 @@ export interface AppDecl {
   /** A host command: the app runs outside any container, so the environment cannot be sealed. */
   command?: string;
   port: number;
+  /**
+   * Further TCP ports of the app that the tests reach, by name (an ISO 8583 listener: `ports: { iso8583: 8583 }`).
+   * Each is published through the edge like the HTTP port and exported as `{app.<name>}` = `127.0.0.1:<host port>`.
+   */
+  ports: Record<string, number>;
   env: Record<string, string>;
   health: string;
 }
+
+/** The names `app.ports` may not use: they are the other `{app.<key>}` placeholders. */
+const APP_PORT_RESERVED = ['url', 'port'];
+
+/** The per-run host port keys of an app's named ports (`app.iso8583`), as `hostPort(key)` is asked for them. */
+export const appPortKeys = (app: Pick<AppDecl, 'ports'>, publishKey = 'app'): string[] =>
+  Object.keys(app.ports).map((name) => `${publishKey}.${name}`);
 
 export interface DependencyDecl {
   kind: string;
@@ -54,6 +66,31 @@ const isRecord = (value: unknown): value is Raw => !!value && typeof value === '
 function text(value: unknown, at: string): string {
   if (typeof value !== 'string' || value.trim() === '') throw new Error(`${at} must be a non-empty string`);
   return value;
+}
+
+function parseAppPorts(raw: unknown, httpPort: number, at: string): Record<string, number> {
+  if (raw === undefined || raw === null) return {};
+  if (!isRecord(raw)) throw new Error(`${at} must be a map of name -> port (e.g. { iso8583: 8583 })`);
+  const out: Record<string, number> = {};
+  const seen = new Map<number, string>([[httpPort, 'port']]);
+  for (const [name, value] of Object.entries(raw)) {
+    if (!/^[A-Za-z][A-Za-z0-9]*$/.test(name))
+      throw new Error(
+        `${at}.${name}: a name is letters and digits only, starting with a letter (it becomes {app.${name}})`,
+      );
+    if (APP_PORT_RESERVED.includes(name))
+      throw new Error(`${at}.${name}: "${name}" is the name of another {app.${name}} placeholder`);
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 65535)
+      throw new Error(`${at}.${name} must be the port the app listens on (1-65535)`);
+    const clash = seen.get(value);
+    if (clash !== undefined)
+      throw new Error(
+        `${at}.${name}: port ${value} is already ${clash === 'port' ? 'app.port' : `app.ports.${clash}`}`,
+      );
+    seen.set(value, name);
+    out[name] = value;
+  }
+  return out;
 }
 
 /** Parses `environment`; undefined when service.yaml declares none (the service then uses its stack.sh). */
@@ -85,6 +122,7 @@ export function parseEnvironment(
       target: b.target === undefined ? undefined : text(b.target, `${where}.app.build.target`),
     };
   }
+  const ports = parseAppPorts(app.ports, port, `${where}.app.ports`);
   const env = app.env ?? {};
   if (!isRecord(env)) throw new Error(`${where}.app.env must be a map of name -> value`);
   const command = app.command === undefined ? undefined : text(app.command, `${where}.app.command`);
@@ -161,6 +199,7 @@ export function parseEnvironment(
       image: app.image === undefined ? undefined : text(app.image, `${where}.app.image`),
       command,
       port,
+      ports,
       env: Object.fromEntries(Object.entries(env).map(([key, item]) => [key, String(item)])),
       health: health.startsWith('/') ? health : `/${health}`,
     },

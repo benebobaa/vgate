@@ -56,6 +56,9 @@ environments:
 - Placeholders are `{name.key}` with a dot. Inside `environment.app.env` they resolve to what the app sees (a
   dependency by its name, `db:5432`); in `environments.<env>` to what the tests on the host see (`127.0.0.1:<port>`).
   `{app.url}`, `{app.port}` and `{edge.api}` exist on the tests' side. Until `vgate up` has run, they stay as written.
+- `app.ports: { iso8583: 8583 }` publishes further TCP ports of the app, by name, through the edge like the HTTP one;
+  the tests resolve `{app.iso8583}` to `127.0.0.1:<host port>` (docs/terminals.md, for a service that is an ISO 8583
+  host). A name is letters and digits, may not be `url` or `port`, and no port may repeat another of the app.
 - Host ports are never written down: each run chooses free ones, so two runs (two pull requests on one runner, a
   laptop and its CI) never collide. A dependency with `ports:` is refused.
 - `faults: true` routes the app's calls to that dependency through the edge, on a proxy named after it; the tests slow

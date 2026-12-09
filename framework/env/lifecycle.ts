@@ -22,7 +22,7 @@ import { createConnection, createServer } from 'node:net';
 import { basename, join, relative, resolve, sep } from 'node:path';
 import { stringify } from 'yaml';
 import { kindOf } from './catalog/index.ts';
-import type { EnvironmentDecl } from './declare.ts';
+import { appPortKeys, type EnvironmentDecl } from './declare.ts';
 import { plan, writeKindFiles, type Plan, type PlannedDependency, type PlannedMigration } from './generate.ts';
 import { withoutJudgeSecrets } from '../../packages/verification/secrets.ts';
 import type { Values } from './placeholders.ts';
@@ -191,6 +191,7 @@ export async function envUp(options: EnvOptions): Promise<EnvState> {
   for (let attempt = 1; attempt <= 3; attempt++) {
     const ports = new Map<string, number>();
     const keys = ['edge.api', 'app'];
+    keys.push(...appPortKeys(options.decl.app));
     for (const [name, dep] of Object.entries(options.decl.dependencies)) keys.push(...depKeys(name, dep.kind));
     for (const key of keys) ports.set(key, await freePort());
     const planned = plan({

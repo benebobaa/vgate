@@ -366,7 +366,21 @@ export function planEnvironment(input: MultiPlanInput): MultiPlan {
       appUrl = `http://${LOOPBACK}:${decl.port}`;
       appPort = String(decl.port);
     }
-    const external: Values = { ...appUnit.external, app: { url: appUrl, port: appPort } };
+    const appValuesOut: Record<string, string> = { url: appUrl, port: appPort };
+    for (const [name, port] of Object.entries(decl.ports ?? {})) {
+      if (appInside) {
+        const key = `${appUnit.publishKey}.${name}`;
+        const hostPort = publish(
+          key,
+          `${appUnit.composeName}:${port}`,
+          appUnit.frontProxyName ? `${appUnit.frontProxyName}-${name}` : undefined,
+        );
+        appValuesOut[name] = `${LOOPBACK}:${hostPort}`;
+      } else {
+        appValuesOut[name] = `${LOOPBACK}:${port}`;
+      }
+    }
+    const external: Values = { ...appUnit.external, app: appValuesOut };
     // Inside, the app sees the dependencies by name; a host app sees them as the tests do.
     const appValues = appInside ? appUnit.internal : external;
     const appEnv = Object.fromEntries(

@@ -29,10 +29,11 @@ import { dastRule } from '../framework/dast/guard.ts';
 import { criteriaRule } from './criteria-guard.ts';
 import { invariantsRule } from './invariants-guard.ts';
 import { providerContractFiles, providerContractsRule } from './provider-contracts.ts';
+import { terminalContractsRule } from './terminal-contracts.ts';
 import { withoutJudgeSecrets } from '../packages/verification/secrets.ts';
 import { CLI, EXIT, UsageError, type Result } from './output.ts';
 
-export { criteriaRule, dastRule, invariantsRule, providerContractFiles, providerContractsRule };
+export { criteriaRule, dastRule, invariantsRule, providerContractFiles, providerContractsRule, terminalContractsRule };
 
 export const GUARD_FILE = 'reports/guard.json';
 
@@ -46,6 +47,7 @@ export type Rule =
   | 'criteria-changed'
   | 'journey-changed'
   | 'provider-contract-changed'
+  | 'terminal-contract-changed'
   | 'invariants-changed'
   | 'load-budget-loosened'
   | 'dast-acceptance-changed'
@@ -1621,6 +1623,13 @@ export function guard(root: string, options: { service?: string; base: string | 
           readHead: (path) => repo.headFile(path),
           baseRecordings: sources(repo.baseFiles(`${svc}/deps/recordings`), (path) => repo.baseFile(path), /.*/),
           headRecordings: sources(repo.headFiles(`${svc}/deps/recordings`), (path) => repo.headFile(path), /.*/),
+        }),
+        terminalContractsRule({
+          serviceDir: svc,
+          baseServiceYaml: baseService,
+          headServiceYaml: headService,
+          readBase: (path) => repo.baseFile(path),
+          readHead: (path) => repo.headFile(path),
         }),
       );
     }
