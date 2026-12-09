@@ -229,11 +229,18 @@ describe('vgate sim-agent serve', () => {
 
 describe('vgate sim-agent on the command line', () => {
   const run = (...args: string[]) =>
-    spawnSync(join(REPO_ROOT, 'node_modules/.bin/tsx'), [join(REPO_ROOT, 'cli/main.ts'), ...args], {
-      cwd: temp(),
-      encoding: 'utf8',
-      env: { ...process.env, PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, [TOKEN_ENV]: TOKEN },
-    });
+    // tsx's own entry under node, not the node_modules/.bin shell shim (which needs sed and dirname on PATH).
+    spawnSync(
+      process.execPath,
+      [join(REPO_ROOT, 'node_modules/tsx/dist/cli.mjs'), join(REPO_ROOT, 'cli/main.ts'), ...args],
+      {
+        cwd: temp(),
+        encoding: 'utf8',
+        // Only node's own directory: a runner with ModemManager installed (GitHub's Ubuntu image has /usr/bin/mmcli)
+        // would otherwise answer the "no mmcli" test with a modem check instead.
+        env: { ...process.env, PATH: dirname(process.execPath), [TOKEN_ENV]: TOKEN },
+      },
+    );
 
   it('is listed in help, works outside a project, and answers a wrong call with exit 2', () => {
     const help = run('help', '--json');
