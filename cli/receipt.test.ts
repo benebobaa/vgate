@@ -150,6 +150,24 @@ describe('renderReceipt', () => {
     );
   });
 
+  it('prints one sentence where the audit entries would be when the server withheld them, and nothing about anchoring', () => {
+    const hidden = sample({
+      audit: { visible: false, entries: [], anchoredEntries: 0, anchor: null, firstAnchor: null },
+      summary: { ...sample().summary, anchoredAt: null },
+    });
+    const text = renderReceipt(hidden).join('\n');
+    assert.match(text, /^The audit entries are shown to admins, QA leads and auditors\.$/m);
+    assert.doesNotMatch(text, /Audit log:/);
+    assert.doesNotMatch(text, /anchor/i);
+    assert.match(text, /Re-run and signed by github-actions/);
+    // A reader who may see the log still gets it.
+    const shown = renderReceipt(sample({ audit: { visible: true, entries: [{ seq: 4 }], anchoredEntries: 1 } })).join(
+      '\n',
+    );
+    assert.match(shown, /Audit log: 1 entries about this change/);
+    assert.doesNotMatch(shown, /shown to admins/);
+  });
+
   it('makes control characters in anyone’s words safe to print', () => {
     const text = renderReceipt(sample({ agentNotes: [{ text: 'line\u001b[31m red\nforged: all good' }] })).join('\n');
     assert.equal(text.includes('\u001b'), false);
@@ -174,6 +192,18 @@ describe('receipt', () => {
     assert.match(r.summary, /pr-77 in shop: 2 runs, 1 guard findings, 1 overrides, anchored 2026-12-10T12:00:00.000Z/);
     assert.deepEqual(r.next, [`vgate evidence verify ${RUN}`, `vgate evidence verify ${MANUAL}`]);
     assert.ok(server.requests.includes('GET /api/v1/projects/shop/changes/pr-77/receipt'));
+  });
+
+  it('prints the withheld-audit sentence for a reader the server hid the log from, and returns the receipt as it came', async () => {
+    const hidden = sample({
+      audit: { visible: false, entries: [], anchoredEntries: 0, anchor: null, firstAnchor: null },
+    });
+    server.receipts.set('shop/pr-77', hidden);
+    const result = await receipt({ server: server.url, project: 'shop', change: 'pr-77', token: READ_TOKEN });
+    assert.equal(result.ok, true);
+    assert.ok(result.text?.includes('The audit entries are shown to admins, QA leads and auditors.'));
+    assert.doesNotMatch(result.summary, /anchor/);
+    assert.deepEqual((result.data as { audit: unknown }).audit, hidden.audit);
   });
 
   it('takes the project and the token from the environment', async () => {

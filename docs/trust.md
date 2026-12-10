@@ -151,6 +151,9 @@ For a change (a pull request or branch), the server assembles `vgate.trust-recei
 - human sign-offs and any override of an agent's failed verification, with the comment and role at the time;
 - acceptance criteria counts, mutation scores, and the agent's own notes (labelled as its words);
 - the audit entries about the change, with sequence numbers and short hashes, and the anchor covering them.
+  These are shown only to readers who may read the audit log on its own (admin, QA lead, auditor, and a read token
+  made for an auditor). For anyone else `audit.visible` is `false`, the log and the anchors are not read at all, and
+  the receipt says "The audit entries are shown to admins, QA leads and auditors." in their place.
 
 ```bash
 vgate receipt pr-77 --project shop          # plain text

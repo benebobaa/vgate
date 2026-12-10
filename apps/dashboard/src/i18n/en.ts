@@ -1775,6 +1775,7 @@ export const en = {
     agentSays: 'The agent says',
     transcript: 'Agent transcript',
     auditTitle: 'Audit log',
+    auditHidden: 'The audit entries are shown to admins, QA leads and auditors.',
     auditLead: (n: number, covered: number) =>
       `${n} ${s(n, 'entry records', 'entries record')} what happened to this change; ${covered} ${s(covered, 'is', 'are')} covered by an anchor.`,
     colSeq: 'Entry',

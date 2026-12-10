@@ -22,6 +22,7 @@ import {
   verificationDoc,
   verificationManifest,
   world,
+  type Reply,
   type Runner,
   type World,
 } from './helpers.ts';
@@ -747,6 +748,63 @@ describe('the trust receipt', () => {
     const outsider = await w.person(null);
     assert.equal((await outsider.client.get('/projects/shop/changes/pr-77/receipt')).status, 404);
     assert.equal((await new Client(w.server.url).get('/projects/shop/changes/pr-77/receipt')).status, 401);
+  });
+
+  test('the audit entries are shown only to whoever may read the audit log on its own', async () => {
+    const auditor = await w.person('auditor');
+    const tokens = async (role?: 'auditor') => {
+      const made = await w.admin.post('/projects/shop/tokens', {
+        name: `receipt ${role ?? 'stakeholder'}`,
+        expiresInDays: 7,
+        ...(role ? { role } : {}),
+      });
+      assertStatus(made, 201);
+      return bearer(w, made.body.token);
+    };
+    const admin = w.admin;
+    // The hidden case is a real test only if the log holds entries about this change.
+    const known = (await lead.client.get('/projects/shop/changes/pr-77/receipt')).body;
+    assert.ok(known.audit.entries.length >= 8, 'the change has audit entries');
+    assert.ok(known.audit.entries.every((e: { target: string }) => /^(run|bundle|job):/.test(e.target)));
+
+    const seen: [string, { get(path: string): Promise<Reply> }, boolean][] = [
+      ['admin', admin, true],
+      ['qa_lead', lead.client, true],
+      ['auditor member', auditor.client, true],
+      ['auditor read token', await tokens('auditor'), true],
+      ['engineer', engineer.client, false],
+      ['stakeholder', stakeholder.client, false],
+      ['stakeholder read token', await tokens(), false],
+    ];
+    for (const [who, client, mayRead] of seen) {
+      const reply = await client.get('/projects/shop/changes/pr-77/receipt');
+      assertStatus(reply, 200);
+      const audit = reply.body.audit;
+      assert.equal(audit.visible, mayRead, who);
+      // The rule is the audit log's own: whoever may not read /audit is not told its entries here either.
+      assert.equal((await client.get('/projects/shop/audit')).status === 200, mayRead, `${who}: GET /audit`);
+      if (mayRead) {
+        assert.equal(audit.entries.length, known.audit.entries.length, who);
+        assert.ok(
+          audit.entries.every((e: { hash: string }) => /^[0-9a-f]{64}$/.test(e.hash)),
+          who,
+        );
+      } else {
+        assert.deepEqual(
+          audit,
+          { visible: false, entries: [], anchoredEntries: 0, anchor: null, firstAnchor: null },
+          who,
+        );
+        assert.equal(reply.body.summary.anchoredAt, null, who);
+        // Nothing of the log leaks through the rest of the receipt either: no hash of an entry, no entry sequence.
+        const text = JSON.stringify(reply.body);
+        for (const e of known.audit.entries)
+          assert.ok(!text.includes(e.hash), `${who} sees the hash of entry ${e.seq}`);
+        // The rest of the receipt is what they may read anyway: the runs, the guard, the sign-offs.
+        assert.equal(reply.body.runs.length, known.runs.length, who);
+        assert.equal(reply.body.approvals.length, known.approvals.length, who);
+      }
+    }
   });
 });
 
