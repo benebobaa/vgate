@@ -1,7 +1,7 @@
-/** Stats (the quality numbers) and the audit log. */
+/** Stats (the quality numbers) and a project's audit log (the chain's own endpoints are in routes/audit.ts). */
 import type { Hono } from 'hono';
-import { auditEntryJson, auditHead, verifyChain, type AuditRow } from '../audit.ts';
-import { projectFor, requireInstanceAdmin } from '../auth.ts';
+import { auditEntryJson, type AuditRow } from '../audit.ts';
+import { projectFor } from '../auth.ts';
 import { badRequest } from '../errors.ts';
 import { decodeCursor, encodeCursor, limitParam, slugParam, type AppEnv, type Deps } from '../http.ts';
 
@@ -76,23 +76,5 @@ export function statsAndAuditRoutes(api: Hono<AppEnv>, deps: Deps): void {
       items: page.map(auditEntryJson),
       nextCursor: rows.length > limit ? encodeCursor(Number(page[page.length - 1].seq)) : null,
     });
-  });
-
-  api.get('/audit/head', async (c) => {
-    requireInstanceAdmin(c);
-    return c.json(await auditHead(db));
-  });
-
-  api.get('/audit/verify', async (c) => {
-    requireInstanceAdmin(c);
-    const seq = c.req.query('seq');
-    const hash = c.req.query('hash');
-    if ((seq === undefined) !== (hash === undefined)) throw badRequest('Pass both seq and hash of an exported head.');
-    let anchor: { seq: number; hash: string } | undefined;
-    if (seq !== undefined && hash !== undefined) {
-      if (!/^\d{1,18}$/.test(seq) || !/^[0-9a-f]{64}$/.test(hash)) throw badRequest('seq and hash are not valid.');
-      anchor = { seq: Number(seq), hash };
-    }
-    return c.json(await verifyChain(db, anchor));
   });
 }

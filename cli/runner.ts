@@ -221,6 +221,8 @@ export interface HttpResponse {
   status: number;
   headers: IncomingHttpHeaders;
   body: string;
+  /** The raw bytes, only when the request asked for them (`binary`): `body` decodes as UTF-8 and would damage a file. */
+  bytes?: Buffer;
 }
 
 /** The request never got an answer: refused, reset, timed out, unknown host. */
@@ -254,6 +256,8 @@ export interface HttpInit {
   stream?: () => Readable;
   /** Idle timeout of the socket. */
   timeoutMs?: number;
+  /** Keep the answer's raw bytes in `bytes` (a file, a time stamp) besides the UTF-8 `body`. */
+  binary?: boolean;
   /** Cancels the request immediately when aborted. */
   signal?: AbortSignal;
 }
@@ -296,7 +300,13 @@ export function httpRequest(url: string, init: HttpInit): Promise<HttpResponse> 
         if (settled) return;
         settled = true;
         cleanup();
-        resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') });
+        const bytes = Buffer.concat(chunks);
+        resolve({
+          status: res.statusCode ?? 0,
+          headers: res.headers,
+          body: bytes.toString('utf8'),
+          ...(init.binary ? { bytes } : {}),
+        });
       });
     });
     const onAbort = () => {

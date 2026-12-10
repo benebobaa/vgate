@@ -50,6 +50,10 @@ const router = createBrowserRouter([
           import('./pages/criteria/ReleaseCriteriaPrint.tsx').then((m) => ({ Component: m.ReleaseCriteriaPrint })),
       },
       {
+        path: 'p/:slug/changes/:changeId/receipt/print',
+        lazy: () => import('./pages/trust/ReceiptPrint.tsx').then((m) => ({ Component: m.ReceiptPrint })),
+      },
+      {
         path: 'p/:slug/releases/:version/journeys/print',
         lazy: () =>
           import('./pages/journeys/ReleaseJourneysPrint.tsx').then((m) => ({ Component: m.ReleaseJourneysPrint })),

@@ -164,7 +164,7 @@ export interface World {
   slug: string;
   /** Creates a user with a password and, with a role, makes them a member of `shop`. Returns a signed-in client. */
   person(
-    role: 'admin' | 'qa_lead' | 'engineer' | 'stakeholder' | null,
+    role: 'admin' | 'qa_lead' | 'engineer' | 'stakeholder' | 'auditor' | null,
     options?: { instanceAdmin?: boolean },
   ): Promise<{ client: Client; id: string; email: string }>;
 }
