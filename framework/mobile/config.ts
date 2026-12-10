@@ -8,6 +8,7 @@ import {
   A11Y_RULES,
   DEVICE_NAME,
   type AndroidDevice,
+  type AndroidHardware,
   type IosDevice,
   type MobileConfig,
   type MobilePlatformConfig,
@@ -96,15 +97,29 @@ function deviceName(value: unknown, where: string, seen: Set<string>): string {
   return name;
 }
 
-function platform<D>(
+interface HardwareParser<H> {
+  parse: (raw: Raw, where: string, seen: Set<string>) => H;
+}
+
+function platform<D, H = never>(
   raw: unknown,
   dir: string,
   where: string,
   extension: '.apk' | '.app',
   device: (raw: Raw, where: string, seen: Set<string>) => D,
-): MobilePlatformConfig<D> {
+  hardware?: HardwareParser<H>,
+): MobilePlatformConfig<D, H> {
   const p = mapping(raw, where);
-  onlyKeys(p, ['appId', 'app', 'build', 'devices'], where);
+  if (!hardware && p.hardware !== undefined)
+    fail(
+      `${where}.hardware`,
+      'real iPhones come through a device farm: Maestro has no official support for physical iOS devices, and vgate does not drive one',
+    );
+  onlyKeys(
+    p,
+    hardware ? ['appId', 'app', 'build', 'devices', 'hardware'] : ['appId', 'app', 'build', 'devices'],
+    where,
+  );
   const appId = str(p.appId, `${where}.appId`);
   if (!APP_ID.test(appId)) fail(`${where}.appId`, `"${appId}" is not an application id (letters, digits, . - _)`);
   const appPath = str(p.app, `${where}.app`);
@@ -120,12 +135,23 @@ function platform<D>(
     // Missing is fine: `build` produces it.
   }
   const build = p.build === undefined ? undefined : str(p.build, `${where}.build`);
-  if (!Array.isArray(p.devices) || p.devices.length === 0) fail(`${where}.devices`, 'must list at least one device');
+  if (p.hardware !== undefined && !Array.isArray(p.hardware))
+    fail(`${where}.hardware`, 'must be a list of real devices');
+  const hardwareRaw: unknown[] = Array.isArray(p.hardware) ? p.hardware : [];
+  // A service that is all real devices has no emulators to list.
+  if ((!Array.isArray(p.devices) || p.devices.length === 0) && hardwareRaw.length === 0)
+    fail(`${where}.devices`, `must list at least one device${hardware ? ' (or a hardware entry)' : ''}`);
+  if (p.devices !== undefined && !Array.isArray(p.devices)) fail(`${where}.devices`, 'must be a list');
   const seen = new Set<string>();
-  const devices = p.devices.map((d: unknown, i) =>
+  const devices = ((p.devices as unknown[] | undefined) ?? []).map((d: unknown, i) =>
     device(mapping(d, `${where}.devices[${i}]`), `${where}.devices[${i}]`, seen),
   );
-  return { appId, app, build, devices };
+  const result: MobilePlatformConfig<D, H> = { appId, app, build, devices };
+  if (hardware)
+    result.hardware = hardwareRaw.map((h, i) =>
+      hardware.parse(mapping(h, `${where}.hardware[${i}]`), `${where}.hardware[${i}]`, seen),
+    );
+  return result;
 }
 
 const android = (raw: Raw, where: string, seen: Set<string>): AndroidDevice => {
@@ -137,6 +163,35 @@ const android = (raw: Raw, where: string, seen: Set<string>): AndroidDevice => {
   const profile = str(raw.profile, `${where}.profile`, 'pixel_7');
   if (!PROFILE.test(profile)) fail(`${where}.profile`, `"${profile}" is not an avdmanager device profile id`);
   return { name, api, profile };
+};
+
+const printable = (text: string): boolean => text.length <= 100 && !CONTROL.test(text);
+
+const androidHardware: HardwareParser<AndroidHardware> = {
+  parse(raw, where, seen) {
+    onlyKeys(raw, ['name', 'match'], where);
+    const name = deviceName(raw.name, where, seen);
+    if (raw.match === undefined) fail(`${where}.match`, 'is required: the model (and optionally manufacturer, minOs)');
+    const match = mapping(raw.match, `${where}.match`);
+    onlyKeys(match, ['model', 'manufacturer', 'minOs'], `${where}.match`);
+    const model = str(match.model, `${where}.match.model`).trim();
+    if (!printable(model)) fail(`${where}.match.model`, 'must be the exact ro.product.model, e.g. SM-A155F');
+    const manufacturer =
+      match.manufacturer === undefined ? undefined : str(match.manufacturer, `${where}.match.manufacturer`).trim();
+    if (manufacturer !== undefined && !printable(manufacturer))
+      fail(`${where}.match.manufacturer`, 'must be the ro.product.manufacturer, e.g. samsung');
+    const minOs = match.minOs;
+    if (minOs !== undefined && (typeof minOs !== 'number' || !Number.isInteger(minOs) || minOs < 1 || minOs > 99))
+      fail(`${where}.match.minOs`, 'must be an Android major version, an integer such as 14');
+    return {
+      name,
+      match: {
+        model,
+        ...(manufacturer !== undefined ? { manufacturer } : {}),
+        ...(minOs !== undefined ? { minOs } : {}),
+      },
+    };
+  },
 };
 
 const ios = (raw: Raw, where: string, seen: Set<string>): IosDevice => {
@@ -184,7 +239,10 @@ export function parseMobile(raw: unknown, serviceDir: string, where = 'service.y
     flows,
     locale,
     timezone: timezone(m.timezone, `${where}.timezone`),
-    android: m.android === undefined ? undefined : platform(m.android, serviceDir, `${where}.android`, '.apk', android),
+    android:
+      m.android === undefined
+        ? undefined
+        : platform(m.android, serviceDir, `${where}.android`, '.apk', android, androidHardware),
     ios: m.ios === undefined ? undefined : platform(m.ios, serviceDir, `${where}.ios`, '.app', ios),
     a11y: {
       labels: bool(a11yRaw.labels, `${where}.a11y.labels`, true) && !off.has('labels'),

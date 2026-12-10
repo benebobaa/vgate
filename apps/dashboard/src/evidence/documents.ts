@@ -37,6 +37,14 @@ export interface MobileDeviceFact {
   /** Not run because the platform is unsupported or unselected on that machine (not a failure). */
   skipped?: boolean;
   reason?: string;
+  /** A real device (M8), not an emulator or simulator. */
+  hardware?: boolean;
+  manufacturer?: string;
+  /** The build fingerprint of a real device that ran. */
+  build?: string;
+  /** The first 12 hex digits of the serial's SHA-256, never the serial. */
+  serial?: string;
+  api?: number;
 }
 export interface MobileFlowFact {
   platform?: Loose<'android' | 'ios'>;
@@ -498,7 +506,9 @@ export function mobileTone(mobile: MobileFactsDoc, verdict?: string): 'failed' |
   // unsupported or unselected platform) only makes the run partial.
   const deviceFailed = list(mobile.devices).some((d) => d.ran !== true && d.skipped !== true);
   if (flowsFailed || deviceFailed || (num(mobile.a11y) ?? 0) > 0 || (crashed && verdict !== 'pass')) return 'failed';
-  if (crashed || list(mobile.devices).some((d) => d.ran !== true)) return 'attention';
+  // A real device that was not selected is opt-in (docs/mobile.md): it does not make the run look partial.
+  if (crashed || list(mobile.devices).some((d) => d.ran !== true && !(d.hardware === true && d.skipped === true)))
+    return 'attention';
   return undefined;
 }
 

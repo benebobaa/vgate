@@ -196,12 +196,26 @@ function MobileBlock({ mobile, verdict }: { mobile: MobileFactsDoc; verdict: str
                         <Mono>{g.name}</Mono>
                       </th>
                       <td>{g.platform}</td>
-                      <td>{str(g.device?.model) || m.noModel}</td>
+                      <td>
+                        {str(g.device?.model) || m.noModel}
+                        {g.device?.hardware === true && (
+                          <>
+                            {' '}
+                            <ToneBadge tone="neutral" size="sm">
+                              {m.hardware}
+                            </ToneBadge>
+                          </>
+                        )}
+                      </td>
                       <td>{str(g.device?.os) || m.noModel}</td>
                       <td>
                         {g.device?.ran === true ? (
                           <ToneBadge tone="passed" size="sm">
                             {m.ran}
+                          </ToneBadge>
+                        ) : g.device?.hardware === true && g.device?.skipped === true ? (
+                          <ToneBadge tone="neutral" size="sm">
+                            {m.notSelected}
                           </ToneBadge>
                         ) : (
                           <>

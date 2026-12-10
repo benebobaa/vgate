@@ -83,6 +83,7 @@ import { changeSet, computeAffected, serviceMigrationDirs } from './affected.ts'
 import { staleTree, treeState, type TreeState } from './commit.ts';
 import { compatFor, serviceSources, type CompatResult } from './compat.ts';
 import { configFor, describeMissing, type ConfigResult } from './config-check.ts';
+import { hardwareNotSelected, hardwareSelectedIn } from '../framework/mobile/facts.ts';
 import { STEPS, type Verdict } from './gate.ts';
 import { git, type Finding, type GuardReport } from './guard.ts';
 import type { KnownFailureHit, TestFailure } from './junit.ts';
@@ -904,7 +905,8 @@ function judgeGate(
   return { gate: 'pass' };
 }
 
-function declaredMobileDevices(project: ProjectConfig, service: string): string[] {
+/** The devices the service declares: emulators and simulators always, real devices only when `hardware` is asked for. */
+function declaredMobileDevices(project: ProjectConfig, service: string, hardware = false): string[] {
   const file = join(project.servicesDir, service, 'service.yaml');
   if (!existsSync(file)) return [];
   try {
@@ -923,6 +925,13 @@ function declaredMobileDevices(project: ProjectConfig, service: string): string[
         }
       }
     }
+    // Real devices are opt-in: they are demanded only when a verdict selected them (docs/mobile.md, "Real devices").
+    const real = (mobile.android as Record<string, unknown> | undefined)?.hardware;
+    if (hardware && Array.isArray(real))
+      for (const h of real) {
+        const name = h && typeof h === 'object' ? (h as Record<string, unknown>).name : undefined;
+        if (typeof name === 'string') keys.push(`android ${name} (real device)`);
+      }
     return keys;
   } catch {
     return [];
@@ -1018,11 +1027,15 @@ function judgeMobileGate(
     };
   }
 
-  const declared = new Set<string>(declaredMobileDevices(project, service));
+  // Real devices count only from verdicts that selected them: a verdict without hardware says nothing about it, so a
+  // merge of a PR-gate verdict and a hardware verdict demands the phones, and a merge of PR-gate verdicts never does.
+  const hardwareSelected = current.some((v) => hardwareSelectedIn(v.mobile!));
+  const declared = new Set<string>(declaredMobileDevices(project, service, hardwareSelected));
   const ran = new Set<string>();
   for (const v of current) {
     for (const d of v.mobile!.devices) {
-      const key = `${d.platform} ${d.name}`;
+      if (hardwareNotSelected(d)) continue;
+      const key = `${d.platform} ${d.name}${d.hardware ? ' (real device)' : ''}`;
       declared.add(key);
       if (d.ran) ran.add(key);
     }

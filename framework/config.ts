@@ -3,11 +3,13 @@ import { resolve } from 'node:path';
 import { parse } from 'yaml';
 import { JUDGE_SECRET, withoutJudgeSecrets } from '../packages/verification/secrets.ts';
 import { parseDependencies, type DependencyConfig } from './deps/config.ts';
+import { parseTerminals, type TerminalConfig } from './terminal/config.ts';
 import { parseEnvironment, type EnvironmentDecl } from './env/declare.ts';
 import { readState } from './env/lifecycle.ts';
 import { hasPlaceholders, resolveDeep } from './env/placeholders.ts';
 import { project, readProject } from './project.ts';
 import { parseMobile } from './mobile/config.ts';
+import { parseSms, type SmsConfig } from './sms/config.ts';
 import type { MobileConfig } from './mobile/types.ts';
 import { parseUi, type UiConfig } from './ui/config.ts';
 
@@ -178,8 +180,14 @@ export interface EnvironmentConfig {
   canary?: CanaryConfig;
   /** What the service talks to besides its database: stubbed providers, Kafka, Redis, toxiproxy (deps/config.ts). */
   dependencies?: Record<string, DependencyConfig>;
+  /** Payment terminals and ATMs vgate plays against a service that is itself an ISO 8583 host (docs/terminals.md). */
+  terminals?: Record<string, TerminalConfig>;
+  /** Absolute path of a YAML file of invented test cards for the terminals (docs/terminals.md). */
+  cards?: string;
   /** Signed webhooks the tests send to the service, by provider name (docs/webhooks.md). */
   webhooks?: Record<string, WebhookConfig>;
+  /** Where a stage environment's one-time codes are read from: a SIM that a `vgate sim-agent` watches (docs/otp.md). */
+  sms?: SmsConfig;
   /**
    * Set when the service declares an `environment` (docs/environments.md): whether this run's environment is up, so
    * its `{name.key}` placeholders above are resolved. Down, they stay as written and nothing answers at baseUrl.
@@ -512,6 +520,7 @@ export function loadService(
       declared,
       users,
       webhooks: env.webhooks === undefined ? undefined : (record(env.webhooks) as EnvironmentConfig['webhooks']),
+      sms: parseSms(env.sms, `${name} service.yaml environments.${envName}.sms`),
       disposable: env.disposable === true,
       allowWrites: parseAllowWrites(env.allowWrites, `${name} service.yaml environments.${envName}.allowWrites`),
       allowLoad: (() => {
@@ -527,6 +536,8 @@ export function loadService(
         env.disposable === true,
         `${name} service.yaml environments.${envName}.dependencies`,
       ),
+      terminals: parseTerminals(env.terminals, dir, `${name} service.yaml environments.${envName}.terminals`),
+      cards: env.cards === undefined ? undefined : resolve(dir, required(text(env.cards), 'cards')),
     },
     environment,
   };

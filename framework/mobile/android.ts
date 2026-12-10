@@ -197,7 +197,7 @@ const bcp47 = (locale: string): string => locale.replace('_', '-');
 
 export class AndroidDriver implements DeviceDriver<AndroidDevice> {
   readonly platform = 'android' as const;
-  constructor(private readonly o: DriverOptions) {}
+  constructor(protected readonly o: DriverOptions) {}
 
   unsupported(): string | undefined {
     return this.o.platform === 'linux' || this.o.platform === 'darwin'
@@ -205,15 +205,15 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
       : `Android emulators run on Linux or macOS, not ${this.o.platform}`;
   }
 
-  private tools(): AndroidTools {
+  protected tools(): AndroidTools {
     return androidTools(this.o.env);
   }
 
-  private async adb(device: string, args: string[], timeoutMs = 60_000) {
+  protected async adb(device: string, args: string[], timeoutMs = 60_000) {
     return this.o.exec.run(this.tools().adb, ['-s', device, ...args], { timeoutMs });
   }
 
-  private async shell(device: string, command: string, timeoutMs = 60_000) {
+  protected async shell(device: string, command: string, timeoutMs = 60_000) {
     return this.adb(device, ['shell', command], timeoutMs);
   }
 
@@ -400,7 +400,7 @@ export class AndroidDriver implements DeviceDriver<AndroidDevice> {
     };
   }
 
-  private async readDensity(serial: string): Promise<number | undefined> {
+  protected async readDensity(serial: string): Promise<number | undefined> {
     const out = (await this.shell(serial, 'wm density')).stdout;
     const override = /Override density:\s*(\d+)/.exec(out)?.[1];
     const physical = /Physical density:\s*(\d+)/.exec(out)?.[1];

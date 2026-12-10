@@ -9,15 +9,16 @@ import { join, relative } from 'node:path';
 import { parseAllDocuments } from 'yaml';
 import { parseTestcases } from '../../cli/junit.ts';
 import type { ServiceConfig } from '../config.ts';
-import type { DeviceDriver } from './driver.ts';
+import { hardwareOf, type DeviceDriver } from './driver.ts';
 import type { Executor } from './exec.ts';
 import { a11yFindings, crashFindings, parseHierarchy } from './findings.ts';
 import { listFlows, type Flow } from './flows.ts';
 import { buildFacts } from './facts.ts';
+import { maskSerial } from './hardware.ts';
 import type { MobileState, StateDevice } from './lifecycle.ts';
 import { runFlow, viewHierarchy, type MaestroInstall } from './maestro.ts';
 import type { FlowResult, MobileConfig, MobileFacts, MobileFinding, MobilePlatform } from './types.ts';
-import { MOBILE_PLATFORMS } from './types.ts';
+import { HARDWARE_NOT_SELECTED, MOBILE_PLATFORMS } from './types.ts';
 
 export interface RunOptions {
   svc: ServiceConfig;
@@ -31,6 +32,8 @@ export interface RunOptions {
   baseUrl: string;
   log: (line: string) => void;
   flowTimeoutMs?: number;
+  /** Real devices are selected (`--hardware`): the entries of `mobile.android.hardware` run; otherwise they are skipped. */
+  hardware?: boolean;
 }
 
 export interface RunResult {
@@ -109,6 +112,9 @@ export function deviceFacts(
   mobile: MobileConfig,
   state: MobileState | undefined,
   driver: (platform: MobilePlatform) => DeviceDriver,
+  hardware = false,
+  /** Real devices `up` recorded that could not be found again now: `<platform> <name>` -> why. */
+  unresolved: ReadonlyMap<string, string> = new Map(),
 ): { facts: MobileFacts['devices']; ran: StateDevice[] } {
   const facts: MobileFacts['devices'] = [];
   const ran: StateDevice[] = [];
@@ -116,30 +122,67 @@ export function deviceFacts(
     const cfg = mobile[platform];
     if (!cfg) continue;
     const unsupported = driver(platform).unsupported();
-    for (const declared of cfg.devices) {
-      const up = state?.devices.find((d) => d.platform === platform && d.name === declared.name);
-      const failed = state?.failed.find((d) => d.platform === platform && d.name === declared.name);
+    const declared: Array<{ name: string; hardware: boolean }> = [
+      ...cfg.devices.map((d) => ({ name: d.name, hardware: false })),
+      ...(cfg.hardware ?? []).map((d) => ({ name: d.name, hardware: true })),
+    ];
+    for (const entry of declared) {
+      const up = state?.devices.find((d) => d.platform === platform && d.name === entry.name);
+      const failed = state?.failed.find((d) => d.platform === platform && d.name === entry.name);
+      const tag = entry.hardware ? { hardware: true as const } : {};
       if (unsupported)
         facts.push({
           platform,
-          name: declared.name,
+          name: entry.name,
           model: '',
           os: '',
           ran: false,
           skipped: true,
           reason: unsupported,
+          ...tag,
         });
-      else if (!up || failed)
+      else if (entry.hardware && !hardware)
+        // Hardware is opt-in: not selected is skipped, and does not make the gate partial.
         facts.push({
           platform,
-          name: declared.name,
+          name: entry.name,
+          model: '',
+          os: '',
+          ran: false,
+          skipped: true,
+          reason: HARDWARE_NOT_SELECTED,
+          ...tag,
+        });
+      else if (!up || failed || unresolved.has(`${platform} ${entry.name}`))
+        facts.push({
+          platform,
+          name: entry.name,
           model: up?.model ?? '',
           os: up?.os ?? '',
           ran: false,
-          reason: failed?.reason ?? 'not brought up: run vgate up',
+          reason:
+            failed?.reason ??
+            unresolved.get(`${platform} ${entry.name}`) ??
+            `not brought up: run vgate up${entry.hardware ? ' --hardware' : ''}`,
+          ...tag,
         });
       else {
-        facts.push({ platform, name: declared.name, model: up.model, os: up.os, ran: true });
+        facts.push({
+          platform,
+          name: entry.name,
+          model: up.model,
+          os: up.os,
+          ran: true,
+          ...tag,
+          ...(entry.hardware
+            ? {
+                manufacturer: up.manufacturer,
+                build: up.build,
+                serial: up.serial,
+                api: up.api,
+              }
+            : {}),
+        });
         ran.push(up);
       }
     }
@@ -147,11 +190,37 @@ export function deviceFacts(
   return { facts, ran };
 }
 
+/**
+ * The state's real devices with their serials found again among the attached devices (the state holds only hashes).
+ * A phone that cannot be found is not run: the reason goes with the device's facts.
+ */
+async function resolveHardware(
+  state: MobileState | undefined,
+  driver: (platform: MobilePlatform) => DeviceDriver,
+): Promise<{ state: MobileState | undefined; unresolved: Map<string, string> }> {
+  const unresolved = new Map<string, string>();
+  if (!state) return { state, unresolved };
+  const devices: StateDevice[] = [];
+  for (const device of state.devices) {
+    if (!device.hardware) {
+      devices.push(device);
+      continue;
+    }
+    const hw = hardwareOf(driver(device.platform));
+    const found = hw ? await hw.resolveHardware(device) : { problem: 'this machine cannot drive real devices' };
+    if ('problem' in found) unresolved.set(`${device.platform} ${device.name}`, found.problem);
+    devices.push('id' in found ? { ...device, id: found.id } : device);
+  }
+  return { state: { ...state, devices }, unresolved };
+}
+
 export async function runMobile(o: RunOptions): Promise<RunResult> {
   const mobile = o.svc.mobile as MobileConfig;
   const { reportsDir, log } = o;
   const flows: Flow[] = listFlows(mobile.flows);
-  const { facts: deviceList, ran } = deviceFacts(mobile, o.state, o.driver);
+  const hardware = o.hardware === true;
+  const found = hardware ? await resolveHardware(o.state, o.driver) : { state: o.state, unresolved: new Map() };
+  const { facts: deviceList, ran } = deviceFacts(mobile, found.state, o.driver, hardware, found.unresolved);
 
   // This run's evidence only: an earlier run's reports must not stand in for it.
   rmSync(join(reportsDir, 'mobile'), { recursive: true, force: true });
@@ -172,19 +241,28 @@ export async function runMobile(o: RunOptions): Promise<RunResult> {
     const cfg = mobile[device.platform]!;
     const appBase = appBaseUrl(device.platform, o.baseUrl);
     const rules = { labels: mobile.a11y.labels, touchTargets: mobile.a11y.touchTargets };
+    // A real device's serial never reaches a log, a note or a reason: only its hash does.
+    const real = device.hardware === true;
+    const say = (line: string) => log(real ? maskSerial(line, device.id) : line);
+    const note = (line: string) => notes.push(real ? maskSerial(line, device.id) : line);
+    /** Why a real device can no longer be driven (it went offline): every flow from then on is an error. */
+    let lost: string | undefined;
+    const checkReachable = async () => {
+      if (!real || lost !== undefined || !driver.unreachable) return;
+      try {
+        lost = await driver.unreachable(device);
+      } catch (error) {
+        lost = `could not be checked: ${(error as Error).message}`;
+      }
+      if (lost !== undefined) note(`${device.platform} ${device.name}: ${lost}`);
+    };
     for (const flow of flows) {
       const ctx = { platform: device.platform, device: device.name, flow: flow.name };
       const junitFile = join(reportsDir, 'junit', junitName(device.platform, device.name, flow.name));
       const outputDir = join(reportsDir, 'test-results', 'mobile', `${device.platform}-${device.name}`, flow.name);
       mkdirSync(outputDir, { recursive: true });
       const label = `${device.platform} ${device.name} ${flow.name}`;
-
-      const header = flowHeaderAppId(flow.file);
-      if (header.error || (header.appId !== cfg.appId && header.appId !== '${VGATE_APP_ID}')) {
-        const why =
-          header.error ??
-          `flow appId "${header.appId}" does not match platform appId "${cfg.appId}" (or "\${VGATE_APP_ID}")`;
-        notes.push(`${label}: ${why}`);
+      const errored = (why: string) => {
         flowFacts.push({
           platform: device.platform,
           device: device.name,
@@ -192,8 +270,42 @@ export async function runMobile(o: RunOptions): Promise<RunResult> {
           result: 'error',
           screenshots: 0,
         });
-        log(`${label}: error (${why})`);
+        say(`${label}: error (${why})`);
+      };
+
+      // A real phone can be unplugged at any time: a flow is never run on, or counted for, a device that is gone.
+      await checkReachable();
+      if (lost !== undefined) {
+        errored(lost);
         continue;
+      }
+
+      const header = flowHeaderAppId(flow.file);
+      if (header.error || (header.appId !== cfg.appId && header.appId !== '${VGATE_APP_ID}')) {
+        const why =
+          header.error ??
+          `flow appId "${header.appId}" does not match platform appId "${cfg.appId}" (or "\${VGATE_APP_ID}")`;
+        note(`${label}: ${why}`);
+        flowFacts.push({
+          platform: device.platform,
+          device: device.name,
+          flow: flow.name,
+          result: 'error',
+          screenshots: 0,
+        });
+        say(`${label}: error (${why})`);
+        continue;
+      }
+
+      // A real device starts every flow with the app stopped and its data cleared: it is not an emulator wiped by `up`.
+      if (real && driver.prepareFlow) {
+        try {
+          await driver.prepareFlow(device, cfg.appId);
+        } catch (error) {
+          note(`${label}: ${(error as Error).message.split('\n')[0].slice(0, 300)}`);
+          errored('the app could not be reset on the device, so the flow was not run');
+          continue;
+        }
       }
 
       let collectionFailed = false;
@@ -202,7 +314,7 @@ export async function runMobile(o: RunOptions): Promise<RunResult> {
           return await run();
         } catch (error) {
           collectionFailed = true;
-          notes.push(`${label}: ${what} could not be read: ${(error as Error).message.split('\n')[0].slice(0, 200)}`);
+          note(`${label}: ${what} could not be read: ${(error as Error).message.split('\n')[0].slice(0, 200)}`);
           return undefined;
         }
       };
@@ -230,7 +342,7 @@ export async function runMobile(o: RunOptions): Promise<RunResult> {
         const tree = view.code === 0 ? parseHierarchy(view.stdout) : undefined;
         if (!tree) {
           collectionFailed = true;
-          notes.push(`${label}: no view hierarchy, accessibility of its last screen was not checked`);
+          note(`${label}: no view hierarchy, accessibility of its last screen was not checked`);
         } else {
           const touch = rules.touchTargets
             ? await collect('the touch target size', () => driver.minTouchTarget(device))
@@ -243,8 +355,7 @@ export async function runMobile(o: RunOptions): Promise<RunResult> {
               unit: touch.unit,
             });
             findings.push(...checked.findings);
-            if (checked.capped)
-              notes.push(`${label}: more accessibility findings than are listed (the first 50 per rule)`);
+            if (checked.capped) note(`${label}: more accessibility findings than are listed (the first 50 per rule)`);
           } else if (rules.labels) {
             const checked = a11yFindings(ctx, tree, {
               rules: { labels: true, touchTargets: false },
@@ -253,25 +364,34 @@ export async function runMobile(o: RunOptions): Promise<RunResult> {
               unit: device.platform === 'android' ? 'dp' : 'pt',
             });
             findings.push(...checked.findings);
-            if (checked.capped)
-              notes.push(`${label}: more accessibility findings than are listed (the first 50 per rule)`);
+            if (checked.capped) note(`${label}: more accessibility findings than are listed (the first 50 per rule)`);
           }
         }
       }
 
       if (collectionFailed) result = 'error';
+      await checkReachable();
+      if (lost !== undefined) result = 'error';
 
       const screenshots = countScreenshots(outputDir);
       flowFacts.push({ platform: device.platform, device: device.name, flow: flow.name, result, screenshots });
-      log(`${label}: ${result} (${screenshots} screenshot${screenshots === 1 ? '' : 's'})`);
+      say(`${label}: ${result} (${screenshots} screenshot${screenshots === 1 ? '' : 's'})`);
       if (result !== 'pass') {
         const tail = `${ran1.stdout}\n${ran1.stderr}`
           .split('\n')
           .map((l) => l.trimEnd())
           .filter(Boolean)
           .slice(-12);
-        for (const line of tail) log(`    ${line}`);
-        if (ran1.timedOut) log('    (maestro timed out and was stopped)');
+        for (const line of tail) say(`    ${line}`);
+        if (ran1.timedOut) say('    (maestro timed out and was stopped)');
+      }
+    }
+    if (lost !== undefined) {
+      // The device ran some flows and then went away: it did not run, whatever the earlier flows said.
+      const fact = deviceList.find((d) => d.platform === device.platform && d.name === device.name);
+      if (fact) {
+        fact.ran = false;
+        fact.reason = maskSerial(lost, device.id);
       }
     }
   }

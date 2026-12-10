@@ -6,7 +6,7 @@
  */
 import { resolve } from 'node:path';
 import { kindOf } from '../env/catalog/index.ts';
-import type { DependencyDecl } from '../env/declare.ts';
+import { appPortKeys, type DependencyDecl } from '../env/declare.ts';
 import {
   planEnvironment,
   type AppUnit,
@@ -221,7 +221,10 @@ export function journeyPortKeys(journey: JourneyConfig): string[] {
       pushDepPorts(`${member.name}-${depName}`, dep.kind);
     }
   }
-  for (const member of journey.members) keys.push(`${member.name}-app`);
+  for (const member of journey.members) {
+    keys.push(`${member.name}-app`);
+    keys.push(...appPortKeys(member.environment.app, `${member.name}-app`));
+  }
   return keys;
 }
 

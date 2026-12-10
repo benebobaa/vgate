@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, describe, it } from 'node:test';
-import { stringify } from 'yaml';
+import { parse, stringify } from 'yaml';
 import { parseEnvironment } from '../env/declare.ts';
 import { EDGE_IMAGE, plan, projectName } from '../env/generate.ts';
 import { readJourney } from './config.ts';
@@ -127,6 +127,29 @@ function allocPorts(keys: string[]): (key: string) => number {
 }
 
 describe('planJourney (unit, no Docker)', () => {
+  it('publishes the named app ports of a member (docs/terminals.md) through its own front proxy', () => {
+    const root = makeProject();
+    const file = join(root, 'services/orders/service.yaml');
+    const doc = parse(readFileSync(file, 'utf8')) as { environment: { app: { ports?: Record<string, number> } } };
+    doc.environment.app.ports = { iso8583: 8583 };
+    writeFileSync(file, stringify(doc));
+    const journey = readJourney(root, 'checkout');
+    assert.ok(journeyPortKeys(journey).includes('orders-app.iso8583'));
+    const planned = planJourney({
+      journey,
+      runId: 'r1',
+      hostPort: allocPorts(journeyPortKeys(journey)),
+      subnet: '10.88.5.0/24',
+      envDir: '/tmp/journey-checkout',
+      appImages: { orders: 'vgate/orders-12345678-app:aaaa', payments: 'vgate/payments-12345678-app:bbbb' },
+      labels: journeyLabels(join(root, 'reports'), 'checkout'),
+      projectRoot: root,
+    });
+    assert.match(planned.members.orders.external.app.iso8583, /^127\.0\.0\.1:\d+$/);
+    assert.ok(planned.edgeConfig.some((p) => p.name === 'orders-app-iso8583' && p.upstream === 'orders-app:8583'));
+    assert.equal(planned.members.payments.external.app.iso8583, undefined);
+  });
+
   it('builds one compose project with prefixed names, one dns, one edge with -proxy-metrics, and labels', () => {
     const root = makeProject();
     const journey = readJourney(root, 'checkout');

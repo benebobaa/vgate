@@ -29,10 +29,11 @@ import { dastRule } from '../framework/dast/guard.ts';
 import { criteriaRule } from './criteria-guard.ts';
 import { invariantsRule } from './invariants-guard.ts';
 import { providerContractFiles, providerContractsRule } from './provider-contracts.ts';
+import { terminalContractsRule } from './terminal-contracts.ts';
 import { withoutJudgeSecrets } from '../packages/verification/secrets.ts';
 import { CLI, EXIT, UsageError, type Result } from './output.ts';
 
-export { criteriaRule, dastRule, invariantsRule, providerContractFiles, providerContractsRule };
+export { criteriaRule, dastRule, invariantsRule, providerContractFiles, providerContractsRule, terminalContractsRule };
 
 export const GUARD_FILE = 'reports/guard.json';
 
@@ -46,6 +47,7 @@ export type Rule =
   | 'criteria-changed'
   | 'journey-changed'
   | 'provider-contract-changed'
+  | 'terminal-contract-changed'
   | 'invariants-changed'
   | 'load-budget-loosened'
   | 'dast-acceptance-changed'
@@ -1279,6 +1281,27 @@ export function mobileConfigRule(file: string, base: string | undefined, head: s
           find(`mobile.ios.devices.${name}.runtime changed: ${shown(d0.runtime)} -> ${shown(d1.runtime)}`);
       }
     }
+    if (platform === 'android') {
+      // Real devices (docs/mobile.md): dropping an entry, or changing which phone it matches, weakens the stage gate.
+      const hardwareOf = (p: Record<string, unknown>) =>
+        Array.isArray(p.hardware)
+          ? p.hardware.filter((h): h is Record<string, unknown> => isObject(h) && typeof h.name === 'string')
+          : [];
+      const hardwareNow = new Map(hardwareOf(p1).map((h) => [h.name as string, h]));
+      for (const h0 of hardwareOf(p0)) {
+        const name = h0.name as string;
+        const h1 = hardwareNow.get(name);
+        if (!h1) {
+          find(`mobile.android.hardware: ${name} no longer runs the flows`);
+          continue;
+        }
+        const m0 = isObject(h0.match) ? h0.match : {};
+        const m1 = isObject(h1.match) ? h1.match : {};
+        for (const key of ['model', 'manufacturer', 'minOs'] as const)
+          if (m0[key] !== m1[key])
+            find(`mobile.android.hardware.${name}.match.${key} changed: ${shown(m0[key])} -> ${shown(m1[key])}`);
+      }
+    }
   }
   return result;
 }
@@ -1600,6 +1623,13 @@ export function guard(root: string, options: { service?: string; base: string | 
           readHead: (path) => repo.headFile(path),
           baseRecordings: sources(repo.baseFiles(`${svc}/deps/recordings`), (path) => repo.baseFile(path), /.*/),
           headRecordings: sources(repo.headFiles(`${svc}/deps/recordings`), (path) => repo.headFile(path), /.*/),
+        }),
+        terminalContractsRule({
+          serviceDir: svc,
+          baseServiceYaml: baseService,
+          headServiceYaml: headService,
+          readBase: (path) => repo.baseFile(path),
+          readHead: (path) => repo.headFile(path),
         }),
       );
     }

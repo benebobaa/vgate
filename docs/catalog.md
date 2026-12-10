@@ -39,6 +39,7 @@ read (the address on the host).
 | `cassandra`        | `cassandra:5.0.8`                                                   | an Apache Cassandra 5 node                                      | `cassandra` (framework/deps/cassandra)        |
 | `scylladb`         | `scylladb/scylla:2026.3.6`                                          | a ScyllaDB node (CQL)                                           | `cassandra` (framework/deps/cassandra)        |
 | `servicebus`       | `mcr.microsoft.com/azure-messaging/servicebus-emulator:2.0.1`       | Azure Service Bus (the emulator)                                | `servicebus` (framework/deps/servicebus)      |
+| `sms-sink`         | `node:24.23.0-alpine3.24`                                           | the SMS provider a service sends one-time codes through         | `sms` (docs/otp)                              |
 
 `image:` on a dependency replaces the default (for example with a mirror); the kind's options and exports stay the
 same.
@@ -515,6 +516,18 @@ created with `NetworkTopologyStrategy` and replication factor 1 (Scylla's tablet
 `--smp 1 --memory 512M --overprovisioned 1 --developer-mode 1`. Exports as for `cassandra`; `url` carries no
 `localDataCenter`. Test side and helper as for `cassandra` (fixture `cassandra`).
 
+### sms-sink
+
+vgate's own SMS provider stand-in (framework/sms), run as TypeScript by the pinned Node image from files vgate writes
+into the environment directory: no vgate image is published. The service's SMS provider base URL points at its `url`.
+Option: `twilio: false` switches the Twilio-shaped route off (the request gets `404` and is journaled); no other option
+is accepted. Exports: `url` (the provider API: `POST /sms`, and `POST /2010-04-01/Accounts/{AccountSid}/Messages.json`
+in Twilio's shape), `adminUrl` (the tests' API, on its own port), `host`, `port`. Healthy when its admin API answers
+(`GET /__admin/health`). A request that breaks the rules (a `to` that is not an E.164 number, a missing text) gets
+`400`, is never stored and is journaled as a `request-violation`. Test side `sms-sink` (`adminUrl: '{sms.adminUrl}'`),
+fixture `sms` (test-scoped: `expect`, `expectNone`, `mark`, `number`): docs/otp.md, which also covers the SIM agent that
+serves the same fixture at a stage gate.
+
 ### ftp
 
 An FTP server for drop folders. Options: `user` (default `vgate`), `password` (default `vgate-dev-password`), `folders`
@@ -681,5 +694,6 @@ The emulator cannot receive one message by name, so removing a matched message i
 | Cassandra, ScyllaDB                   | `cassandra-driver`                              | The Apache driver (Apache-2.0); ScyllaDB speaks CQL                                       |
 | FTP, FTPS                             | `basic-ftp`                                     | The maintained FTP client for Node (MIT, pure JavaScript, no dependencies, ships types)   |
 | Azure Service Bus                     | `rhea`                                          | AMQP 1.0 (already the Artemis/Classic helper's client); the Azure SDK is not needed       |
+| SMS sink, SIM agent                   | none                                            | Plain HTTP through `fetch`; the agent runs `mmcli` through the same executor as `adb`     |
 
 The SigV4 signer is held to AWS's own published example signature in the framework's self-tests.

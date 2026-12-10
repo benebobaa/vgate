@@ -1,0 +1,69 @@
+# An invented acquirer switch (the service under test is the host; vgate plays the terminal). ASCII frame, hex bitmap.
+iso8583: 1987
+frame: { prefix: 4, encoding: ascii }
+mti: { encoding: ascii }
+bitmap: { encoding: hex }
+fields:
+  2: { name: pan, type: n, length: 19, variable: LL, sensitive: pan }
+  3: { name: processingCode, type: n, length: 6 }
+  4: { name: amount, type: n, length: 12 }
+  7: { name: transmissionDateTime, type: n, length: 10, format: MMDDhhmmss }
+  11: { name: stan, type: n, length: 6 }
+  12: { name: localTime, type: n, length: 6, format: hhmmss }
+  13: { name: localDate, type: n, length: 4, format: MMDD }
+  14: { name: expiryDate, type: n, length: 4, format: YYMM }
+  22: { name: posEntryMode, type: n, length: 3 }
+  25: { name: posConditionCode, type: n, length: 2 }
+  35: { name: track2, type: z, length: 37, variable: LL }
+  37: { name: rrn, type: an, length: 12 }
+  39: { name: responseCode, type: an, length: 2 }
+  41: { name: terminalId, type: ans, length: 8 }
+  42: { name: merchantId, type: ans, length: 15 }
+  49: { name: currency, type: n, length: 3 }
+  52: { name: pinBlock, type: b, length: 8 }
+  54: { name: additionalAmounts, type: an, length: 120, variable: LLL }
+  55: { name: iccData, type: b, length: 255, variable: LLL }
+  70: { name: networkInfoCode, type: n, length: 3 }
+  90: { name: originalDataElements, type: n, length: 42 }
+  95: { name: replacementAmounts, type: an, length: 42 }
+messages:
+  '0200':
+    name: Financial request
+    required: [2, 3, 4, 7, 11, 37, 41]
+    optional: [12, 13, 14, 22, 25, 35, 42, 49, 52, 55]
+    answer: '0210'
+  '0201':
+    name: Financial request repeat
+    required: [2, 3, 4, 7, 11, 37, 41]
+    optional: [12, 13, 14, 22, 25, 35, 42, 49, 52, 55]
+    answer: '0210'
+  '0210':
+    name: Financial response
+    required: [3, 4, 7, 11, 37, 39, 41]
+    optional: [54, 55]
+    responseCodes: ['00', '05', '51', '55', '91', '96']
+  '0420':
+    name: Reversal advice
+    required: [2, 3, 4, 7, 11, 37, 41]
+    optional: [12, 13, 14, 22, 25, 39, 42, 49, 55, 90, 95]
+    answer: '0430'
+  '0421':
+    name: Reversal advice repeat
+    required: [2, 3, 4, 7, 11, 37, 41]
+    optional: [12, 13, 14, 22, 25, 39, 42, 49, 55, 90, 95]
+    answer: '0430'
+  '0430':
+    name: Reversal response
+    required: [11, 37, 39, 41]
+    responseCodes: ['00', '25']
+  '0800':
+    name: Network management
+    required: [7, 11, 70]
+    optional: [41]
+    answer: '0810'
+  '0810':
+    name: Network management response
+    required: [7, 11, 39, 70]
+    optional: [41]
+    responseCodes: ['00']
+echo: [11, 37, 41]

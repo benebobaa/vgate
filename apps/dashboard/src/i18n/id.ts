@@ -355,6 +355,8 @@ export const id: Dict = {
       notRun: 'Tidak berjalan',
       notRunWhy: (reason: string) => `Tidak berjalan: ${reason}`,
       noModel: 'Tidak diketahui',
+      hardware: 'Perangkat fisik',
+      notSelected: 'Tidak dipilih',
       flowsOn: (platform: string, device: string) => `Alur di ${device} (${platform})`,
       flow: 'Alur',
       result: 'Hasil',

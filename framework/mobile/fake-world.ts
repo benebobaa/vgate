@@ -24,6 +24,8 @@ export interface FakeFlow {
   onRun?: (device: string) => void;
   /** When true, Maestro exits 0 without writing the JUnit file (for testing stale JUnit cleanup). */
   skipJunit?: boolean;
+  /** Extra lines Maestro prints, given the device id it ran on (it names the device in its own log). */
+  output?: (device: string) => string;
 }
 
 export interface FakeEmulator {
@@ -39,6 +41,33 @@ export interface FakeEmulator {
   crashLog: string;
   systemLog: string;
   pid?: number;
+}
+
+/**
+ * A real Android phone on a USB cable. The `adb devices -l` line and the answers follow adb's own output: a state other
+ * than `device` makes every `-s` command fail the way adb does (`error: device unauthorized.` / `error: device offline`);
+ * `settings get global <key>` prints `null` for a key never set; `pm clear` prints `Success`; `cmd locale` exists from
+ * API 33 on. Sources are listed in framework/mobile/hardware.ts.
+ */
+export interface FakeUsbDevice {
+  serial: string;
+  /** What `adb devices -l` prints after the serial. */
+  state: 'device' | 'offline' | 'unauthorized' | 'no permissions';
+  /** `getprop` answers; a property not listed prints an empty line, as on a phone. */
+  props: Record<string, string>;
+  /** `settings get/put/delete global`: a key not in the map is `null`. */
+  settings: Map<string, string>;
+  installed: Set<string>;
+  /** `cmd locale get/set-app-locales`: package -> BCP-47 tags. */
+  appLocales: Map<string, string>;
+  crashLog: string;
+  systemLog: string;
+  /** `pm clear` fails (prints `Failed`). */
+  failPmClear: boolean;
+  /** `settings put global` is refused (some vendors do this). */
+  failSettingsPut: boolean;
+  /** Every `adb -s <serial> shell` line, in order. */
+  readonly shellLog: string[];
 }
 
 export interface FakeSimulator {
@@ -58,6 +87,10 @@ export class FakeWorld {
   readonly calls: string[] = [];
   readonly avds = new Set<string>();
   readonly emulators = new Map<string, FakeEmulator>();
+  /** Real phones attached by USB (docs/mobile.md, "Real devices (M8)"). */
+  readonly usb = new Map<string, FakeUsbDevice>();
+  /** Anything that would reboot, wipe, reset or delete a real device: a test asserts it stays empty. */
+  readonly destructive: string[] = [];
   readonly simulators: FakeSimulator[] = [];
   flows: Record<string, FakeFlow> = {};
   /** The flow each device ran last: what `maestro hierarchy` describes. */
@@ -94,6 +127,48 @@ export class FakeWorld {
   /** Commands whose first words match, for assertions. */
   called(prefix: string): string[] {
     return this.calls.filter((call) => call.startsWith(prefix) || call.includes(` ${prefix}`));
+  }
+
+  /** A phone on a USB cable: Android 14 (API 34) Samsung SM-A155F unless the test says otherwise. */
+  addUsbDevice(
+    serial: string,
+    over: Partial<Omit<FakeUsbDevice, 'serial' | 'props'>> & { props?: Record<string, string> } = {},
+  ): FakeUsbDevice {
+    const device: FakeUsbDevice = {
+      serial,
+      state: 'device',
+      settings: new Map([
+        ['window_animation_scale', '1.0'],
+        ['transition_animation_scale', '1.0'],
+        ['animator_duration_scale', '1.0'],
+        ['stay_on_while_plugged_in', '0'],
+      ]),
+      installed: new Set(),
+      appLocales: new Map(),
+      crashLog: '',
+      systemLog: '',
+      failPmClear: false,
+      failSettingsPut: false,
+      shellLog: [],
+      ...over,
+      props: {
+        'ro.product.model': 'SM-A155F',
+        'ro.product.manufacturer': 'samsung',
+        'ro.build.version.release': '14',
+        'ro.build.version.sdk': '34',
+        'ro.build.fingerprint': 'samsung/a15nsxx/a15:14/UP1A.231005.007/A155FXXU3AXA1:user/release-keys',
+        'persist.sys.timezone': 'Asia/Jakarta',
+        'persist.sys.locale': 'id-ID',
+        ...over.props,
+      },
+    };
+    this.usb.set(serial, device);
+    return device;
+  }
+
+  /** Marks a process as gone: `alive` answers false for it (a lock held by it is stale). */
+  markDead(pid: number): void {
+    this.dead.add(pid);
   }
 
   /** An emulator that was running before vgate (a CI action booted it). */
@@ -212,13 +287,38 @@ export class FakeWorld {
     }
   }
 
+  /** `adb devices -l` rows for the phones: serial padded, state, usb port, then the key:value pairs adb adds. */
+  private usbRows(): string[] {
+    let transport = 10;
+    return [...this.usb.values()].map((d) => {
+      const model = (d.props['ro.product.model'] ?? '').replace(/\W/g, '_');
+      const extra =
+        d.state === 'device'
+          ? `usb:1-${transport} product:${model.toLowerCase()}xx model:${model} device:${model.toLowerCase()} transport_id:${transport++}`
+          : `usb:1-${transport} transport_id:${transport++}`;
+      return `${d.serial.padEnd(22)} ${d.state} ${extra}`;
+    });
+  }
+
   private adb(args: string[]): ExecResult {
     if (args[0] === 'devices') {
       const rows = [...this.emulators].map(([serial, e]) => `${serial}\t${e.looks >= 1 ? 'device' : 'offline'}`);
-      return this.ok(`List of devices attached\n${rows.join('\n')}\n`);
+      // `-l` is the long form; the daemon banner a first call prints comes before the header, as adb prints it.
+      if (args[1] === '-l') {
+        const long = [...this.emulators].map(
+          ([serial, e]) =>
+            `${serial.padEnd(22)} ${e.looks >= 1 ? 'device' : 'offline'} product:sdk_gphone64_x86_64 model:sdk_gphone64_x86_64 device:emu64xa transport_id:1`,
+        );
+        return this.ok(`List of devices attached\n${[...long, ...this.usbRows()].join('\n')}\n`);
+      }
+      return this.ok(
+        `List of devices attached\n${[...rows, ...[...this.usb.values()].map((d) => `${d.serial}\t${d.state}`)].join('\n')}\n`,
+      );
     }
     if (args[0] !== '-s') return this.fail('adb: usage');
     const serial = args[1];
+    const phone = this.usb.get(serial);
+    if (phone) return this.adbUsb(phone, args.slice(2));
     const device = this.emulators.get(serial);
     if (!device) return this.fail(`adb: device '${serial}' not found`);
     const [sub, ...rest] = args.slice(2);
@@ -269,6 +369,96 @@ export class FakeWorld {
       default:
         return this.fail(`adb: unknown command ${sub}`);
     }
+  }
+
+  /** The error adb prints for a command to a phone that is not in state `device`. */
+  private usbRefusal(phone: FakeUsbDevice): ExecResult | undefined {
+    switch (phone.state) {
+      case 'device':
+        return undefined;
+      case 'unauthorized':
+        return this.fail(
+          "error: device unauthorized.\nThis adbd's $ADB_VENDOR_KEYS is not set; try 'adb kill-server' if that seems wrong.\nOtherwise check for a confirmation dialog on your device or the adb manual for more information.",
+        );
+      case 'offline':
+        return this.fail('error: device offline');
+      default:
+        return this.fail(
+          `error: insufficient permissions for device: user in plugdev group; are your udev rules wrong?`,
+        );
+    }
+  }
+
+  private adbUsb(phone: FakeUsbDevice, args: string[]): ExecResult {
+    const [sub, ...rest] = args;
+    if (['reboot', 'emu', 'sideload', 'root', 'unroot', 'remount', 'disable-verity', 'reboot-bootloader'].includes(sub))
+      this.destructive.push(`adb ${sub} ${rest.join(' ')}`.trim());
+    const refused = this.usbRefusal(phone);
+    if (refused) return refused;
+    switch (sub) {
+      case 'uninstall': {
+        const had = phone.installed.delete(rest[0]);
+        phone.appLocales.delete(rest[0]);
+        return had ? this.ok('Success\n') : this.fail('Failure [DELETE_FAILED_INTERNAL_ERROR]');
+      }
+      case 'install': {
+        if (this.failInstallOn.has(phone.serial)) return this.fail('Failure [INSTALL_FAILED_USER_RESTRICTED]');
+        const apk = rest.at(-1) as string;
+        if (!existsSync(apk)) return this.fail(`adb: failed to stat ${apk}`);
+        phone.installed.add('com.example.cups');
+        return this.ok('Performing Streamed Install\nSuccess\n');
+      }
+      case 'logcat':
+        if (rest.includes('-c')) {
+          if (this.failLogcat === true || this.failLogcat === 'clear') return this.fail('adb: logcat -c failed');
+          phone.crashLog = '';
+          phone.systemLog = '';
+          return this.ok();
+        }
+        if (rest.includes('crash')) return this.ok(phone.crashLog);
+        return this.ok(phone.systemLog);
+      case 'shell':
+        return this.shellUsb(phone, rest.join(' '));
+      default:
+        return this.fail(`adb: unknown command ${sub}`);
+    }
+  }
+
+  private shellUsb(phone: FakeUsbDevice, line: string): ExecResult {
+    phone.shellLog.push(line);
+    if (/^(reboot|recovery)\b|\bwipe\b|factory|rm\s+-rf|MASTER_CLEAR|svc power (reboot|shutdown)/i.test(line))
+      this.destructive.push(`adb shell ${line}`);
+    let hit: RegExpExecArray | null;
+    if ((hit = /^getprop (\S+)$/.exec(line))) {
+      if (hit[1] === 'sys.boot_completed') return this.ok('1\n');
+      return this.ok(`${phone.props[hit[1]] ?? ''}\n`);
+    }
+    if (line === 'wm density') return this.ok(this.densityOutput);
+    if ((hit = /^settings get global (\S+)$/.exec(line))) return this.ok(`${phone.settings.get(hit[1]) ?? 'null'}\n`);
+    if ((hit = /^settings put global (\S+) (\S+)$/.exec(line))) {
+      if (phone.failSettingsPut)
+        return this.fail('Exception occurred while executing: java.lang.SecurityException', 255);
+      phone.settings.set(hit[1], hit[2]);
+      return this.ok();
+    }
+    if ((hit = /^settings delete global (\S+)$/.exec(line))) {
+      const had = phone.settings.delete(hit[1]);
+      return this.ok(`Deleted ${had ? 1 : 0} rows\n`);
+    }
+    if (/^am force-stop \S+$/.test(line)) return this.ok();
+    if (/^pm clear \S+$/.test(line)) {
+      if (phone.failPmClear || !phone.installed.has('com.example.cups'))
+        return { ...this.fail('Failed'), stdout: 'Failed\n', stderr: '' };
+      return this.ok('Success\n');
+    }
+    if ((hit = /^cmd locale set-app-locales (\S+)(?: --locales (\S+))?$/.exec(line))) {
+      if (Number(phone.props['ro.build.version.sdk']) < 33) return this.fail("cmd: Can't find service: locale", 20);
+      if (hit[2]) phone.appLocales.set(hit[1], hit[2]);
+      else phone.appLocales.delete(hit[1]);
+      return this.ok();
+    }
+    if (/^input keyevent \S+$/.test(line)) return this.ok();
+    return this.fail(`sh: ${line.split(' ')[0]}: not found`, 127);
   }
 
   /**
@@ -419,7 +609,9 @@ export class FakeWorld {
     }
     if (args[0] !== '--device') return this.fail('maestro: usage');
     const serial = args[1];
-    const device = this.emulators.get(serial);
+    const phone = this.usb.get(serial);
+    if (phone && phone.state !== 'device') return this.fail(`maestro: device ${serial} is ${phone.state}`);
+    const device = this.emulators.get(serial) ?? phone;
     if (args[2] === 'hierarchy') {
       const flow = this.lastFlow.get(serial) ?? 'none';
       const tree = this.flows[flow]?.hierarchy;
@@ -450,7 +642,8 @@ export class FakeWorld {
       device.systemLog = flow.systemLog ?? '';
     }
     flow.onRun?.(serial);
-    return flow.result === 'pass' ? this.ok('Flow Passed\n') : this.fail('Flow Failed\n');
+    const said = flow.output ? `${flow.output(serial)}\n` : '';
+    return flow.result === 'pass' ? this.ok(`${said}Flow Passed\n`) : this.fail(`${said}Flow Failed\n`);
   }
 
   private curl(args: string[]): ExecResult {

@@ -27,6 +27,7 @@ import { promote, releaseCreate, repeatedFlag } from './release.ts';
 import { enroll, runnerStatus } from './runner.ts';
 import { parseKinds, serve } from './runner-serve.ts';
 import { runnerCheck } from './runner-checks.ts';
+import { simAgentCheck, simAgentServe } from './sim-agent.ts';
 import { incidentAdd, incidentReport } from './incident.ts';
 import { criteriaCheck, criteriaList, criteriaReport } from './criteria.ts';
 import { criteriaImport } from './criteria-import.ts';
@@ -90,6 +91,7 @@ const BOOLEANS = [
   'once',
   'unsafe-worktree',
   'check',
+  'hardware',
 ] as const;
 
 /** Everything `help` says, as data: `help --json` is how an agent discovers the tool. */
@@ -105,9 +107,9 @@ const CATALOGUE = {
     },
     {
       name: 'doctor',
-      usage: `${CLI} doctor [--service <name>] [--fix]`,
+      usage: `${CLI} doctor [--service <name>] [--fix] [--hardware]`,
       about:
-        'Is this machine and project ready to run the gate? Every failed check names its fix; --fix runs the ones that only touch this project.',
+        'Is this machine and project ready to run the gate? Every failed check names its fix; --fix runs the ones that only touch this project. --hardware also lists the attached real Android devices and which hardware entry each would serve.',
     },
     {
       name: 'hook',
@@ -134,8 +136,9 @@ const CATALOGUE = {
     },
     {
       name: 'up',
-      usage: `${CLI} up --service <name> | --journey <name>`,
-      about: "Start the service's local stack or the journey's sealed environment and wait until it is healthy.",
+      usage: `${CLI} up --service <name> [--hardware] | --journey <name>`,
+      about:
+        "Start the service's local stack or the journey's sealed environment and wait until it is healthy. For a mobile service, --hardware (or VGATE_MOBILE_HARDWARE=1) also claims its real Android devices (mobile.android.hardware).",
     },
     {
       name: 'status',
@@ -144,7 +147,7 @@ const CATALOGUE = {
     },
     {
       name: 'gate',
-      usage: `${CLI} gate --service <name> [--steps ${STEPS.join(',')}] | ${CLI} gate --journey <name> [--env local|<env>] [--member-digest <member>=<sha256:...>]... [--steps ${JOURNEY_STEPS.join(',')}]`,
+      usage: `${CLI} gate --service <name> [--steps ${STEPS.join(',')}] [--hardware] | ${CLI} gate --journey <name> [--env local|<env>] [--member-digest <member>=<sha256:...>]... [--steps ${JOURNEY_STEPS.join(',')}]`,
       about: `Run the service or cross-service journey gate (every step, even after a failure) and write the verdict to ${VERDICT_FILE}. --steps runs a subset; such a verdict is marked incomplete.`,
     },
     {
@@ -261,8 +264,9 @@ const CATALOGUE = {
     },
     {
       name: 'down',
-      usage: `${CLI} down --service <name> | --journey <name>`,
-      about: "Stop the service's local stack or remove the journey's sealed environment.",
+      usage: `${CLI} down --service <name> [--hardware] | --journey <name>`,
+      about:
+        "Stop the service's local stack or remove the journey's sealed environment. A mobile service's real devices are given back (settings restored, locks released), never deleted.",
     },
     {
       name: 'reset',
@@ -352,6 +356,12 @@ const CATALOGUE = {
       usage: `[VGATE_ENROLL_TOKEN=<token>] ${CLI} runner enroll --server <url> [--token-stdin | --token <token>] [--name <name>] [--print-env] [--force] [--allow-insecure-http] | ${CLI} runner status [--server <url>] | ${CLI} runner serve --harness <id> [--model <m>] [--kinds verify-pr,reproduce-bug] [--max-parallel 1] --image <image> [--network <mode>] [--pass-env A,B] [--docker-host tcp://<dedicated daemon>] [--unsafe-worktree] [--repo <path>] [--harness-file <yaml>] [--once] [--server <url>]`,
       about:
         "Make this machine (or a CI job) a runner of a vgate server. enroll generates an Ed25519 key pair, sends only the public key with a one-time enrolment token (from VGATE_ENROLL_TOKEN or --token-stdin; --token works but shows in ps and shell history), and keeps the private key in ~/.config/vgate/runners/<host>.json (0600); --print-env stores nothing and prints VGATE_SERVER, VGATE_PROJECT_SLUG, VGATE_RUNNER_KEY_ID and VGATE_RUNNER_KEY for CI secrets. status checks the key with the server (signed request): runner, project, revoked. serve is an agent runner (docs/agents.md): it claims verify-pr and reproduce-bug jobs, lets the harness's agent write tests in a checkout of the commit, and re-runs only the agent's new tests itself (head and base, or the commit); the agent and every re-check run in containers of --image (deploy/runner.Dockerfile) that see only the checkout and get no key, judge secret or coordinator token (--sandbox worktree is refused; --unsafe-worktree runs them as this user and warns); heartbeats every 30 s (stopping the agent when told), and pushes signed vgate.verification/1 or vgate.reproduction/1 evidence with the job's id; --once claims at most one job; SIGINT/SIGTERM finish the current job as failed and remove its checkouts. https only, except to localhost or with --allow-insecure-http. Works outside a project.",
+    },
+    {
+      name: 'sim-agent',
+      usage: `${CLI} sim-agent serve --config <sims.yaml> [--listen 127.0.0.1:8737] [--poll-ms 1000] | ${CLI} sim-agent check --config <sims.yaml>`,
+      about:
+        "The agent for OTP by SMS at a stage gate (docs/otp.md): runs on a Linux box next to USB modems that ModemManager manages, reads the SMS that reach their SIMs with mmcli (-J), keeps them in memory only (at most 1 hour and 1000 per SIM) and deletes each from the modem once stored. serve answers a small JSON API (plain HTTP, 127.0.0.1:8737 by default; put your own TLS proxy in front to reach it from elsewhere): every request needs Authorization: Bearer <VGATE_SIM_AGENT_TOKEN> (at least 32 characters); a test leases one SIM exclusively for 30-3600 s and reads the messages that arrived after the lease began. sims.yaml names each SIM's modem (index or equipment identifier) and its own number. check is doctor for the agent: mmcli present, modems found, each configured SIM's modem present and registered, token set (exit 0, or 3 when not ready). Never prints a message, a sender or the token. Works outside a project; not yet run against a real modem.",
     },
     {
       name: 'push',
@@ -589,6 +599,33 @@ async function run(argv: string[]): Promise<Result> {
       };
     }
     throw new UsageError(`Usage: ${CLI} runner enroll|status|serve|check (see ${CLI} help)`);
+  }
+
+  // The SIM agent belongs to a machine with modems, not to a project (docs/otp.md).
+  if (command === 'sim-agent') {
+    for (const flag of ['config', 'listen', 'poll-ms'] as const)
+      if (args[flag] === true) throw new UsageError(`--${flag} needs a value`);
+    if (rest[0] === 'check') return simAgentCheck({ config: str(args.config) });
+    if (rest[0] === 'serve') {
+      // SIGINT/SIGTERM stop the agent cleanly; a second signal exits at once.
+      const stop = new AbortController();
+      const onSignal = (signal: NodeJS.Signals) => {
+        if (stop.signal.aborted) process.exit(signal === 'SIGINT' ? 130 : 143);
+        process.stderr.write(`sim-agent: ${signal}: stopping\n`);
+        stop.abort();
+      };
+      process.on('SIGINT', onSignal);
+      process.on('SIGTERM', onSignal);
+      return simAgentServe({
+        config: str(args.config),
+        listen: str(args.listen),
+        pollMs: str(args['poll-ms']),
+        signal: stop.signal,
+        log: live ? (line) => process.stderr.write(`${line}\n`) : undefined,
+        warn: (line) => process.stderr.write(`${line}\n`),
+      });
+    }
+    throw new UsageError(`Usage: ${CLI} sim-agent serve|check --config <sims.yaml> (see ${CLI} help)`);
   }
 
   // Pushing judges nothing: it sends evidence already written, whichever vgate wrote it. With --reports (a downloaded
@@ -880,7 +917,12 @@ async function run(argv: string[]): Promise<Result> {
   if (command === 'doctor') {
     // All services when none is named; a named one must exist.
     const service = serviceFlag === undefined ? undefined : resolveService(root, serviceFlag);
-    return doctor(project, runtime, { service, env: envName, fix: args.fix === true });
+    return doctor(project, runtime, {
+      service,
+      env: envName,
+      fix: args.fix === true,
+      hardware: args.hardware === true,
+    });
   }
 
   // Every command that judges or runs the project needs the version it is pinned to.
@@ -937,6 +979,7 @@ async function run(argv: string[]): Promise<Result> {
       .filter(Boolean);
     const memberDigests = repeatedFlag(argv, 'member-digest');
     if (journeyFlag !== undefined) {
+      if (args.hardware === true) throw new UsageError('--hardware belongs to a mobile service, not to a journey');
       if (args.steps === true) throw new UsageError(`--steps needs a value: ${JOURNEY_STEPS.join(',')}`);
       return journeyGate(project, runtime, {
         journey: journeyFlag,
@@ -948,7 +991,13 @@ async function run(argv: string[]): Promise<Result> {
     }
     if (memberDigests.length > 0) throw new UsageError('--member-digest belongs to --journey');
     if (args.steps === true) throw new UsageError(`--steps needs a value: ${STEPS.join(',')}`);
-    return gate(project, runtime, { service: resolveService(root, serviceFlag), env: envName, steps, live });
+    return gate(project, runtime, {
+      service: resolveService(root, serviceFlag),
+      env: envName,
+      steps,
+      live,
+      hardware: args.hardware === true,
+    });
   }
   if (command === 'affected' || command === 'risk' || command === 'decide') {
     if (args.base === true) throw new UsageError('--base needs a git ref, e.g. origin/main');
@@ -1074,6 +1123,7 @@ async function run(argv: string[]): Promise<Result> {
   }
   if ((STACK_ACTIONS as readonly string[]).includes(command)) {
     if (journeyFlag !== undefined) {
+      if (args.hardware === true) throw new UsageError('--hardware belongs to a mobile service, not to a journey');
       if (command === 'up') return journeyUpCommand(project, journeyFlag, { live });
       if (command === 'down') return journeyDownCommand(project, journeyFlag, { live });
       if (command === 'status') return journeyStatusCommand(project, journeyFlag, { live });
@@ -1087,6 +1137,7 @@ async function run(argv: string[]): Promise<Result> {
       action: command as StackAction,
       yes: args.yes === true,
       live,
+      hardware: args.hardware === true,
     });
   }
   throw new UsageError(`Unknown command "${command}". Commands: ${CATALOGUE.commands.map((c) => c.name).join(', ')}`);

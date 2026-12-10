@@ -207,6 +207,15 @@ describe('the verdict mobile facts', () => {
     expect(mobileTone({ devices: [{ ran: true }], flows: [{ result: 'pass' }], crashes: 0, anrs: 0, a11y: 0 })).toBe(
       undefined,
     );
+    // A real device that was not selected is opt-in: it does not need attention. One that was selected and did not run does.
+    const real = { flows: [{ result: 'pass' as const }], crashes: 0, anrs: 0, a11y: 0 };
+    expect(
+      mobileTone({
+        ...real,
+        devices: [{ ran: true }, { ran: false, skipped: true, hardware: true, reason: 'hardware not selected' }],
+      }),
+    ).toBe(undefined);
+    expect(mobileTone({ ...real, devices: [{ ran: true }, { ran: false, hardware: true }] }, 'fail')).toBe('failed');
   });
   it('never trusts shapes: junk entries are dropped, a non-object is not rendered', () => {
     expect(mobileOf({ schema: 'vgate.verdict/1', mobile: 'x' } as unknown as GateVerdict)).toBeUndefined();
