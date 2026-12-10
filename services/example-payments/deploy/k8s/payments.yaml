@@ -1,0 +1,22 @@
+# example-payments as it would run in Kubernetes: the requests and limits `vgate resources` sets beside what the test
+# workload used (service.yaml `budgets.sizing`). The memory request is deliberately generous: the run only notes it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: example-payments
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: example-payments }
+  template:
+    metadata:
+      labels: { app: example-payments }
+    spec:
+      containers:
+        - name: example-payments
+          image: registry.example.invalid/example-payments:1.0.0
+          ports:
+            - containerPort: 8092
+          resources:
+            requests: { cpu: 500m, memory: 2Gi }
+            limits: { cpu: '1', memory: 2Gi }

@@ -21,6 +21,13 @@ schemathesis:
   users: [orders]
   maxExamples: 25
 
+# Right-sizing advice only (docs/resources.md): `vgate resources` sets these requests and limits beside the memory and
+# CPU the test workload used, as notes that never change a verdict.
+budgets:
+  sizing:
+    manifests: [services/example-payments/deploy/k8s/payments.yaml]
+    container: example-payments
+
 environment:
   app:
     build: { context: services/example-payments/app }

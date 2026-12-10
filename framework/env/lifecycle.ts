@@ -72,6 +72,8 @@ export interface EnvOptions {
   live?: boolean;
   /** The project root: a dependency's `migrate.dir` resolves against it. Default: the reports dir's parent. */
   projectRoot?: string;
+  /** A `vgate resources` run: dependencies that can count their work turn their counters on. */
+  measure?: boolean;
 }
 
 export const statePath = (reportsDir: string, service: string) => join(reportsDir, 'env', `${service}.json`);
@@ -216,6 +218,7 @@ export async function envUp(options: EnvOptions): Promise<EnvState> {
       appImage,
       labels,
       projectRoot: options.projectRoot ?? resolve(options.reportsDir, '..'),
+      measure: options.measure,
     });
     const composeFile = join(dir, 'compose.yaml');
     writeFileSync(composeFile, stringify(planned.compose));

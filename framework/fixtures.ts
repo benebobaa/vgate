@@ -15,6 +15,7 @@ import { activeLogsDir, seededUserSecrets } from './logs/known.ts';
 import { Logs } from './logs/logs.ts';
 import { recordTestWindow } from './logs/trace.ts';
 import { annotationFor, loadRegistry, lookup, today, type KnownFailure } from './known-failures.ts';
+import { appendWorkLine, WORK_FEED_ENV, workFeedFile, WorkMeter } from './resources/work.ts';
 
 export interface FrameworkTestFixtures<P, D extends DataPath = undefined> {
   /** The service under test; every response is held to the contract. */
@@ -31,6 +32,12 @@ export interface FrameworkTestFixtures<P, D extends DataPath = undefined> {
    * passes (the fix landed: remove the entry). Tests never mark themselves; see docs/known-failures.md.
    */
   knownFailure: void;
+  /**
+   * Automatic, and only inside `vgate resources` (VGATE_WORK_FEED=1, one worker): snapshots the work the service's
+   * databases and stubbed dependencies did around the test and appends it to the work feed, so the run can attribute
+   * statements and calls to the operation or test that made them (docs/resources.md). Does nothing otherwise.
+   */
+  workFeed: void;
 }
 
 export interface FrameworkWorkerFixtures {
@@ -51,6 +58,8 @@ export interface FrameworkWorkerFixtures {
   unique: (prefix: string) => string;
   /** The service's known-failures registry (services/<svc>/known-failures.yaml), validated by global setup. */
   knownFailures: KnownFailure[];
+  /** The work counters of a resources run (see `workFeed`); undefined everywhere else. */
+  workMeter: WorkMeter | undefined;
 }
 
 /**
@@ -126,6 +135,35 @@ export function createTest<P, D extends DataPath = undefined>() {
         await use(loadRegistry(svc.dir));
       },
       { scope: 'worker' },
+    ],
+    workMeter: [
+      async ({ svc }, use, workerInfo) => {
+        // Per-test deltas mean something only when nothing else runs beside the test: one worker.
+        const meter =
+          process.env[WORK_FEED_ENV] === '1' && workerInfo.config.workers === 1
+            ? await WorkMeter.open(svc.env).catch(() => undefined)
+            : undefined;
+        await use(meter);
+        await meter?.close();
+      },
+      { scope: 'worker' },
+    ],
+    workFeed: [
+      async ({ workMeter }, use, testInfo) => {
+        if (!workMeter?.readable) {
+          await use();
+          return;
+        }
+        const before = await workMeter.snapshot();
+        await use();
+        const after = await workMeter.snapshot();
+        // The name the observed-call feed gives the test, so the two feeds join.
+        appendWorkLine(workFeedFile(reportsDir, process.env.RUN_ID ?? 'run', testInfo.workerIndex), {
+          test: testInfo.titlePath.slice(1).join(' > '),
+          ...workMeter.counts(before, after),
+        });
+      },
+      { auto: true },
     ],
     knownFailure: [
       async ({ knownFailures }, use, testInfo) => {

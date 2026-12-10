@@ -16,6 +16,7 @@ import { after, describe, it } from 'node:test';
 import {
   DEFAULT_BUDGETS,
   type ProcessSample,
+  type ResourceFinding,
   type ResourcesReport,
   type SideRun,
 } from '../framework/resources/types.ts';
@@ -37,6 +38,7 @@ import {
   testPath,
   resources,
   roundPlan,
+  sizesFrom,
   steady,
   sweepResources,
   toResult,
@@ -140,6 +142,52 @@ describe('latencies from the observed calls', () => {
       .join('\n');
     const w1 = `${JSON.stringify({ method: 'GET', path: '/orders/{id}', status: 200, durationMs: 14 })}\nnot json\n`;
     assert.deepEqual(latenciesFrom([w0, w1]), { 'GET /orders/{id}': [12, 14], 'POST /orders': [40] });
+  });
+});
+
+describe('response sizes from the observed calls', () => {
+  it('groups the successful calls by operation template, in bytes, and reads a feed from before sizes were recorded', () => {
+    const w0 = [
+      {
+        method: 'GET',
+        path: '/orders',
+        status: 200,
+        code: null,
+        validated: true,
+        test: 'a',
+        durationMs: 12,
+        responseBytes: 2048,
+      },
+      {
+        method: 'GET',
+        path: '/orders',
+        status: 500,
+        code: null,
+        validated: true,
+        test: 'b',
+        durationMs: 3,
+        responseBytes: 90,
+      },
+      {
+        method: 'GET',
+        path: '/orders',
+        status: 200,
+        code: null,
+        validated: true,
+        test: 'c',
+        durationMs: 3,
+        responseBytes: 0,
+      },
+      // from before sizes were recorded: skipped, never counted as 0 bytes
+      { method: 'POST', path: '/orders', status: 201, code: null, validated: true, test: 'd', durationMs: 4 },
+      { method: 'POST', path: '/orders', status: 201, responseBytes: -4 },
+      { method: 'POST', path: '/orders', status: 201, responseBytes: 'big' },
+    ]
+      .map((l) => JSON.stringify(l))
+      .join('\n');
+    const w1 = `${JSON.stringify({ method: 'GET', path: '/orders', status: 200, responseBytes: 4096 })}\nnot json\n`;
+    assert.deepEqual(sizesFrom([w0, w1]), { 'GET /orders': [2048, 0, 4096] });
+    assert.deepEqual(sizesFrom([]), {});
   });
 });
 
@@ -268,6 +316,48 @@ describe('the verdict', () => {
   });
 
   const B3 = { ...DEFAULT_BUDGETS, workload: { rounds: 3 } };
+
+  it('blocks an N+1 the run measured, and keeps the right-sizing advice as notes that never decide', () => {
+    const withWork = (name: 'base' | 'head', queries: number): SideRun => {
+      const run = side(name, 20, [20, 20, 20, 20, 20]);
+      return {
+        ...run,
+        rounds: run.rounds.map((r) => ({
+          ...r,
+          work: {
+            attribution: 'test' as const,
+            total: { queries: queries + 10, calls: {} },
+            units: { 'GET /orders/{id}': { operation: true, httpCalls: 5, tests: 1, counts: { queries, calls: {} } } },
+          },
+        })),
+      };
+    };
+    const advice: ResourceFinding = {
+      signal: 'sizing',
+      kind: 'context',
+      severity: 'note',
+      detail: 'memory: requests 2 GiB, peak 60 MiB in the test workload: 3 % used (the request looks large)',
+    };
+    const judged = judgeRun(
+      { base: withWork('base', 5), head: withWork('head', 55), findings: [advice] },
+      DEFAULT_BUDGETS,
+    );
+    assert.equal(judged.verdict, 'breach');
+    assert.ok(
+      judged.findings.some(
+        (f) => f.signal === 'queries' && f.severity === 'block' && f.operation === 'GET /orders/{id}',
+      ),
+    );
+    assert.ok(judged.findings.includes(advice));
+    assert.ok(!/requests 2 GiB/.test(judged.reasons[0]), 'advice is never the headline');
+    const calm = judgeRun(
+      { base: withWork('base', 5), head: withWork('head', 5), findings: [advice] },
+      DEFAULT_BUDGETS,
+    );
+    assert.equal(calm.verdict, 'pass');
+    assert.match(calm.reasons[0], /^pass:/);
+    assert.ok(calm.findings.includes(advice));
+  });
 
   it('judges the change on its own when the base never ran: a leak still blocks, and nothing passes', () => {
     const quiet = judgeRun(

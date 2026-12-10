@@ -1460,6 +1460,10 @@ const SIGNAL_WORDS: Record<ResourceFinding['signal'], string> = {
   latency: 'response time',
   cpu: 'CPU time',
   workload: 'the test run',
+  queries: 'database statements',
+  calls: 'calls to a dependency',
+  bytes: 'response size',
+  sizing: 'cluster sizing',
 };
 
 /** A measured number for a table cell: '-' when unmeasured, at most two decimals. */

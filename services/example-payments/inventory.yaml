@@ -128,6 +128,11 @@ operations:
         as: orders
         expect: { status: 200 }
         sources: [openapi.yaml listCharges]
+      - id: LST-200-SEEDED
+        title: lists the twenty charges the seed holds for a customer
+        as: orders
+        expect: { status: 200 }
+        sources: [openapi.yaml listCharges]
       - id: LST-400
         title: returns 400 for an invalid reference or customer filter
         as: orders

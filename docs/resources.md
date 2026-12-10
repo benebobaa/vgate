@@ -44,18 +44,25 @@ warm-up round that is never measured (JIT, connection pools, caches fill), then 
 base, head, head, base, ... so a runner that slows down during the run slows both. Rounds never overlap. After each
 round the app is left to settle and its processes are sampled while idle; during a round the peak memory is sampled.
 
-| Signal  | Read from                                                                                                                 | Judged as                                                                                                                                                                            |
-| ------- | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| fds     | open file descriptors of every app process                                                                                | must return to idle after a round. Steady growth, beyond the tolerance and beyond what the base itself gained, is a **leak: blocked**                                                |
-| tcp     | established outbound TCP connections in the app's network namespace (client keep-alive to the app's own port not counted) | same: a connection pool that never gives back is a **leak: blocked**                                                                                                                 |
-| threads | threads of every app process                                                                                              | same: a thread or goroutine per request that never ends is a **leak: blocked**                                                                                                       |
-| memory  | resident memory (RSS) of every app process                                                                                | idle growth per round beyond the base's: steady is a **leak: blocked**, noisy **needs a person**; peak above `peakMb` **blocked**, above the base by `regressPct` **needs a person** |
-| latency | each call's duration, per operation, from the tests' own HTTP client                                                      | p95 above a ceiling **blocked**; slower than the base by `regressPct` (and `minDeltaMs`), consistently across rounds, **needs a person**                                             |
-| cpu     | CPU seconds the app used per round                                                                                        | more than the base by `regressPct` **needs a person**                                                                                                                                |
+| Signal  | Read from                                                                                                                           | Judged as                                                                                                                                                                            |
+| ------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| fds     | open file descriptors of every app process                                                                                          | must return to idle after a round. Steady growth, beyond the tolerance and beyond what the base itself gained, is a **leak: blocked**                                                |
+| tcp     | established outbound TCP connections in the app's network namespace (client keep-alive to the app's own port not counted)           | same: a connection pool that never gives back is a **leak: blocked**                                                                                                                 |
+| threads | threads of every app process                                                                                                        | same: a thread or goroutine per request that never ends is a **leak: blocked**                                                                                                       |
+| memory  | resident memory (RSS) of every app process                                                                                          | idle growth per round beyond the base's: steady is a **leak: blocked**, noisy **needs a person**; peak above `peakMb` **blocked**, above the base by `regressPct` **needs a person** |
+| latency | each call's duration, per operation, from the tests' own HTTP client                                                                | p95 above a ceiling **blocked**; slower than the base by `regressPct` (and `minDeltaMs`), consistently across rounds, **needs a person**                                             |
+| cpu     | CPU seconds the app used per round                                                                                                  | more than the base by `regressPct` **needs a person**                                                                                                                                |
+| queries | statements the app's database ran (PostgreSQL, MySQL, MariaDB), per operation or test when the tests could be counted one at a time | steadily more than the base by `regressPct` and `minDelta` in **every** round: **blocked**; in some rounds only: **needs a person**; a per-call ceiling is **blocked** above it      |
+| calls   | requests the app made to each stubbed dependency (WireMock, the gRPC, ISO 8583 and SOAP simulators), per operation or test          | same as queries, per dependency; a dependency the base never called is a note                                                                                                        |
+| bytes   | size of each response body, per operation (p95)                                                                                     | larger than the base by `regressPct` and `minDelta`, consistently across rounds, **needs a person**; p95 above an operation's `p95Bytes` **blocked**                                 |
+| sizing  | the Kubernetes requests and limits the service ships, against the memory and CPU the test workload used                             | **a note, never a verdict** (see Right-sizing)                                                                                                                                       |
 
 Handle counts are close to deterministic, so they block. Memory is deterministic only when it grows steadily. Latency
 and CPU on a shared CI runner are noisy, so a relative regression asks a person and only an absolute ceiling you set
 blocks.
+
+Work counters are deterministic too: a handler that runs a statement per row, or calls a provider twice, does so in
+every round, so a rise that **every** paired round shows blocks, and one that only some rounds show asks a person.
 
 ### How the app is sampled
 
@@ -67,6 +74,39 @@ blocks.
   needs a person: a sealed environment gives complete evidence.
 
 A signal that could not be measured is never counted as zero.
+
+### Work counters: statements, calls, bytes
+
+The slowest regressions are not slow on a fast test machine: an N+1 query is 40 ms on 10 rows and 4 s on production's
+10 000, and a second provider call per request is invisible until the provider throttles. These counters measure the
+**amount of work**, which does not depend on the runner's speed.
+
+- **Statements (`queries`).** In its sealed environment a `postgres` dependency starts with `pg_stat_statements`
+  preloaded (`track=all`) and the extension created; the run reads the total of calls before and after each test.
+  MySQL and MariaDB are read from `SHOW GLOBAL STATUS` (`Questions`). The run measures its own reading's cost and
+  takes it off. A server that evicted statements in between (the counter's epoch changed) yields no difference, never
+  a smaller one. Engines without such a counter (MongoDB, SQL Server, Oracle, ClickHouse, Cassandra, ScyllaDB,
+  Elasticsearch, OpenSearch) are named in a note: they are **not counted**, and an extra query there is not caught.
+- **Calls (`calls`).** The call journal of each stubbed dependency: WireMock's `/__admin/requests`, the vgate ISO 8583
+  simulator's `/__admin/requests`, the gRPC simulator's `/__admin/journal`. A dependency the base never called but the
+  change does is shown as a note (the change is new, so nothing compares), never a regression.
+- **Bytes.** The size of each response body, recorded by vgate's HTTP client beside the call's duration and judged
+  per operation by the p95, like latency. An old feed without sizes is read as having none.
+
+**Attribution.** By default the whole round is counted, with the suite's usual parallel workers, and a finding says
+`per round` (`the database ran 54 statements per round against the base's 32 (+69%)`). With `--attribution test` the
+tests of both sides run **one at a time** (`WORKERS=1`) and the run snapshots the counters around each, so a finding
+names the operation (`GET /orders ran 44 statements per round against the base's 4: 11 per call against 1`) or, when
+a test calls several operations, the test (`per test`); only this mode can check a `perCall` ceiling (otherwise it
+is `unmeasured` and asks a person). Serial tests are slower: on `example-payments` a round took 10.7 s against 6.5 s
+(+65 %), which is why it is not the default; use it to find which operation an N+1 is in, or for a suite that is
+serial anyway. Statements made by the tests themselves (their own database reads) are counted the same on both sides.
+A counter that cannot be read, or a round that could not be attributed, is **unmeasured**, never zero: a change whose
+statements could not be counted needs a person.
+
+A `regressPct`, `minDelta` and per-call ceiling each have a default (below). The percentage alone never blocks a
+small number (4 to 8 statements per round is +100 % but under `minDelta`), and a count alone never blocks a large one
+(1000 to 1050).
 
 ## Budgets
 
@@ -93,6 +133,22 @@ budgets:
     regressPct: 30 # CPU seconds per round above the base's by more than this: needs a person (default 30)
   handles:
     tolerance: 2 # extra fds / connections / threads allowed after a round (default 2)
+  queries:
+    regressPct: 10 # statements per round (per operation or test) above the base's by more than this: blocked if every round shows it (default 10)
+    minDelta: 5 # differences below this many statements per round never count (default 5)
+    operations:
+      'GET /orders': { perCall: 3 } # statements per call of one operation, the median over rounds: blocked above it
+  calls:
+    regressPct: 10 # calls to a stubbed dependency, per round, above the base's by more than this (default 10)
+    minDelta: 2 # (default 2)
+  bytes:
+    regressPct: 25 # an operation's p95 response size above the base's by more than this: needs a person (default 25)
+    minDelta: 1024 # differences below this many bytes never count (default 1024)
+    operations:
+      'GET /orders': { p95Bytes: 65536 } # one operation's ceiling: blocked above it
+  sizing: # optional: where the service's Kubernetes requests and limits are (see Right-sizing)
+    manifests: [deploy/k8s/orders.yaml] # a Deployment, StatefulSet or DaemonSet; or `values:` for a Helm values file
+    container: orders # needed when the pod has more than one container
 ```
 
 The run judges by the **stricter** of the merge base's budgets and the change's: a pull request can tighten a budget
@@ -102,9 +158,41 @@ a new `budgets:` block is compared with the defaults, so it cannot start out loo
 The workload's `grep` is always the base's (no `grep` there, or no `budgets:` block, means the whole suite), so a
 change cannot narrow the workload away from the code it slowed down.
 
+Statements per call (`perCall`) are the median over the measured rounds of an operation's statements divided by its
+calls, and are available for an operation only when some test exercised just that operation. A `perCall` ceiling that
+could not be checked this way is `unmeasured` and needs a person, never silently passes.
+
 Latency is compared per operation (`METHOD /path/{template}`) over successful calls (status below 400), using each
 round's p95 and the median of those across rounds. An operation needs at least 3 calls on a side to be compared; one
 that only the change serves (a new endpoint) is held to the ceilings alone.
+
+## Right-sizing (advisory)
+
+With `budgets.sizing` pointing at the service's Kubernetes manifests, or a Helm values file and the dotted paths of
+its quantities, the run reads the memory and CPU **requests and limits** the service ships and sets them beside what
+the test workload used (the median peak RSS and the median CPU cores over the measured head rounds):
+
+```yaml
+budgets:
+  sizing:
+    values:
+      file: deploy/helm/values.yaml
+      cpuRequest: resources.requests.cpu
+      memoryRequest: resources.requests.memory
+      memoryLimit: resources.limits.memory
+```
+
+```text
+memory: requests 2 GiB, peak 210 MiB in the test workload: 10 % used
+memory: peak RSS 480 MiB is within 6 % of the 512 MiB limit
+```
+
+This is **always a note, and never changes a verdict**: the test workload is not production traffic, so the figures
+are a lead for a person (an oversized request wastes a node, a limit just above the peak is an OOM kill waiting for a
+busy hour), not a sizing decision. Paths must be inside the repository; a file that cannot be read, a quantity that
+is not valid Kubernetes syntax (`2GB`), or more than one container with no `container:` name is one note saying why.
+Quantities are parsed exactly (`1.5Gi`, `250m`, `1E`) and rounded up. The pointer is not a ceiling, so it is not part
+of what the guard calls a loosening.
 
 ## The verdict
 
@@ -154,6 +242,8 @@ Of two reports for one service the worse wins, as for every other kind of eviden
 
 ## Limits
 
+- The `queries` counter for MySQL and MariaDB (`SHOW GLOBAL STATUS` `Questions`) is tested against recorded
+  answers only, not yet against a real server; PostgreSQL's (`pg_stat_statements`) is proven in a Docker test.
 - The workload is the test suite, not production traffic: a leak that needs a code path the tests never take, or
   hours to show, is not seen. `vgate canary` watches the deployed version ([after-deploy.md](after-deploy.md)); an
   escape becomes an incident and a test ([learning-loop.md](learning-loop.md)).
@@ -171,5 +261,16 @@ Of two reports for one service the worse wins, as for every other kind of eviden
 - In CI, the run and the change's code share one job. Sign the evidence (a key the change's code cannot read) so a
   process the change leaves behind cannot rewrite `resources.json` before it is collected, as for every evidence file
   ([ci.md](ci.md)).
+- The counters measure how much work the app does for the tests' data, not for production's: an N+1 over 12 seed rows
+  is 13 statements, over production's rows thousands, and the run blocks on the shape (a statement per row), which
+  it sees. A change whose cost depends on volumes the seed does not reach is not seen.
+- Engines without a counter (see Work counters) are not measured; a host app (`stack.sh`) database is not started with
+  `pg_stat_statements`, so its statements are `unmeasured`.
+- `pg_stat_statements` runs in the base's and the change's database alike (`track=all`, 10 000 entries), so its small
+  cost is on both sides. A custom `postgres` image must ship the contrib modules.
+- Cache warm-up differs between runs (the first round is never measured); a cache that fills only late can make the
+  head's statements fall over rounds, which is shown as an improvement, never hidden.
+- `--attribution test` runs one worker per round, so a suite takes longer than in CI's usual run (+65 % on
+  `example-payments`); the default counts the whole round instead.
 - A host app (`stack.sh`) that only forwards to a container it starts is measured as unmeasured: declare
   `environment:` so the probe reads the container itself.

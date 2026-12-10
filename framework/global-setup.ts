@@ -53,7 +53,7 @@ export default async function globalSetup(): Promise<void> {
   }
   const runId = (process.env.RUN_ID ??= newRunId());
   // The observed-call feed and the browser findings (framework/ui) of earlier runs never count for this one.
-  for (const feed of ['observed', 'ui']) {
+  for (const feed of ['observed', 'ui', 'work']) {
     const dir = resolve(reportsDir, feed);
     if (!existsSync(dir)) continue;
     // Only this feed's own files: a subfolder (observed/journey, a journey run's feed) is not the service's, and the

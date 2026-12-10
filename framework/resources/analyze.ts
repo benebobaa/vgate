@@ -5,7 +5,17 @@
  * only an absolute ceiling blocks. A signal that could not be measured is never counted as zero: it asks a person.
  */
 import { MIN_ROUNDS } from './budgets.ts';
-import type { Analyze, Budgets, ResourceFinding, ResourcesVerdict, RoundResult, SideRun, Signal } from './types.ts';
+import type {
+  Analyze,
+  Budgets,
+  ResourceFinding,
+  ResourcesVerdict,
+  RoundResult,
+  SideRun,
+  Signal,
+  WorkCounts,
+  WorkUnit,
+} from './types.ts';
 
 /** A handle count leaks steadily when it never falls and rises in at least this share of the rounds. */
 export const STEADY_HANDLE_SHARE = 0.6;
@@ -482,11 +492,16 @@ interface OperationLatency {
   calls: number;
 }
 
-function operationLatency(rounds: RoundResult[], op: string): OperationLatency {
+/** A round's per-operation samples: durations (latency) or response sizes (bytes). */
+type Samples = (round: RoundResult) => Record<string, number[]> | undefined;
+const durations: Samples = (round) => round.latencies;
+const sizes: Samples = (round) => round.sizes;
+
+function operationLatency(rounds: RoundResult[], op: string, pick: Samples = durations): OperationLatency {
   const perRound = new Map<number, number>();
   let calls = 0;
   for (const round of rounds) {
-    const samples = round.latencies[op] ?? [];
+    const samples = pick(round)?.[op] ?? [];
     calls += samples.length;
     const value = p95(samples);
     if (value !== null) perRound.set(round.round, value);
@@ -611,6 +626,431 @@ function latencyFindings(base: SideRun | null, head: SideRun, budgets: Budgets):
         ...numbers,
       });
     }
+  }
+  return found;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Response size, per operation: the same shape as latency, on bytes. A null base: ceilings only.
+// ---------------------------------------------------------------------------------------------------------------
+
+const KIB = 1024;
+const size = (bytes: number) =>
+  bytes >= KIB * KIB
+    ? `${num(bytes / (KIB * KIB), 2)} MiB`
+    : bytes >= KIB
+      ? `${num(bytes / KIB, 1)} KiB`
+      : `${num(bytes, 0)} B`;
+
+function bytesFindings(base: SideRun | null, head: SideRun, budgets: Budgets): ResourceFinding[] {
+  const baseRounds = base ? measured(base) : [];
+  const headRounds = measured(head);
+  const ops = [...new Set([...baseRounds, ...headRounds].flatMap((r) => Object.keys(r.sizes ?? {})))].sort();
+  const { regressPct, minDelta } = budgets.bytes;
+  const found: ResourceFinding[] = [];
+  for (const operation of ops) {
+    const b = operationLatency(baseRounds, operation, sizes);
+    const h = operationLatency(headRounds, operation, sizes);
+    if (h.value === null || h.calls < MIN_CALLS) continue;
+    const limit = budgets.bytes.operations?.[operation]?.p95Bytes;
+    if (limit !== undefined && h.value > limit) {
+      const baseSays = !base
+        ? ''
+        : b.value === null
+          ? ' (the base does not serve it)'
+          : ` (the base: ${size(b.value)})`;
+      found.push({
+        signal: 'bytes',
+        kind: 'ceiling',
+        severity: 'block',
+        operation,
+        detail: `${operation} answered with ${size(h.value)} at p95, above its ceiling of ${size(limit)}${baseSays}`,
+        base: b.value === null ? null : exact(b.value),
+        head: exact(h.value),
+        limit,
+      });
+    }
+    if (b.value === null || b.calls < MIN_CALLS) continue;
+    const numbers = { base: exact(b.value), head: exact(h.value), limit: regressPct };
+    const change = b.value === 0 ? 0 : ((h.value - b.value) / b.value) * 100;
+    const bigger = paired(b, h, (hv, bv) => hv > bv);
+    const smaller = paired(b, h, (hv, bv) => hv < bv);
+    if (h.value > b.value * (1 + regressPct / 100) && h.value - b.value >= minDelta && bigger.consistent) {
+      found.push({
+        signal: 'bytes',
+        kind: 'regression',
+        severity: 'approve',
+        operation,
+        detail:
+          `${operation} answers with more data at p95, from ${size(b.value)} to ${size(h.value)} (+${pct(change)}), ` +
+          `in ${bigger.agree} of ${bigger.pairs} rounds; ${pct(regressPct)} is allowed`,
+        ...numbers,
+      });
+    } else if (h.value < b.value * (1 - regressPct / 100) && b.value - h.value >= minDelta && smaller.consistent) {
+      found.push({
+        signal: 'bytes',
+        kind: 'improvement',
+        severity: 'note',
+        operation,
+        detail:
+          `${operation} answers with less data at p95, from ${size(b.value)} to ${size(h.value)} (${pct(change)}), ` +
+          `in ${smaller.agree} of ${smaller.pairs} rounds`,
+        ...numbers,
+      });
+    }
+  }
+  return found;
+}
+
+/** An operation held to a size ceiling that no phase of the change served often enough to judge is a ceiling never checked. */
+function bytesChecked(runs: SideRun[], budgets: Budgets): ResourceFinding[] {
+  const found: ResourceFinding[] = [];
+  const named = Object.entries(budgets.bytes.operations ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  for (const [operation, { p95Bytes }] of named) {
+    const calls = runs.map((run) => operationLatency(measured(run), operation, sizes).calls);
+    if (calls.some((n) => n >= MIN_CALLS)) continue;
+    const most = Math.max(0, ...calls);
+    found.push({
+      signal: 'bytes',
+      kind: 'unmeasured',
+      severity: 'approve',
+      operation,
+      detail:
+        most === 0
+          ? `the budgets hold ${operation} to ${size(p95Bytes)} but the change never called it through vgate's HTTP client, so its ceiling was not checked`
+          : `the budgets hold ${operation} to ${size(p95Bytes)} but the change called it only ${most} ${most === 1 ? 'time' : 'times'} in a run, fewer than the ${MIN_CALLS} needed to check its ceiling`,
+    });
+  }
+  return found;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Work counters: statements the databases ran, calls the stubbed dependencies took. Near-deterministic, so a rise
+// every round shows blocks; a rise only some rounds show asks a person. Per round, and per operation or test where
+// the tests were snapshotted one by one (attribution `test`).
+// ---------------------------------------------------------------------------------------------------------------
+
+type Counter = { signal: 'queries' } | { signal: 'calls'; dependency: string };
+
+const counterValue = (counts: WorkCounts, counter: Counter): number | null | undefined =>
+  counter.signal === 'queries' ? counts.queries : counts.calls[counter.dependency];
+
+/** `120 statements`, `1 call`: the counter's noun. */
+function noun(counter: Counter, n: number): string {
+  if (counter.signal === 'queries') return `${num(n, 1)} ${n === 1 ? 'statement' : 'statements'}`;
+  return `${num(n, 1)} ${n === 1 ? 'call' : 'calls'}`;
+}
+
+interface CountPair {
+  round: number;
+  base: number | null | undefined;
+  head: number | null | undefined;
+}
+
+interface CountVerdict {
+  kind: 'regression' | 'improvement' | 'new-dependency';
+  block: boolean;
+  base: number;
+  head: number;
+  /** Rounds that moved the same way, and rounds that could be compared. */
+  agree: number;
+  pairs: number;
+  /** Rounds in which a counter could not be read on a side (the series is then never `every round`). */
+  unreadable: number;
+}
+
+const bothRead = (p: CountPair): p is { round: number; base: number; head: number } =>
+  typeof p.base === 'number' && typeof p.head === 'number';
+
+/**
+ * Judges one counter's series of paired rounds. A regression is `regressPct` above the base AND at least `minDelta`
+ * more; it blocks when EVERY round shows it (counts are deterministic), else a person looks. A dependency the base
+ * never called in a measured round is not a regression but a new dependency (context). A fall that most rounds show is
+ * an improvement.
+ */
+function judgeCounts(pairs: CountPair[], regressPct: number, minDelta: number, allowNew: boolean): CountVerdict | null {
+  const read = pairs.filter(bothRead);
+  if (read.length === 0) return null;
+  const up = read.filter((p) => p.head > p.base * (1 + regressPct / 100) && p.head - p.base >= minDelta);
+  const down = read.filter((p) => p.head < p.base * (1 - regressPct / 100) && p.base - p.head >= minDelta);
+  const base = median(read.map((p) => p.base)) as number;
+  const head = median(read.map((p) => p.head)) as number;
+  const unreadable = pairs.length - read.length;
+  if (up.length > 0) {
+    const never = allowNew && read.every((p) => p.base === 0);
+    return {
+      kind: never ? 'new-dependency' : 'regression',
+      block: !never && up.length === pairs.length,
+      base,
+      head,
+      agree: up.length,
+      pairs: pairs.length,
+      unreadable,
+    };
+  }
+  if (down.length > 0 && down.length >= Math.ceil(CONSISTENT_ROUND_SHARE * read.length))
+    return { kind: 'improvement', block: false, base, head, agree: down.length, pairs: pairs.length, unreadable };
+  return null;
+}
+
+const rounds_ = (n: number) => `${n} ${n === 1 ? 'round' : 'rounds'}`;
+
+function countFinding(
+  verdict: CountVerdict,
+  counter: Counter,
+  what: { per: 'round' | 'operation' | 'test'; label?: string; perCall?: { base: number; head: number } },
+  limits: { regressPct: number; minDelta: number },
+): ResourceFinding {
+  const { kind, block, base, head, agree, pairs } = verdict;
+  const subject =
+    counter.signal === 'queries'
+      ? what.per === 'round'
+        ? 'the database'
+        : what.per === 'operation'
+          ? (what.label as string)
+          : `per test: ${JSON.stringify(what.label)}`
+      : what.per === 'round'
+        ? `calls to ${counter.dependency}`
+        : what.per === 'operation'
+          ? `${what.label} (calls to ${counter.dependency})`
+          : `per test: ${JSON.stringify(what.label)} (calls to ${counter.dependency})`;
+  const verb = counter.signal === 'queries' ? 'ran' : 'made';
+  const change = base === 0 ? 0 : ((head - base) / base) * 100;
+  const where = verdict.unreadable > 0 ? `, ${verdict.unreadable} not readable` : '';
+  const spread = `in ${agree} of ${rounds_(pairs)}${where}`;
+  const perCall = what.perCall ? `: ${num(what.perCall.head, 1)} per call against ${num(what.perCall.base, 1)}` : '';
+  const numbers = {
+    signal: counter.signal,
+    per: what.per,
+    ...(what.per === 'operation' && what.label ? { operation: what.label } : {}),
+    ...(counter.signal === 'calls' ? { dependency: counter.dependency } : {}),
+    base: exact(base),
+    head: exact(head),
+    limit: limits.regressPct,
+  } as const;
+  if (kind === 'new-dependency')
+    return {
+      ...numbers,
+      kind: 'context',
+      severity: 'note',
+      detail: `the change calls ${counter.signal === 'calls' ? counter.dependency : 'a dependency'}, which the base never called: ${noun(counter, head)} per round${what.per === 'round' ? '' : ` (${subject})`}`,
+    };
+  if (kind === 'improvement')
+    return {
+      ...numbers,
+      kind: 'improvement',
+      severity: 'note',
+      detail: `${subject} ${verb} ${noun(counter, head)} per round against the base's ${num(base, 1)} (${pct(change)})${perCall}, ${spread}`,
+    };
+  return {
+    ...numbers,
+    kind: 'regression',
+    severity: block ? 'block' : 'approve',
+    detail:
+      `${subject} ${verb} ${noun(counter, head)} per round against the base's ${num(base, 1)} (+${pct(change)})${perCall}, ` +
+      `${spread}; ${pct(limits.regressPct)} and at least ${noun(counter, limits.minDelta)} more is allowed` +
+      (block ? ': a rise every round is not noise' : ''),
+  };
+}
+
+/** The measured rounds both sides ran, in round order. */
+function pairedRounds(
+  base: RoundResult[],
+  head: RoundResult[],
+): Array<{ round: number; base: RoundResult; head: RoundResult }> {
+  const byRound = new Map(base.map((r) => [r.round, r]));
+  return head.flatMap((h) => {
+    const b = byRound.get(h.round);
+    return b ? [{ round: h.round, base: b, head: h }] : [];
+  });
+}
+
+/** Counters present on a side: queries when any round has a statement counter, every dependency named. */
+function counterList(rounds: RoundResult[]): Counter[] {
+  const works = rounds.flatMap((r) => (r.work ? [r.work] : []));
+  const list: Counter[] = [];
+  if (works.some((w) => w.total.queries !== undefined)) list.push({ signal: 'queries' });
+  for (const name of [...new Set(works.flatMap((w) => Object.keys(w.total.calls)))].sort())
+    list.push({ signal: 'calls', dependency: name });
+  return list;
+}
+
+const limitsOf = (counter: Counter, budgets: Budgets) =>
+  counter.signal === 'queries' ? budgets.queries : budgets.calls;
+
+/** A counter no round of a side could read, as one finding: unmeasured, never zero. */
+function unreadFindings(
+  side: SideRun,
+  rounds: RoundResult[],
+  counter: Counter,
+  whose: 'change' | 'base',
+): ResourceFinding[] {
+  const values = rounds.flatMap((r) => (r.work ? [counterValue(r.work.total, counter)] : []));
+  if (values.length > 0 && values.some((v) => typeof v === 'number')) return [];
+  const problem = rounds.flatMap((r) => r.work?.problems ?? [])[0];
+  const what = counter.signal === 'queries' ? 'the statements the database ran' : `the calls to ${counter.dependency}`;
+  const detail = `${what} could not be counted on ${whose === 'change' ? 'the change' : 'the base'}${problem ? ` (${problem})` : ` (probe: ${side.probe})`}`;
+  return whose === 'change'
+    ? [
+        {
+          signal: counter.signal,
+          kind: 'unmeasured',
+          severity: 'approve',
+          ...(counter.signal === 'calls' ? { dependency: counter.dependency } : {}),
+          detail: `${detail}, so extra work cannot be ruled out`,
+          head: null,
+        },
+      ]
+    : [
+        {
+          signal: counter.signal,
+          kind: 'unmeasured',
+          severity: 'note',
+          ...(counter.signal === 'calls' ? { dependency: counter.dependency } : {}),
+          detail: `${detail}, so the change's work cannot be compared`,
+          base: null,
+        },
+      ];
+}
+
+function workFindings(base: SideRun | null, head: SideRun, budgets: Budgets): ResourceFinding[] {
+  const headRounds = measured(head);
+  const baseRounds = base ? measured(base) : [];
+  const found: ResourceFinding[] = [];
+  const unsupported = [...new Set(headRounds.flatMap((r) => r.work?.unsupported ?? []))];
+  if (unsupported.length > 0)
+    found.push({
+      signal: 'queries',
+      kind: 'unmeasured',
+      severity: 'note',
+      detail: `the statements of ${unsupported.join(', ')} are not counted: no work counter is read for that engine`,
+    });
+  const wanted = counterList(headRounds);
+  for (const counter of wanted) {
+    const unread = unreadFindings(head, headRounds, counter, 'change');
+    if (unread.length > 0) {
+      found.push(...unread);
+      continue;
+    }
+    if (!base) continue;
+    const baseUnread = unreadFindings(base, baseRounds, counter, 'base');
+    if (baseUnread.length > 0 || !counterList(baseRounds).some((c) => JSON.stringify(c) === JSON.stringify(counter))) {
+      found.push(...baseUnread);
+      continue;
+    }
+    const limits = limitsOf(counter, budgets);
+    const rounds = pairedRounds(baseRounds, headRounds);
+    const allowNew = counter.signal === 'calls';
+    // Per operation or test, where both sides were snapshotted test by test.
+    const attributed = rounds.filter((r) => r.base.work?.attribution === 'test' && r.head.work?.attribution === 'test');
+    const unitFindings: ResourceFinding[] = [];
+    if (attributed.length > 0) {
+      const keys = [...new Set(attributed.flatMap((r) => Object.keys(r.head.work?.units ?? {})))].sort();
+      for (const key of keys) {
+        const pairs: CountPair[] = attributed.flatMap((r) => {
+          const b = r.base.work?.units?.[key];
+          const h = r.head.work?.units?.[key];
+          return b && h
+            ? [{ round: r.round, base: counterValue(b.counts, counter), head: counterValue(h.counts, counter) }]
+            : [];
+        });
+        const verdict = judgeCounts(pairs, limits.regressPct, limits.minDelta, allowNew);
+        if (!verdict) continue;
+        const sample = attributed.map((r) => r.head.work?.units?.[key]).find((u): u is WorkUnit => u !== undefined);
+        const baseSample = attributed.map((r) => r.base.work?.units?.[key]).find((u): u is WorkUnit => u !== undefined);
+        const calls = sample && baseSample && sample.operation && sample.httpCalls > 0 && baseSample.httpCalls > 0;
+        unitFindings.push(
+          countFinding(
+            verdict,
+            counter,
+            {
+              per: sample?.operation ? 'operation' : 'test',
+              label: sample?.operation ? key : key.replace(/^test: /, ''),
+              ...(calls
+                ? {
+                    perCall: {
+                      base: verdict.base / baseSample.httpCalls,
+                      head: verdict.head / sample.httpCalls,
+                    },
+                  }
+                : {}),
+            },
+            limits,
+          ),
+        );
+      }
+    }
+    found.push(...unitFindings);
+    // The whole round, unless a unit already told which operation or test it is (then it would be said twice).
+    const total = judgeCounts(
+      rounds.map((r) => ({
+        round: r.round,
+        base: r.base.work ? counterValue(r.base.work.total, counter) : null,
+        head: r.head.work ? counterValue(r.head.work.total, counter) : null,
+      })),
+      limits.regressPct,
+      limits.minDelta,
+      allowNew,
+    );
+    if (total) {
+      const wholeRound = countFinding(total, counter, { per: 'round' }, limits);
+      if (!unitFindings.some((f) => f.kind === wholeRound.kind)) found.push(wholeRound);
+    }
+  }
+  return found;
+}
+
+/** One operation's statements per call: the median over the rounds of its unit's statements / its HTTP calls. */
+function perCallOf(rounds: RoundResult[], operation: string): number | null {
+  const values = rounds.flatMap((r) => {
+    const unit = r.work?.units?.[operation];
+    return unit?.operation && unit.httpCalls > 0 && typeof unit.counts.queries === 'number'
+      ? [unit.counts.queries / unit.httpCalls]
+      : [];
+  });
+  return median(values);
+}
+
+/** `queries.operations.<op>.perCall`: statements per call of an operation above it blocks. Needs test attribution. */
+function queryCeilings(side: SideRun, budgets: Budgets): ResourceFinding[] {
+  const found: ResourceFinding[] = [];
+  const rounds = measured(side);
+  for (const [operation, { perCall }] of Object.entries(budgets.queries.operations ?? {}).sort(([a], [b]) =>
+    a.localeCompare(b),
+  )) {
+    const value = perCallOf(rounds, operation);
+    if (value === null || value <= perCall) continue;
+    found.push({
+      signal: 'queries',
+      kind: 'ceiling',
+      severity: 'block',
+      per: 'operation',
+      operation,
+      detail: `${operation} ran ${num(value, 1)} statements per call, above its ceiling of ${num(perCall, 1)}`,
+      head: exact(value),
+      limit: perCall,
+    });
+  }
+  return found;
+}
+
+/** A per-call ceiling no phase could attribute to the operation is a ceiling never checked. */
+function queriesChecked(runs: SideRun[], budgets: Budgets): ResourceFinding[] {
+  const found: ResourceFinding[] = [];
+  for (const [operation, { perCall }] of Object.entries(budgets.queries.operations ?? {}).sort(([a], [b]) =>
+    a.localeCompare(b),
+  )) {
+    if (runs.some((run) => perCallOf(measured(run), operation) !== null)) continue;
+    found.push({
+      signal: 'queries',
+      kind: 'unmeasured',
+      severity: 'approve',
+      per: 'operation',
+      operation,
+      detail:
+        `the budgets hold ${operation} to ${num(perCall, 1)} statements per call but no test of the change exercised only ` +
+        `that operation (or the statements could not be counted test by test), so its ceiling was not checked`,
+    });
   }
   return found;
 }
@@ -743,7 +1183,12 @@ export const analyze: Analyze = (base, head, budgets, extra) => {
   const headRounds = measured(head);
   const workload = workloadFindings(baseRounds, headRounds, budgets);
   if (headRounds.length === 0) return judge(workload);
-  const checked = ceilingsChecked(extra ? [head, extra] : [head], budgets);
+  const phases = extra ? [head, extra] : [head];
+  const checked = [
+    ...ceilingsChecked(phases, budgets),
+    ...bytesChecked(phases, budgets),
+    ...queriesChecked(phases, budgets),
+  ];
   if (headRounds.length < MIN_ROUNDS) return judge([...workload, ...ceilingsOnly(head, budgets), ...checked]);
   const against = baseRounds.length >= MIN_ROUNDS ? base : null;
   return judge([
@@ -753,6 +1198,9 @@ export const analyze: Analyze = (base, head, budgets, extra) => {
     ...peakFindings(against, head, budgets),
     ...latencyRecorded(against, head),
     ...latencyFindings(against, head, budgets),
+    ...bytesFindings(against, head, budgets),
+    ...workFindings(against, head, budgets),
+    ...queryCeilings(head, budgets),
     ...checked,
     ...cpuFindings(against, head, budgets),
   ]);
@@ -764,6 +1212,8 @@ function ceilingsOnly(side: SideRun, budgets: Budgets): ResourceFinding[] {
     ...peakFindings(null, side, budgets),
     ...latencyRecorded(null, side),
     ...latencyFindings(null, side, budgets),
+    ...bytesFindings(null, side, budgets),
+    ...queryCeilings(side, budgets),
   ];
 }
 
@@ -818,6 +1268,7 @@ export function analyzeExtra(extra: SideRun, budgets: Budgets): { findings: Reso
     findings.push(
       ...HANDLES.flatMap(([handle, label]) => handleFindings(handle, label, null, extra, budgets)),
       ...memoryLeakFindings(null, extra, budgets),
+      ...workFindings(null, extra, budgets),
     );
   }
   if (rounds.length > 0) findings.push(...ceilingsOnly(extra, budgets));
