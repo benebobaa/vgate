@@ -1787,6 +1787,7 @@ export const id: Dict = {
     agentSays: 'Kata agen',
     transcript: 'Transkrip agen',
     auditTitle: 'Log audit',
+    auditHidden: 'Entri audit ditampilkan kepada admin, QA lead, dan auditor.',
     auditLead: (n: number, covered: number) =>
       `${n} entri mencatat apa yang terjadi pada perubahan ini; ${covered} tercakup oleh anchor.`,
     colSeq: 'Entri',

@@ -35,6 +35,8 @@ export function summarize(t: Dict, fmt: Fmt, r: TrustReceipt): string[] {
       : t.trust.guardSome(g.total, g.approved, g.approvers.map((x) => `${x.name} (${roleName(t, x.role)})`).join(', ')),
   );
   lines.push(r.summary.overrides > 0 ? t.trust.overrides(r.summary.overrides) : t.trust.overridesNone);
-  lines.push(r.summary.anchoredAt ? t.trust.anchored(fmt.dateTime(r.summary.anchoredAt)) : t.trust.notAnchored);
+  // For a reader who may not see the audit log nothing is known of it here: say nothing rather than "not anchored".
+  if (r.audit.visible)
+    lines.push(r.summary.anchoredAt ? t.trust.anchored(fmt.dateTime(r.summary.anchoredAt)) : t.trust.notAnchored);
   return lines;
 }

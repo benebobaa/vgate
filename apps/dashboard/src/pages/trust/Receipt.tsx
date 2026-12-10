@@ -209,38 +209,46 @@ export function ReceiptBody({ receipt, slug }: { receipt: TrustReceipt; slug: st
       )}
 
       <h3 className="trust-h">{t.trust.auditTitle}</h3>
-      <p className="muted">{t.trust.auditLead(audit.entries.length, audit.anchoredEntries)}</p>
-      <p>{audit.anchor ? t.trust.anchorLine(fmt.dateTime(audit.anchor.anchoredAt), anchorWhere) : t.trust.noAnchor}</p>
-      <div className="table-wrap">
-        <table className="table table--compact trust-table">
-          <thead>
-            <tr>
-              <th>{t.trust.colSeq}</th>
-              <th>{t.trust.colWhen}</th>
-              <th>{t.trust.colAction}</th>
-              <th>{t.trust.colHash}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {audit.entries.map((e) => (
-              <tr key={e.seq}>
-                <td>{e.seq}</td>
-                <td>{fmt.dateTime(e.at)}</td>
-                <td>{(t.audit.actions as Record<string, string>)[e.action] ?? e.action}</td>
-                <td>
-                  <Mono title={e.hash}>{shortSha(e.hash)}</Mono>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      {audit.visible ? (
+        <>
+          <p className="muted">{t.trust.auditLead(audit.entries.length, audit.anchoredEntries)}</p>
+          <p>
+            {audit.anchor ? t.trust.anchorLine(fmt.dateTime(audit.anchor.anchoredAt), anchorWhere) : t.trust.noAnchor}
+          </p>
+          <div className="table-wrap">
+            <table className="table table--compact trust-table">
+              <thead>
+                <tr>
+                  <th>{t.trust.colSeq}</th>
+                  <th>{t.trust.colWhen}</th>
+                  <th>{t.trust.colAction}</th>
+                  <th>{t.trust.colHash}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {audit.entries.map((e) => (
+                  <tr key={e.seq}>
+                    <td>{e.seq}</td>
+                    <td>{fmt.dateTime(e.at)}</td>
+                    <td>{(t.audit.actions as Record<string, string>)[e.action] ?? e.action}</td>
+                    <td>
+                      <Mono title={e.hash}>{shortSha(e.hash)}</Mono>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      ) : (
+        <p className="muted">{t.trust.auditHidden}</p>
+      )}
 
       <h3 className="trust-h">{t.trust.checkTitle}</h3>
       <p className="muted">{t.trust.checkLead}</p>
       <pre className="trust-cmd">
-        {sample ? `vgate evidence verify ${sample.id} --keys <keys.json>\n` : ''}vgate audit verify --server &lt;url&gt;
-        --anchors &lt;dir&gt;
+        {sample ? `vgate evidence verify ${sample.id} --keys <keys.json>\n` : ''}
+        {audit.visible ? 'vgate audit verify --server <url> --anchors <dir>' : ''}
       </pre>
     </div>
   );

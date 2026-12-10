@@ -115,6 +115,7 @@ const receipt = (over: Partial<TrustReceipt> = {}): TrustReceipt =>
     mutation: [{ service: 'orders', runId: RUN, state: 'pass', score: 0.82, threshold: 0.7 }],
     agentNotes: [{ by: 'agent', runId: RUN, text: 'the refund path looks racy to me' }],
     audit: {
+      visible: true,
       entries: [
         {
           seq: 40,
@@ -273,6 +274,30 @@ describe('trust receipt print view', () => {
     );
     expect(page).not.toContain('<img src=x');
     expect(page).toContain('&lt;img src=x onerror=alert(1)&gt;');
+  });
+
+  it('hides the audit log from a reader who may not read it: one sentence, no table, in both languages', () => {
+    const hidden = receipt({
+      audit: { visible: false, entries: [], anchoredEntries: 0, anchor: null, firstAnchor: null },
+      summary: { ...receipt().summary, anchoredAt: null },
+    });
+    const en = html('en', hidden);
+    expect(en).toContain('The audit entries are shown to admins, QA leads and auditors.');
+    expect(en).not.toContain('Audit entries anchored');
+    expect(en).not.toContain('not anchored outside the server yet');
+    expect(en).not.toContain('vgate audit verify');
+    expect(en).not.toContain('git: acme/anchors');
+    expect(en).not.toContain('Hash</th>');
+    expect(en).not.toContain('Result received');
+    expect(en).toContain('Re-run and signed by github-actions.');
+    const id = html('id', hidden);
+    expect(id).toContain('Entri audit ditampilkan kepada admin, QA lead, dan auditor.');
+    expect(id).not.toContain('Hash</th>');
+    expect(id).not.toContain('The audit entries are shown');
+    // The summary says nothing of anchoring when the log is not shown: not "not anchored" either.
+    expect(summarize(DICTS.en, fmt, hidden)).toHaveLength(5);
+    expect(html('en')).not.toContain('The audit entries are shown to admins');
+    expect(html('en')).toContain('Hash</th>');
   });
 
   it('builds the print path with its language, and encodes what it was given', () => {

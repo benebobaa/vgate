@@ -10,6 +10,9 @@ import { CLI, EXIT, UsageError, type Result } from './output.ts';
 import { printable } from './runner.ts';
 import { jsonOf, NotReady, notReadyResult, reader, READ_TOKEN_PATTERN, type ServerOptions } from './trust-client.ts';
 
+/** What a reader sees where the audit entries would be when the server withheld them (docs/trust.md). */
+export const AUDIT_HIDDEN = 'The audit entries are shown to admins, QA leads and auditors.';
+
 export interface ReceiptOptions extends ServerOptions {
   change?: string;
   project?: string;
@@ -90,6 +93,7 @@ export interface ReceiptView {
   mutation?: { service?: string; state?: string | null; score?: number | null; threshold?: number | null }[];
   agentNotes?: { text?: string }[];
   audit?: {
+    visible?: boolean;
     entries?: { seq?: number }[];
     anchoredEntries?: number;
     anchor?: { location?: string | null; anchoredAt?: string } | null;
@@ -99,6 +103,8 @@ export interface ReceiptView {
 /** The receipt as plain lines: a summary a person can read in ten seconds, then the facts behind it. */
 export function renderReceipt(r: ReceiptView): string[] {
   const lines: string[] = [];
+  // A reader who may not read the audit log gets none of it (`audit.visible: false`), and no claim about its anchoring.
+  const auditHidden = r.audit?.visible === false;
   const author = r.author ?? {};
   const who =
     author.kind === 'agent'
@@ -117,7 +123,11 @@ export function renderReceipt(r: ReceiptView): string[] {
     `  ${runners.length > 0 ? `Re-run and signed by ${runners.join(', ')}` : 'No runner signed evidence for it'}. Signatures checked when the evidence arrived: ${sig.verified} of ${sig.total}.`,
     `  ${guard.total === 0 ? 'No guard findings' : `${guard.total} guard finding${guard.total === 1 ? '' : 's'}, ${guard.approved} approved${approvers ? ` by ${approvers}` : ''}`}.`,
     `  ${r.summary?.overrides ? `${r.summary.overrides} failed agent verification${r.summary.overrides === 1 ? '' : 's'} overruled by a person.` : 'No agent verification was overruled.'}`,
-    `  ${r.summary?.anchoredAt ? `Audit entries anchored outside the server at ${p(r.summary.anchoredAt)}.` : 'Its newest audit entries are not anchored outside the server yet.'}`,
+    ...(auditHidden
+      ? []
+      : [
+          `  ${r.summary?.anchoredAt ? `Audit entries anchored outside the server at ${p(r.summary.anchoredAt)}.` : 'Its newest audit entries are not anchored outside the server yet.'}`,
+        ]),
     '',
   );
   lines.push('Runs that judged it');
@@ -169,11 +179,13 @@ export function renderReceipt(r: ReceiptView): string[] {
     for (const n of r.agentNotes ?? []) lines.push(`  - agent: ${p(n.text)}`);
   }
   const audit = r.audit ?? { entries: [], anchoredEntries: 0 };
-  lines.push(
-    '',
-    `Audit log: ${audit.entries?.length ?? 0} entries about this change (entries ${audit.entries?.[0]?.seq ?? '-'} to ${audit.entries?.at(-1)?.seq ?? '-'}), ${audit.anchoredEntries ?? 0} covered by an anchor${audit.anchor ? ` (${p(audit.anchor.location ?? 'location not named')}, ${p(audit.anchor.anchoredAt)})` : ''}`,
-    `  the hashes are in --json; recompute the chain with ${CLI} audit verify`,
-  );
+  if (auditHidden) lines.push('', AUDIT_HIDDEN);
+  else
+    lines.push(
+      '',
+      `Audit log: ${audit.entries?.length ?? 0} entries about this change (entries ${audit.entries?.[0]?.seq ?? '-'} to ${audit.entries?.at(-1)?.seq ?? '-'}), ${audit.anchoredEntries ?? 0} covered by an anchor${audit.anchor ? ` (${p(audit.anchor.location ?? 'location not named')}, ${p(audit.anchor.anchoredAt)})` : ''}`,
+      `  the hashes are in --json; recompute the chain with ${CLI} audit verify`,
+    );
   return lines;
 }
 
@@ -210,7 +222,7 @@ export async function receipt(options: ReceiptOptions): Promise<Result> {
       command,
       ok: true,
       exitCode: EXIT.ok,
-      summary: `Trust receipt of ${options.change} in ${project}: ${body.runs?.length ?? 0} runs, ${body.guard?.total ?? 0} guard findings, ${body.summary?.overrides ?? 0} overrides, ${body.summary?.anchoredAt ? `anchored ${body.summary.anchoredAt}` : 'not anchored'}`,
+      summary: `Trust receipt of ${options.change} in ${project}: ${body.runs?.length ?? 0} runs, ${body.guard?.total ?? 0} guard findings, ${body.summary?.overrides ?? 0} overrides${body.audit?.visible === false ? '' : body.summary?.anchoredAt ? `, anchored ${body.summary.anchoredAt}` : ', not anchored'}`,
       data: body,
       next: (body.runs ?? []).slice(0, 3).map((run) => `${CLI} evidence verify ${run.id}`),
       text: renderReceipt(body),

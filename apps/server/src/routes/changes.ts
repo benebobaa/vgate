@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { CHANGE_ID } from '../../../../packages/schema/bundle.ts';
 import { autoReproduce } from '../agents.ts';
 import { appendAudit } from '../audit.ts';
-import { projectFor, requireUser } from '../auth.ts';
+import { allowed, projectFor, requireUser } from '../auth.ts';
 import {
   changeFacts,
   changeHead,
@@ -122,7 +122,10 @@ export function changeRoutes(api: Hono<AppEnv>, deps: Deps): void {
    */
   api.get('/projects/:slug/changes/:changeId/receipt', async (c) => {
     const project = await projectFor(c, db, slugParam(c), 'changes.view');
-    return c.json(await buildReceipt(db, project, changeIdParam(c)));
+    // The receipt embeds rows of the audit chain, so it shows them only to whoever may read the audit log directly
+    // (`audit.view`): everyone else gets the rest of the receipt and `audit.visible: false`, and the log is not queried.
+    const includeAudit = allowed(project.role, false, 'audit.view');
+    return c.json(await buildReceipt(db, project, changeIdParam(c), { includeAudit }));
   });
 
   api.get('/projects/:slug/kpis', async (c) => {

@@ -129,6 +129,7 @@ export async function buildReceipt(
   db: Queryable,
   project: { id: string; slug: string; name: string },
   changeId: string,
+  { includeAudit }: { includeAudit: boolean },
   now = new Date(),
 ) {
   const [fact] = await changeFacts(db, project.id, [changeId]);
@@ -320,11 +321,15 @@ export async function buildReceipt(
     ...bundleIds.map((i) => `bundle:${i}`),
     ...jobIds.map((i) => `job:${i}`),
   ];
-  const auditRes = await db.query(
-    `SELECT seq, at, actor_type, actor_id, actor_name, action, target, hash FROM audit_log
-      WHERE project_id = $1 AND target = ANY($2::text[]) ORDER BY seq LIMIT $3`,
-    [project.id, targets, MAX_AUDIT_ENTRIES],
-  );
+  // Only for a reader who may read the audit log on its own (`audit.view`); for anyone else neither the log nor the
+  // anchors are queried at all.
+  const auditRes = includeAudit
+    ? await db.query(
+        `SELECT seq, at, actor_type, actor_id, actor_name, action, target, hash FROM audit_log
+          WHERE project_id = $1 AND target = ANY($2::text[]) ORDER BY seq LIMIT $3`,
+        [project.id, targets, MAX_AUDIT_ENTRIES],
+      )
+    : { rows: [] as Row[] };
   const entries = auditRes.rows.map((e: Row) => ({
     seq: Number(e.seq),
     at: iso(e.at),
@@ -409,6 +414,7 @@ export async function buildReceipt(
     mutation: [...mutation.values()],
     agentNotes,
     audit: {
+      visible: includeAudit,
       entries,
       anchoredEntries: entries.filter((e) => e.seq <= highestAnchor).length,
       anchor: covering.length > 0 ? anchorJson(covering[covering.length - 1]) : null,

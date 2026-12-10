@@ -2501,8 +2501,8 @@ export interface paths {
          *     `vgate decide` attested it), every run that judged it with its runner, agent family, vgate version and
          *     signature (checked when the evidence arrived), the guard findings and who approved each, the human sign-offs
          *     with role and comment, overrides of an agent's failed verification, acceptance criteria and mutation scores,
-         *     links to the evidence and the agent's transcript, and the audit entries about the change with their `seq` and
-         *     `hash` and the newest anchor covering them. Only facts the server holds or verified: an agent's notes are
+         *     links to the evidence and the agent's transcript, and, for admins, QA leads and auditors only (`audit.visible`),
+         *     the audit entries about the change with their `seq` and `hash` and the newest anchor covering them. Only facts the server holds or verified: an agent's notes are
          *     labelled `by: agent`, a person's comment `by: human`.
          */
         get: {
@@ -5376,6 +5376,8 @@ export interface components {
                 text: string;
             }[];
             audit: {
+                /** @description true when the caller may read the audit log on its own (`audit.view`: admin, qa_lead, auditor); false for everyone else, and then `entries` is empty, `anchor` and `firstAnchor` are null, `anchoredEntries` is 0 and `summary.anchoredAt` is null (nothing of the log is read for them) */
+                visible: boolean;
                 entries: {
                     seq: number;
                     /** Format: date-time */

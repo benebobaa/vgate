@@ -673,7 +673,7 @@ export class MockApi {
           criteria: [],
           mutation: [],
           agentNotes: [],
-          audit: { entries: [], anchoredEntries: 0, anchor: null, firstAnchor: null },
+          audit: { visible: true, entries: [], anchoredEntries: 0, anchor: null, firstAnchor: null },
           summary: {
             author: { kind: 'unknown', family: null, model: null, attested: false },
             runners: [],
