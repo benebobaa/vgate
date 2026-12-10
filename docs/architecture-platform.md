@@ -154,6 +154,9 @@ product, does it feel right), reviewing what exploratory agents find, and, until
 terminals and ATMs, played at the ISO 8583 level against a service that is itself a host, are in
 [terminals.md](terminals.md).
 
+What the app writes to its own logs is judged too: the gate captures the app container's output, fails on a card
+number, a credential or a seeded secret in it, and checks a declared log contract ([logs.md](logs.md)).
+
 Every protocol simulator and journey is built and verified against invented reference systems (a fictional shop, a
 fictional core banking simulator), never against or with material from a real company.
 

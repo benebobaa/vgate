@@ -3,6 +3,7 @@ import { dirname } from 'node:path';
 import { expect, type APIRequestContext } from '@playwright/test';
 import type { Auth, AuthHeaders } from '../auth/auth.ts';
 import type { EnvelopeRules, ServiceConfig, StreamingRules } from '../config.ts';
+import { traceparentOf } from '../logs/lines.ts';
 import { signWebhook, type SignOptions } from '../webhooks/sign.ts';
 import type { OpenApiContract } from './openapi.ts';
 import { checkDatetimeOffsets, checkHeaders } from './rules.ts';
@@ -361,6 +362,11 @@ export class ApiClient<P = Record<string, unknown>, D extends DataPath = undefin
     private readonly contract: OpenApiContract,
     private readonly auth: Auth,
     readonly recorder: CallRecorder,
+    /**
+     * The test's trace id (framework/logs): every call carries it as a W3C `traceparent`, so a line the service logs
+     * for the call can be attributed to this test. A `traceparent` the test sets itself is never overwritten.
+     */
+    private readonly traceId?: string,
   ) {}
 
   /**
@@ -444,6 +450,8 @@ export class ApiClient<P = Record<string, unknown>, D extends DataPath = undefin
       ...extra,
       ...options.headers,
     };
+    if (this.traceId !== undefined && header(headers, 'traceparent') === undefined)
+      headers.traceparent = traceparentOf(this.traceId);
     let data: string | undefined;
     if (options.rawBody !== undefined) data = options.rawBody;
     else if (options.body !== undefined) data = JSON.stringify(options.body);

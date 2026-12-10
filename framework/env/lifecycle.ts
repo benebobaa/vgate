@@ -26,6 +26,16 @@ import { appPortKeys, type EnvironmentDecl } from './declare.ts';
 import { plan, writeKindFiles, type Plan, type PlannedDependency, type PlannedMigration } from './generate.ts';
 import { withoutJudgeSecrets } from '../../packages/verification/secrets.ts';
 import type { Values } from './placeholders.ts';
+import {
+  hostCaptureFile,
+  logsDirOf,
+  markReady,
+  registerHostCapture,
+  resetLogs,
+  startDockerCapture,
+  stopCapture,
+} from '../logs/capture.ts';
+import { environmentSecrets, writeEnvironmentSecrets } from '../logs/known.ts';
 
 export interface EnvState {
   schema: 'vgate.env/1';
@@ -178,6 +188,8 @@ export async function envUp(options: EnvOptions): Promise<EnvState> {
   const dir = envDir(options.reportsDir, options.service);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
+  // The log capture of an earlier environment never stands in for this one's (docs/logs.md).
+  resetLogs(options.reportsDir, options.service);
   const runId = chooseRunId();
 
   const labels = runLabels(options.reportsDir, options.service);
@@ -242,6 +254,11 @@ export async function envUp(options: EnvOptions): Promise<EnvState> {
     // What a dependency was given as a password, key or token never goes into an error: a failed start prints the
     // containers' logs, and a service may log its own configuration.
     const secrets = secretValuesOf(planned.dependencies);
+    // The values this environment hands out, for the log check's `known` detector (kept beside the raw capture).
+    writeEnvironmentSecrets(
+      logsDirOf(options.reportsDir, options.service),
+      environmentSecrets(planned.dependencies, planned.appEnv),
+    );
     const infrastructure = ['dns', 'edge', ...Object.keys(options.decl.dependencies)];
     const started = await compose(state, ['up', '-d', '--remove-orphans', ...infrastructure], options.live);
     if (started.code !== 0) {
@@ -258,6 +275,8 @@ export async function envUp(options: EnvOptions): Promise<EnvState> {
         const app = await compose(state, ['up', '-d', '--no-deps', 'app'], options.live);
         if (app.code !== 0)
           throw new Error(`The app of ${options.service} did not start:\n${tailOf(maskSecrets(app.out, secrets), 30)}`);
+        // From the app's first line to the environment going down (docs/logs.md).
+        startDockerCapture(options.reportsDir, options.service, { project: state.project, composeFile });
       } else {
         // A host app listens on a fixed port: something already there (another checkout's app) would answer the
         // health check and be tested in this code's place. Refuse instead of adopting it.
@@ -267,11 +286,13 @@ export async function envUp(options: EnvOptions): Promise<EnvState> {
             `port ${options.decl.app.port} is already held by ${holder}, which this run did not start (another ` +
               `checkout's app?). Stop it or change environment.app.port; vgate never tests an app it did not start.`,
           );
-        state.appPid = startHostApp(planned, options, dir);
+        state.appPid = startHostApp(planned, options);
+        registerHostCapture(options.reportsDir, options.service, state.appPid);
       }
       await until(planned.appInside ? 180 : 60, `${options.service} at ${planned.appHealthUrl}`, () =>
         httpOk(planned.appHealthUrl),
       );
+      markReady(options.reportsDir, options.service);
       if (!planned.appInside && state.appPid) {
         const listener = await listenerPid(options.decl.app.port);
         if (listener !== undefined && !isDescendant(listener, state.appPid))
@@ -383,8 +404,9 @@ export function hostAppEnv(appEnv: Record<string, string>, base: NodeJS.ProcessE
   return { ...withoutJudgeSecrets(base), ...appEnv };
 }
 
-function startHostApp(planned: Plan, options: EnvOptions, dir: string): number {
-  const log = openSync(join(dir, 'app.log'), 'a');
+function startHostApp(planned: Plan, options: EnvOptions): number {
+  // The host app's own output is the log capture (docs/logs.md): stdout and stderr, as the app wrote them.
+  const log = openSync(hostCaptureFile(options.reportsDir, options.service), 'a');
   const command = options.decl.app.command ?? '';
   const child = spawn('sh', ['-c', `exec ${command}`], {
     detached: true,
@@ -425,6 +447,8 @@ const addresses = collectAddresses;
  * Superseded app images go too; the current one stays for the next run to reuse.
  */
 export async function envDown(reportsDir: string, service: string, live = false): Promise<boolean> {
+  // The capture's follower ends with the container; stop it first so that no process is left to follow nothing.
+  stopCapture(reportsDir, service);
   const state = readState(reportsDir, service);
   const orphans = (await labelledProjects(reportsDir, service)).filter((p) => p !== state?.project);
   for (const project of orphans) await removeProject(project, live);

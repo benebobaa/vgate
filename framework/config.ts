@@ -12,6 +12,7 @@ import { parseMobile } from './mobile/config.ts';
 import { parseSms, type SmsConfig } from './sms/config.ts';
 import type { MobileConfig } from './mobile/types.ts';
 import { parseUi, type UiConfig } from './ui/config.ts';
+import { parseLogs, type LogsConfig } from './logs/config.ts';
 
 /** Absolute path of the project under test (framework/project.ts): its vgate.yaml's directory. */
 export const projectRoot = project.root;
@@ -283,6 +284,8 @@ export interface ServiceConfig {
   ui?: UiConfig;
   /** A mobile app driven on emulators and simulators (`mobile:`, framework/mobile, docs/mobile.md); absent otherwise. */
   mobile?: MobileConfig;
+  /** What the service may write to its logs and the shape of its lines (`logs:`, framework/logs, docs/logs.md). */
+  logs?: LogsConfig;
 }
 
 /** `paths:` of a service.yaml: a list of non-empty globs, or absent. Shared with `vgate affected`. */
@@ -491,6 +494,7 @@ export function loadService(
     ),
     ui: parseUi(top.ui, `${name} service.yaml ui`),
     mobile: parseMobile(top.mobile, dir, `${name} service.yaml mobile`),
+    logs: parseLogs(top.logs, `${name} service.yaml logs`),
     backend: backend
       ? { repo: resolve(dir, required(text(backend.repo), 'backend.repo')), syncedCommit: text(backend.syncedCommit) }
       : undefined,

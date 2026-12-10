@@ -128,6 +128,10 @@ function fixture(options: { signedVerdict?: boolean; word?: 'pass' | 'fail' } = 
   put('ui/home.png', Buffer.from([0x89, 0x50, 0x4e, 0x47, 2]));
   put('ui/findings.jsonl', '{}');
   put('coverage/coverage.md', SAME);
+  // The log check's masked findings go; the raw capture and the values it searches for never do (docs/logs.md).
+  put('logs/findings.jsonl', '{"service":"example-orders","detector":"pan","masked":"411111******1111"}\n');
+  put('logs/example-orders/app.log', 'raw capture: 4111111111111111\n');
+  put('logs/example-orders/secrets.json', '{"values":[]}');
   put('stack/example-orders.build', 'not evidence');
   put(
     'guard.json',
@@ -240,6 +244,7 @@ describe('push: a gate run and a guard report', () => {
         ['ui/findings.jsonl', 'other', 'text/plain; charset=utf-8'],
         ['ui/home.png', 'screenshot', 'image/png'],
         ['coverage/coverage.md', 'report', 'text/markdown'],
+        ['logs/findings.jsonl', 'report', 'text/plain; charset=utf-8'],
       ],
     );
     for (const a of artifacts) {
@@ -419,7 +424,7 @@ describe('push: what it reads', () => {
       [[], []],
     );
     const text = (result.text ?? []).join('\n');
-    assert.match(text, /gate example-orders\/local: passed \(pass\), 11 files/);
+    assert.match(text, /gate example-orders\/local: passed \(pass\), 12 files/);
     assert.match(text, /screenshot\s+test-results\/orders-create-chromium\/test-failed-1\.png/);
     assert.match(text, /guard example-orders: attention \(needs-human\), 1 file/);
   });

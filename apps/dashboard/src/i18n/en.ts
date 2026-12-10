@@ -327,6 +327,12 @@ export const en = {
     budgetBreaches: 'Web-vitals budget breaches',
     baselinesWritten: 'Baselines this run wrote (nothing visual was compared)',
     uiOutbound: 'Hosts the pages called',
+    logs: 'Logs',
+    logsLine: (captured: number, sensitive: number, contract: number) =>
+      `${captured} ${s(captured, 'line', 'lines')} captured, ${sensitive} sensitive ${s(sensitive, 'value', 'values')}, ${contract} ${s(contract, 'line', 'lines')} breaking the log contract`,
+    logsNotMeasured: 'Not measured',
+    logsFindings: 'Findings (values masked)',
+    logsNotSearched: 'Values not searched',
     sandbox: 'Environment',
     sandboxSealed: 'Sealed environment',
     sandboxOpen: 'Not sealed',

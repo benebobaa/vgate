@@ -9,6 +9,7 @@
  *
  * Runs as a container in its sealed environment (service.yaml `environment:`, app/Dockerfile).
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
@@ -91,9 +92,21 @@ class Reject extends Error {
   }
 }
 
-const log = (message: string): void => {
-  process.stdout.write(`${new Date().toISOString()} ${message}\n`);
+/**
+ * The service's log contract (service.yaml `logs:`): one JSON object per line on stdout with `timestamp`, `level` and
+ * `message`, plus `traceId` (from the request's W3C `traceparent`) while a request is being served, and an `event` for
+ * an audit record. Nothing here may carry a card number, a credential or an account number.
+ */
+type Level = 'debug' | 'info' | 'warn' | 'error';
+const traces = new AsyncLocalStorage<string | undefined>();
+const log = (message: string, fields: Record<string, unknown> = {}, level: Level = 'info'): void => {
+  const traceId = traces.getStore();
+  const line = { timestamp: new Date().toISOString(), level, message, ...(traceId ? { traceId } : {}), ...fields };
+  process.stdout.write(`${JSON.stringify(line)}\n`);
 };
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+const traceIdOf = (req: IncomingMessage): string | undefined =>
+  /^00-([0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}$/.exec(String(req.headers.traceparent ?? ''))?.[1];
 
 function send(res: ServerResponse, status: number, body?: unknown, headers: Record<string, string> = {}): void {
   res.setHeader('X-Request-Id', randomUUID());
@@ -380,7 +393,7 @@ function exchange(request: IsoMessage, answerMti: string, timeoutMs: number): Pr
           message.fields[37] === request.fields[37]
         )
           return finish({ kind: 'answer', message });
-        log(`corebank: ignored a message that does not answer STAN ${request.fields[11]}`);
+        log(`corebank: ignored a message that does not answer STAN ${request.fields[11]}`, {}, 'warn');
       }
     });
     socket.on('error', () => finish(connected ? { kind: 'no-answer' } : { kind: 'unreachable' }));
@@ -515,14 +528,15 @@ function statusReport(xml: string): { id: string; status: 'ACSC' | 'RJCT'; reaso
 /** Applies one status report to its transfer; a report that is unknown, malformed or out of order changes nothing. */
 async function applyStatusReport(message: string): Promise<void> {
   const report = statusReport(message);
-  if (!report) return log(`clearing: dropped a message that is not a status report: ${message.slice(0, 120)}`);
+  if (!report) return log('clearing: dropped a message that is not a status report', {}, 'warn');
   const status = report.status === 'ACSC' ? 'SETTLED' : 'REJECTED';
   const reason = report.status === 'RJCT' ? (report.reason ?? 'NARR') : null;
   const { rowCount } = await db.query(
     `UPDATE transfers SET status = $2, reject_reason = $3, updated_at = now() WHERE id = $1 AND status = 'SENT'`,
     [report.id, status, reason],
   );
-  if (rowCount === 0) log(`clearing: dropped a status report for ${report.id}: no such transfer waiting for one`);
+  if (rowCount === 0)
+    log(`clearing: dropped a status report for ${report.id}: no such transfer waiting for one`, {}, 'warn');
   else log(`clearing: ${report.id} is ${status}`);
 }
 
@@ -538,10 +552,10 @@ async function consumeStatusReports(): Promise<never> {
         await applyStatusReport(message);
       } catch (error) {
         // A message that cannot be applied is dropped, never retried forever: it must not stop the consumer.
-        log(`clearing: dropped a status report that failed: ${error instanceof Error ? error.message : String(error)}`);
+        log(`clearing: dropped a status report that failed: ${errorText(error)}`, {}, 'warn');
       }
     } catch (error) {
-      log(`clearing: cannot read ${IN_QUEUE}: ${error instanceof Error ? error.message : String(error)}`);
+      log(`clearing: cannot read ${IN_QUEUE}: ${errorText(error)}`, {}, 'error');
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
   }
@@ -603,13 +617,21 @@ async function createTransfer(req: IncomingMessage) {
   try {
     await mqPut(OUT_QUEUE, creditTransfer(id, input, new Date()));
   } catch (error) {
-    log(`clearing: could not put ${id} on ${OUT_QUEUE}: ${error instanceof Error ? error.message : String(error)}`);
+    log(`clearing: could not put ${id} on ${OUT_QUEUE}: ${errorText(error)}`, {}, 'error');
     const status = await reverse(request);
     await db.query('UPDATE transfers SET status = $2, updated_at = now() WHERE id = $1', [id, status]);
     throw new Reject(503, 'unavailable', 'the clearing house queue is unavailable; the debit was reversed', {
       transferId: id,
     });
   }
+  // The audit record of a completed transfer: who, which transfer, how much. No account number, no name.
+  log('transfer completed', {
+    event: 'transfer.completed',
+    actor: 'api-key',
+    transferId: id,
+    amount: fromMinor(input.amountMinor),
+    currency: 'IDR',
+  });
   return {
     id,
     status: 'SENT' as const,
@@ -864,7 +886,7 @@ async function settlementJob(req: IncomingMessage) {
     return await writeSettlement(body.valueDate);
   } catch (error) {
     if (error instanceof Reject) throw error;
-    log(`settlement: ${error instanceof Error ? error.message : String(error)}`);
+    log(`settlement: ${errorText(error)}`, {}, 'error');
     throw new Reject(503, 'unavailable', 'the settlement file could not be written');
   }
 }
@@ -928,21 +950,26 @@ async function main(): Promise<void> {
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
   )`);
-  createServer((req, res) => {
-    handle(req, res).catch((error: unknown) => {
-      if (error instanceof Reject) {
-        const headers: Record<string, string> = error.status === 401 ? { 'WWW-Authenticate': 'ApiKey' } : {};
-        send(res, error.status, { code: error.code, message: error.message, ...error.extra }, headers);
-      } else {
-        process.stderr.write(`${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
-        send(res, 500, { code: 'internal_error', message: String(error) });
-      }
-    });
-  }).listen(config.port, () => process.stdout.write(`example-remit listening on :${config.port}\n`));
+  createServer((req, res) =>
+    traces.run(traceIdOf(req), () => {
+      res.on('finish', () =>
+        log('request', { method: req.method, path: (req.url ?? '').split('?')[0], status: res.statusCode }),
+      );
+      handle(req, res).catch((error: unknown) => {
+        if (error instanceof Reject) {
+          const headers: Record<string, string> = error.status === 401 ? { 'WWW-Authenticate': 'ApiKey' } : {};
+          send(res, error.status, { code: error.code, message: error.message, ...error.extra }, headers);
+        } else {
+          log('unhandled error', { error: errorText(error) }, 'error');
+          send(res, 500, { code: 'internal_error', message: String(error) });
+        }
+      });
+    }),
+  ).listen(config.port, () => log(`example-remit listening on :${config.port}`));
   void consumeStatusReports();
 }
 
 main().catch((error: unknown) => {
-  process.stderr.write(`example-remit failed to start: ${String(error)}\n`);
+  log('example-remit failed to start', { error: errorText(error) }, 'error');
   process.exit(1);
 });

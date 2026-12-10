@@ -9,11 +9,23 @@ import { ComposeFaults } from './faults/compose.ts';
 import { ApiClient, CallRecorder, type DataPath } from './http/client.ts';
 import { guardRequest, installRawGuard, unguarded } from './http/write-guard.ts';
 import { loadContract, type OpenApiContract } from './http/openapi.ts';
+import { DEFAULT_LOGS } from './logs/config.ts';
+import { newTraceId } from './logs/lines.ts';
+import { activeLogsDir, seededUserSecrets } from './logs/known.ts';
+import { Logs } from './logs/logs.ts';
+import { recordTestWindow } from './logs/trace.ts';
 import { annotationFor, loadRegistry, lookup, today, type KnownFailure } from './known-failures.ts';
 
 export interface FrameworkTestFixtures<P, D extends DataPath = undefined> {
   /** The service under test; every response is held to the contract. */
   api: ApiClient<P, D>;
+  /**
+   * What the service logged for this test, and what it must never log (docs/logs.md). The test's lines are the ones
+   * that carry its trace id, which `api` sends on every call.
+   */
+  logs: Logs;
+  /** This test's W3C trace id (32 hex digits): the `api` client sends it in `traceparent` on every call. */
+  traceId: string;
   /**
    * Automatic: a test the service's known-failures registry names is expected to fail, so it fails the run when it
    * passes (the fix landed: remove the entry). Tests never mark themselves; see docs/known-failures.md.
@@ -131,11 +143,37 @@ export function createTest<P, D extends DataPath = undefined>() {
     request: async ({ request, svc }, use) => {
       await use(guardRequest(request, svc.env, svc.schemathesis));
     },
-    api: async ({ request, svc, contract, auth }, use, testInfo) => {
+    traceId: async ({ svc }, use, testInfo) => {
+      const traceId = newTraceId();
+      const startedAt = new Date().toISOString();
+      await use(traceId);
+      // The log check attributes the lines of the run to the tests by this (docs/logs.md); only while a capture runs.
+      const dir = activeLogsDir(svc.name);
+      if (dir)
+        recordTestWindow(dir, testInfo.workerIndex, {
+          test: testInfo.titlePath.slice(1).join(' › '),
+          project: testInfo.project.name,
+          traceId,
+          startedAt,
+          endedAt: new Date().toISOString(),
+        });
+    },
+    logs: async ({ svc, traceId }, use) => {
+      await use(
+        new Logs({
+          reportsDir,
+          service: svc.name,
+          config: svc.logs ?? DEFAULT_LOGS,
+          traceId,
+          extraKnown: () => seededUserSecrets(svc),
+        }),
+      );
+    },
+    api: async ({ request, svc, contract, auth, traceId }, use, testInfo) => {
       const observed = resolve(reportsDir, 'observed', `${process.env.RUN_ID ?? 'run'}-w${testInfo.workerIndex}.jsonl`);
       const recorder = new CallRecorder(observed, testInfo.titlePath.slice(1).join(' > '));
       // The client guards each call by its operation itself (allowWrites and readOnlyPaths name templates).
-      await use(new ApiClient<P, D>(unguarded(request), svc, contract, auth, recorder));
+      await use(new ApiClient<P, D>(unguarded(request), svc, contract, auth, recorder, traceId));
       if (testInfo.status !== testInfo.expectedStatus && recorder.calls.length > 0) {
         await testInfo.attach('http-calls.json', {
           body: JSON.stringify(recorder.calls, null, 2),

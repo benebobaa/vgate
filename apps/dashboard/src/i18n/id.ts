@@ -326,6 +326,12 @@ export const id: Dict = {
     budgetBreaches: 'Pelanggaran anggaran web vitals',
     baselinesWritten: 'Baseline yang ditulis run ini (tidak ada perbandingan visual)',
     uiOutbound: 'Host yang dipanggil halaman',
+    logs: 'Log',
+    logsLine: (captured: number, sensitive: number, contract: number) =>
+      `${captured} baris ditangkap, ${sensitive} nilai sensitif, ${contract} baris melanggar kontrak log`,
+    logsNotMeasured: 'Tidak terukur',
+    logsFindings: 'Temuan (nilai disamarkan)',
+    logsNotSearched: 'Nilai yang tidak dicari',
     sandbox: 'Lingkungan',
     sandboxSealed: 'Lingkungan tertutup',
     sandboxOpen: 'Tidak tertutup',

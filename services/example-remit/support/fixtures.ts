@@ -18,10 +18,24 @@ export const test = createLegacyTest<paths>();
 const KYC_NS = 'urn:example:remit:kyc';
 const PACS002_NS = 'urn:example:remit:clearing:pacs002:v1';
 
-/** A 16-digit account number that is the same for the same seed and different for any other (run-unique seeds). */
+/**
+ * A 16-digit account number that is the same for the same seed and different for any other (run-unique seeds). It
+ * starts with 4 and passes the Luhn check, like a card number: a bank's account numbers often do, and a log that
+ * prints one is a leak the log check (docs/logs.md) must find every time, not one run in ten.
+ */
 export function account(seed: string): string {
   const digest = BigInt(`0x${createHash('sha256').update(seed).digest('hex')}`);
-  return (digest % 10n ** 16n).toString().padStart(16, '0');
+  const body = `4${(digest % 10n ** 14n).toString().padStart(14, '0')}`;
+  let sum = 0;
+  for (let i = 0; i < body.length; i++) {
+    let digit = Number(body[body.length - 1 - i]);
+    if (i % 2 === 0) {
+      digit *= 2;
+      if (digit > 9) digit -= 9;
+    }
+    sum += digit;
+  }
+  return `${body}${(10 - (sum % 10)) % 10}`;
 }
 
 /** A well-formed transfer id (`TRF-` and 16 hex digits) no transfer has: for a report or a file row about a stranger. */

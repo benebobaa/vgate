@@ -320,6 +320,12 @@ export function GateView({ doc, path }: { doc: GateVerdict; path: string }) {
   const cov = doc.coverage;
   const outbound = list(doc.sandbox?.outbound);
   const ui = doc.ui;
+  const logs = doc.logs;
+  const logFindings = list(logs?.first).map((f) => {
+    const what = f.kind === 'contract' ? `${f.name ?? ''}: ${f.message ?? ''}` : `${f.detector ?? ''} ${f.name ?? ''}`;
+    const tests = strings(f.tests).join(', ');
+    return `line ${num(f.line) ?? '?'}: ${what}${tests ? ` [${tests}]` : ''}: ${str(f.masked) ?? ''}`;
+  });
   const failedTails = steps.filter((s) => s.status === 'fail' && strings(s.tail).length > 0);
   return (
     <DocCard
@@ -482,6 +488,38 @@ export function GateView({ doc, path }: { doc: GateVerdict; path: string }) {
             <>
               <p className="block__sub">{t.gate.uiOutbound}</p>
               <Lines items={strings(ui.outbound)} mono />
+            </>
+          )}
+        </Block>
+      )}
+      {logs && (
+        <Block
+          title={t.gate.logs}
+          tone={(num(logs.findings?.total) ?? 0) > 0 || str(logs.unmeasured) ? 'attention' : undefined}
+        >
+          <p className="block__line">
+            {t.gate.logsLine(
+              num(logs.captured) ?? 0,
+              num(logs.findings?.sensitive) ?? 0,
+              num(logs.findings?.contract) ?? 0,
+            )}
+          </p>
+          {str(logs.unmeasured) && (
+            <>
+              <p className="block__sub">{t.gate.logsNotMeasured}</p>
+              <p className="block__line">{str(logs.unmeasured)}</p>
+            </>
+          )}
+          {logFindings.length > 0 && (
+            <>
+              <p className="block__sub">{t.gate.logsFindings}</p>
+              <Lines items={logFindings} mono />
+            </>
+          )}
+          {strings(logs.skippedKnown).length > 0 && (
+            <>
+              <p className="block__sub">{t.gate.logsNotSearched}</p>
+              <Lines items={strings(logs.skippedKnown)} />
             </>
           )}
         </Block>

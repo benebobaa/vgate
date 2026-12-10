@@ -15,6 +15,7 @@ import { decode, encode, readFrames } from '../iso8583/codec.ts';
 import { answerViolations, mask, requestViolations } from '../iso8583/rules.ts';
 import type { Iso8583Message, Iso8583Spec, Sensitivity } from '../iso8583/spec.ts';
 import { loadSpec } from '../iso8583/spec-yaml.ts';
+import { recordKnown } from '../logs/known.ts';
 import { luhnValid, maskPan, TestCard } from './cards.ts';
 import { splitTarget, type TerminalConfig } from './config.ts';
 import { encryptPinBlock0, PinKey } from './pin-block.ts';
@@ -560,6 +561,7 @@ export class Terminal {
     try {
       const block = encryptPinBlock0(digits, card.pan, key);
       this.#blocks.add(block);
+      recordKnown('pin-block', block, `terminal ${this.name} PIN block`);
       return block;
     } catch (error) {
       throw new TerminalError(`terminal ${this.name}: cannot build the PIN block: ${(error as Error).message}`);
@@ -608,6 +610,12 @@ export class Terminal {
       throw new TerminalError('card must be a TestCard (defineCard({ pan, expiry, serviceCode }))');
     this.#pans.add(card.pan);
     this.#tracks.add(card.track2);
+    // Values no log of the service may print (docs/logs.md): the log check searches the run's capture for them.
+    const label = `terminal ${this.name}`;
+    recordKnown('pan', card.pan, `${label} card number`);
+    recordKnown('track', card.track2, `${label} track 2`);
+    const pinDigits = options.pin ?? card.pin;
+    if (pinDigits !== undefined) recordKnown('pin', pinDigits, `${label} PIN`);
     const now = this.clock();
     const stan = this.#takeStan();
     const local = this.#local(now);
