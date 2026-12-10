@@ -21,7 +21,7 @@ import {
 import { useI18n } from '../../i18n/index.tsx';
 import { initials } from '../../layout/AppShell.tsx';
 
-const ROLES: ProjectRole[] = ['admin', 'qa_lead', 'engineer', 'stakeholder'];
+const ROLES: ProjectRole[] = ['admin', 'qa_lead', 'engineer', 'stakeholder', 'auditor'];
 
 function RoleSelect({
   value,

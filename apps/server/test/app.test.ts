@@ -115,6 +115,7 @@ describe('dashboard and headers', () => {
         '0006_stage_ladder.sql',
         '0007_criteria.sql',
         '0008_journeys.sql',
+        '0009_trust.sql',
       ],
     );
   });

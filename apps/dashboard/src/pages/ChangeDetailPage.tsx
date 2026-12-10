@@ -31,6 +31,7 @@ import { verifiable } from '../lib/agents.ts';
 import { NewJobDialog } from './agents/NewJobDialog.tsx';
 import { ChangeBadges, ChangeFacts } from './Changes.tsx';
 import { ExternalLink, safeHttpUrl } from './run/RunHeader.tsx';
+import { TrustReceiptSection } from './trust/Receipt.tsx';
 
 const SEVERITY_TONE = { critical: 'failed', high: 'failed', medium: 'attention', low: 'neutral' } as const;
 
@@ -330,6 +331,7 @@ export function ChangeDetailPage() {
           ))}
         </ol>
       </Section>
+      <TrustReceiptSection slug={slug} changeId={c.id} />
       <Section title={t.changes.incidents}>
         {incidents.length === 0 ? (
           <EmptyState icon="check" title={t.changes.noIncidents} />

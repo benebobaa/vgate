@@ -1276,6 +1276,52 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/projects/{slug}/runner-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+            };
+            cookie?: never;
+        };
+        /** Every key that signed for the project, ephemeral CI keys and revoked ones included, with the dates that bound when each was valid (docs/trust.md). The registry is this server's word; a key file the operator publishes elsewhere is the independent check. */
+        get: {
+            parameters: {
+                query?: {
+                    keyId?: string;
+                };
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description keys */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            items: components["schemas"]["RunnerKey"][];
+                        };
+                    };
+                };
+                400: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/projects/{slug}/runners/{runnerId}": {
         parameters: {
             query?: never;
@@ -1709,6 +1755,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/runs/{runId}/bundle": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                runId: components["parameters"]["RunId"];
+            };
+            cookie?: never;
+        };
+        /** What a stranger needs to check a run (docs/trust.md, `vgate evidence verify`): the signed manifest exactly as the runner signed it, its `vgate.signature/1`, and the runner's signature over the upload request. The files are the run's own (`/runs/{runId}/files/{sha256}`). */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    runId: components["parameters"]["RunId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description the bundle */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["RunBundle"];
+                    };
+                };
+                404: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/runs/{runId}/files/{sha256}": {
         parameters: {
             query?: never;
@@ -1986,7 +2073,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The chain's newest entry (instance admin). Keep it outside the database (a ticket, a signed mail, another system) and pass it back to /audit/verify: deleting the newest entries or rewriting the whole chain is caught. */
+        /** The chain's newest entry (instance admin or audit token). Keep it outside the database (`vgate audit anchor` writes it to a place the operator controls) and pass it back to /audit/verify: deleting the newest entries or rewriting the whole chain is caught. */
         get: {
             parameters: {
                 query?: never;
@@ -2026,7 +2113,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Recompute the whole hash chain (instance admin), optionally against an exported head */
+        /** Recompute the whole hash chain (instance admin or audit token), optionally against an exported head */
         get: {
             parameters: {
                 query?: {
@@ -2065,6 +2152,229 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/audit/entries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The chain itself, oldest first (instance admin or audit token): every field an entry's hash covers and its link to the previous entry, so anyone can recompute the chain without trusting the server's own /audit/verify (`vgate audit verify`). Entry numbers can skip (a number is taken before its transaction may roll back); the links, not the numbers, make the chain. */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description only entries after this number (default 0: from the start) */
+                    after?: number;
+                    limit?: number;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description a page of entries */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AuditEntriesPage"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/audit/anchors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Anchors reported back to this server, newest first (instance admin or audit token) */
+        get: {
+            parameters: {
+                query?: {
+                    limit?: components["parameters"]["Limit"];
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description anchors */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            items: components["schemas"]["AuditAnchor"][];
+                        };
+                    };
+                };
+                400: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        /** Report an anchor (instance admin or audit token): the head somebody wrote down outside the server. Accepted only when this server's chain has exactly that hash at that seq (409 otherwise). Audited as `audit.anchor_reported`. Information for the trust receipt, not proof: the proof is the anchor kept outside. */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["AuditAnchorInput"];
+                };
+            };
+            responses: {
+                /** @description this anchor was already reported */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AuditAnchor"];
+                    };
+                };
+                /** @description recorded */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AuditAnchor"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                409: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/audit/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Audit tokens, without their secrets (instance admin) */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description tokens */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AuditToken"][];
+                    };
+                };
+                403: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        /** Create an audit token (instance admin): read access to the audit chain for whoever anchors and verifies it from outside the server's operators. The token is in this answer only. Audited as `audit_token.created`. */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["AuditTokenInput"];
+                };
+            };
+            responses: {
+                /** @description created */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AuditTokenCreated"];
+                    };
+                };
+                400: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/audit/tokens/{tokenId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tokenId: components["parameters"]["TokenId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke an audit token (instance admin). Audited as `audit_token.revoked`. */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    tokenId: components["parameters"]["TokenId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description revoked */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                403: components["responses"]["Error"];
+                404: components["responses"]["Error"];
+            };
+        };
         options?: never;
         head?: never;
         patch?: never;
@@ -2162,6 +2472,58 @@ export interface paths {
                     };
                     content: {
                         "application/json": components["schemas"]["ChangeDetail"];
+                    };
+                };
+                404: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{slug}/changes/{changeId}/receipt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: components["parameters"]["Slug"];
+                changeId: components["parameters"]["ChangeId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The trust receipt of a change (`vgate.trust-receipt/1`, docs/trust.md)
+         * @description One document that shows the whole chain of trust of a change: who wrote it (the author claim, and whether
+         *     `vgate decide` attested it), every run that judged it with its runner, agent family, vgate version and
+         *     signature (checked when the evidence arrived), the guard findings and who approved each, the human sign-offs
+         *     with role and comment, overrides of an agent's failed verification, acceptance criteria and mutation scores,
+         *     links to the evidence and the agent's transcript, and the audit entries about the change with their `seq` and
+         *     `hash` and the newest anchor covering them. Only facts the server holds or verified: an agent's notes are
+         *     labelled `by: agent`, a person's comment `by: human`.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slug: components["parameters"]["Slug"];
+                    changeId: components["parameters"]["ChangeId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description the receipt */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TrustReceipt"];
                     };
                 };
                 404: components["responses"]["Error"];
@@ -3645,8 +4007,11 @@ export interface components {
         };
         /** @enum {string} */
         InstanceRole: "admin" | "member";
-        /** @enum {string} */
-        ProjectRole: "admin" | "qa_lead" | "engineer" | "stakeholder";
+        /**
+         * @description `auditor` (docs/trust.md) reads the project's audit log, runs and their evidence, changes (with their trust receipts), runners' public keys and releases, and nothing else: no sign-off, no upload, no stats, no settings.
+         * @enum {string}
+         */
+        ProjectRole: "admin" | "qa_lead" | "engineer" | "stakeholder" | "auditor";
         /** @enum {string} */
         Locale: "id" | "en";
         User: {
@@ -3732,6 +4097,8 @@ export interface components {
             name: string;
             keyId: string;
             project: string;
+            /** @description The Ed25519 public key (PEM, SubjectPublicKeyInfo) its signatures are checked with. */
+            publicKey: string;
             /** Format: date-time */
             enrolledAt: string;
             /** @description user name */
@@ -4791,11 +5158,18 @@ export interface components {
         ReadTokenInput: {
             name: string;
             expiresInDays: number;
+            /**
+             * @description Who the token acts as, read-only either way; stakeholder when left out. An auditor token reaches what the auditor role does (docs/trust.md).
+             * @enum {string}
+             */
+            role?: "stakeholder" | "auditor";
         };
         ReadToken: {
             /** Format: uuid */
             id: string;
             name: string;
+            /** @enum {string} */
+            role: "stakeholder" | "auditor";
             createdBy: string;
             /** Format: date-time */
             createdAt: string;
@@ -4809,6 +5183,353 @@ export interface components {
         ReadTokenCreated: components["schemas"]["ReadToken"] & {
             /** @description shown once */
             token: string;
+        };
+        /** @description An entry with everything its hash covers (docs/trust.md). */
+        AuditChainEntry: {
+            seq: number;
+            /** Format: date-time */
+            at: string;
+            /** Format: uuid */
+            projectId: string | null;
+            actor: {
+                /** @enum {string} */
+                type: "user" | "runner" | "system";
+                id?: string;
+                name?: string;
+            };
+            action: string;
+            target: string;
+            details: {
+                [key: string]: unknown;
+            };
+            prevHash: string;
+            hash: string;
+        };
+        AuditEntriesPage: {
+            items: components["schemas"]["AuditChainEntry"][];
+            head: {
+                seq: number;
+                hash: string;
+            };
+            /** @description the page reached the head */
+            done: boolean;
+        };
+        AuditAnchorInput: {
+            seq: number;
+            hash: string;
+            /**
+             * Format: date-time
+             * @description when the anchoring job wrote the anchor (its clock)
+             */
+            at: string;
+            /** @description a label for where it is kept; never a credential */
+            location?: string;
+            /** @description the timestamp authority of an RFC 3161 token kept with it */
+            tsa?: string;
+        };
+        AuditAnchor: {
+            /** Format: uuid */
+            id: string;
+            seq: number;
+            hash: string;
+            /** Format: date-time */
+            anchoredAt: string;
+            /** Format: date-time */
+            reportedAt: string;
+            location: string | null;
+            tsa: string | null;
+            reportedBy: {
+                /** @enum {string} */
+                type: "user" | "audit_token";
+                name: string | null;
+            };
+        };
+        AuditTokenInput: {
+            name: string;
+            expiresInDays: number;
+        };
+        AuditToken: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            createdBy: string;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            expiresAt: string;
+            /** Format: date-time */
+            lastUsedAt: string | null;
+            /** Format: date-time */
+            revokedAt: string | null;
+        };
+        AuditTokenCreated: components["schemas"]["AuditToken"] & {
+            /** @description shown once */
+            token: string;
+        };
+        RunBundle: {
+            /** Format: uuid */
+            runId: string;
+            project: string;
+            /** Format: uuid */
+            bundleId: string;
+            /** @enum {string} */
+            origin: "runner" | "manual";
+            /** Format: date-time */
+            receivedAt: string;
+            manifest: components["schemas"]["BundleManifest"];
+            /** @description the manifest's vgate.signature/1 (null for a manual bundle) */
+            signature: {
+                [key: string]: unknown;
+            } | null;
+            /** @description the runner's signature over the upload request; null for a manual bundle and for bundles uploaded before the server kept it */
+            upload: {
+                keyId: string;
+                date: string;
+                bodySha256: string;
+                /** @description base64 Ed25519 over `POST /api/v1/bundles <date> <bodySha256>` */
+                signature: string;
+            } | null;
+        };
+        RunnerKey: {
+            keyId: string;
+            /** @enum {string} */
+            algorithm: "ed25519";
+            /** @description PEM */
+            publicKey: string;
+            runner: string;
+            /** @description an ephemeral CI credential */
+            ci: boolean;
+            /** Format: date-time */
+            notBefore: string;
+            /** Format: date-time */
+            notAfter: string | null;
+            /** Format: date-time */
+            revokedAt: string | null;
+        };
+        TrustReceipt: {
+            /** @enum {string} */
+            schema: "vgate.trust-receipt/1";
+            /** Format: date-time */
+            generatedAt: string;
+            project: {
+                slug: string;
+                name: string;
+            };
+            change: components["schemas"]["ChangeSummary"] & {
+                headSha: string | null;
+                head: {
+                    [key: string]: unknown;
+                } | null;
+            };
+            author: components["schemas"]["ReceiptAuthor"];
+            runs: components["schemas"]["ReceiptRun"][];
+            guard: {
+                findings: components["schemas"]["ReceiptFinding"][];
+                total: number;
+                approved: number;
+                approvers: {
+                    name: string;
+                    role: string;
+                }[];
+            };
+            approvals: components["schemas"]["ReceiptApproval"][];
+            overrides: components["schemas"]["ReceiptApproval"][];
+            releases: {
+                version: string;
+                commit: string;
+                signOffs: {
+                    stage: string;
+                    /** @enum {string} */
+                    decision: "approve" | "reject";
+                    role: string;
+                    /** @enum {string} */
+                    by: "human";
+                    user: {
+                        name: string;
+                    };
+                    /** @description a person's words */
+                    comment: string | null;
+                    /** Format: date-time */
+                    at: string;
+                }[];
+            }[];
+            criteria: {
+                service: string;
+                /** Format: uuid */
+                runId: string;
+                summary: components["schemas"]["CriteriaSummary"];
+            }[];
+            mutation: {
+                service: string;
+                /** Format: uuid */
+                runId: string;
+                state: string | null;
+                score: number | null;
+                threshold: number | null;
+            }[];
+            /** @description the agent's own words, never facts */
+            agentNotes: {
+                /** @enum {string} */
+                by: "agent";
+                /** Format: uuid */
+                runId: string;
+                text: string;
+            }[];
+            audit: {
+                entries: {
+                    seq: number;
+                    /** Format: date-time */
+                    at: string;
+                    action: string;
+                    actor: {
+                        type: string;
+                        name?: string;
+                    };
+                    target: string;
+                    hash: string;
+                }[];
+                /** @description entries at or below the highest anchor reported */
+                anchoredEntries: number;
+                /** @description the newest anchor covering all the entries */
+                anchor: components["schemas"]["AuditAnchor"] | null;
+                /** @description the first anchor that covered them */
+                firstAnchor: components["schemas"]["AuditAnchor"] | null;
+            };
+            summary: {
+                author: {
+                    /** @enum {string} */
+                    kind: "agent" | "human" | "unknown";
+                    family: string | null;
+                    model: string | null;
+                    attested: boolean;
+                };
+                runners: {
+                    name: string;
+                    agentFamily: string | null;
+                }[];
+                signatures: {
+                    verified: number;
+                    total: number;
+                };
+                guardFindings: {
+                    total: number;
+                    approved: number;
+                    approvers: {
+                        name: string;
+                        role: string;
+                    }[];
+                };
+                overrides: number;
+                /** Format: date-time */
+                anchoredAt: string | null;
+            };
+        };
+        ReceiptAuthor: {
+            /**
+             * @description `human` only means no agent harness was detected in the author's environment
+             * @enum {string}
+             */
+            kind: "agent" | "human" | "unknown";
+            family: string | null;
+            harness: string | null;
+            model: string | null;
+            sessionId: string | null;
+            /** @enum {string} */
+            source: "decision" | "claim" | "none";
+            /** @description `vgate decide` verified the claim's signature and tree */
+            attested: boolean;
+            /** Format: uuid */
+            runId: string | null;
+        };
+        ReceiptRun: {
+            /** Format: uuid */
+            id: string;
+            kind: components["schemas"]["BundleKind"];
+            title: string;
+            service: string | null;
+            stage: string;
+            outcome: components["schemas"]["Outcome"];
+            verdict: string;
+            commit: string | null;
+            /** Format: date-time */
+            receivedAt: string;
+            vgateVersion: string;
+            origin: {
+                /** @enum {string} */
+                type: "runner" | "ci" | "manual";
+                runner?: string;
+                runnerRevoked?: boolean;
+                ciIdentity?: string;
+                user?: string | null;
+            };
+            agent: {
+                family?: string | null;
+                harness?: string | null;
+                model?: string | null;
+            } | null;
+            signature: {
+                signed: boolean;
+                algorithm?: string;
+                keyId?: string | null;
+                signedAt?: string | null;
+                verifiedAtUpload?: boolean;
+                uploadSignatureStored?: boolean;
+            };
+            /** @enum {string} */
+            approval: "none" | "approved" | "rejected";
+            transcript: {
+                path?: string;
+                sha256?: string;
+                size?: number;
+                url?: string;
+            } | null;
+            evidence: {
+                documents: {
+                    path: string;
+                    schema: string | null;
+                    sha256: string;
+                    url: string;
+                }[];
+                files: number;
+            };
+        };
+        ReceiptFinding: {
+            /** Format: uuid */
+            runId: string;
+            runKind: string;
+            service: string | null;
+            rule: string;
+            file: string;
+            detail: string;
+            /** @enum {string} */
+            status: "approved" | "rejected" | "unreviewed";
+            approvedBy: {
+                name: string;
+                role: string;
+                /** Format: date-time */
+                at: string;
+            }[];
+        };
+        ReceiptApproval: {
+            /** Format: uuid */
+            runId: string;
+            runKind: string;
+            /** @enum {string} */
+            decision: "approve" | "reject";
+            role: string;
+            /** @enum {string} */
+            by: "human";
+            user: {
+                /** Format: uuid */
+                id: string;
+                name: string;
+            };
+            /** @description a person's words */
+            comment: string | null;
+            /** Format: date-time */
+            at: string;
+            acknowledgesMissing: boolean;
+            overrulesAgent: boolean;
         };
     };
     responses: {

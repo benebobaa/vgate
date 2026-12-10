@@ -38,9 +38,10 @@ export interface SessionUser {
   sessionLabel: string;
   /**
    * Set when the request was made with a read token (`Authorization: Bearer vgr_...`) instead of a session: the
-   * principal is then a read-only stakeholder of exactly this project, on GET requests only (src/auth.ts).
+   * principal is then a read-only stakeholder (or, for an auditor token, auditor) of exactly this project, on GET
+   * requests only (src/auth.ts).
    */
-  readToken?: { id: string; projectId: string; slug: string };
+  readToken?: { id: string; projectId: string; slug: string; role: 'stakeholder' | 'auditor' };
 }
 
 export type AppEnv = {
@@ -50,6 +51,11 @@ export type AppEnv = {
     clientIp: string;
     /** The base read deadline for request bodies (VGATE_BODY_TIMEOUT_MS). */
     bodyTimeoutMs: number;
+    /**
+     * Set when the request was made with an audit token (`Authorization: Bearer vga_...`, docs/trust.md): the audit
+     * chain's endpoints and nothing else. `user` is then null.
+     */
+    auditToken?: { id: string; name: string } | null;
   };
 };
 

@@ -7,6 +7,7 @@ import type {
   CiIdentity,
   CiIdentityInput,
   ProjectCriteria,
+  TrustReceipt,
   ProjectJourneys,
   Promotion,
   ReadToken,
@@ -143,6 +144,8 @@ export const api = {
   changes: (slug: string, query: { state?: ChangeState; cursor?: string; limit?: number } = {}) =>
     request<ChangePage>(`/projects/${seg(slug)}/changes`, { query }),
   change: (slug: string, changeId: string) => request<ChangeDetail>(`/projects/${seg(slug)}/changes/${seg(changeId)}`),
+  receipt: (slug: string, changeId: string) =>
+    request<TrustReceipt>(`/projects/${seg(slug)}/changes/${seg(changeId)}/receipt`),
   kpis: (slug: string, days = 30) => request<Kpis>(`/projects/${seg(slug)}/kpis`, { query: { days } }),
   incidents: (slug: string, cursor?: string) =>
     request<IncidentPage>(`/projects/${seg(slug)}/incidents`, { query: { cursor, limit: 50 } }),
@@ -227,6 +230,7 @@ export const keys = {
   kpis: (slug: string, days: number) => ['project', slug, 'kpis', days] as const,
   changes: (slug: string, state?: string) => ['project', slug, 'changes', state ?? 'all'] as const,
   change: (slug: string, changeId: string) => ['project', slug, 'change', changeId] as const,
+  receipt: (slug: string, changeId: string) => ['project', slug, 'change', changeId, 'receipt'] as const,
   incidents: (slug: string) => ['project', slug, 'incidents'] as const,
   github: (slug: string) => ['project', slug, 'github'] as const,
   jobs: (slug: string, filters?: { state?: string; kind?: string }) =>

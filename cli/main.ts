@@ -24,6 +24,9 @@ import { drift } from './drift.ts';
 import { record } from './record.ts';
 import { push } from './push.ts';
 import { promote, releaseCreate, repeatedFlag } from './release.ts';
+import { auditAnchor, auditVerify } from './audit.ts';
+import { evidenceVerify } from './evidence.ts';
+import { receipt } from './receipt.ts';
 import { enroll, runnerStatus } from './runner.ts';
 import { parseKinds, serve } from './runner-serve.ts';
 import { runnerCheck } from './runner-checks.ts';
@@ -93,6 +96,8 @@ const BOOLEANS = [
   'check',
   'hardware',
   'profile',
+  'report',
+  'replay',
 ] as const;
 
 /** Everything `help` says, as data: `help --json` is how an agent discovers the tool. */
@@ -381,6 +386,24 @@ const CATALOGUE = {
       usage: `${CLI} promote --release <v> --to <stage> [--check] [--oidc github|gitlab [--audience <aud>]] [--server <url>] [--project <slug>] [--allow-insecure-http]`,
       about:
         "Promote a release to the next stage of the ladder when its evidence allows (docs/stages.md): the server judges from the decisions on the release's digests and the sign-offs, and refuses with the reasons (exit 1) when it is not eligible. --check only reads (GET with VGATE_READ_TOKEN, nothing signed, no key needed): exit 0 when the stage is promoted or eligible, 1 when not (reasons printed), 3 when the server cannot be reached. Without --check it records the promotion with a signed runner request (enrolled key or --oidc). A pipeline deploys only after this exits 0; vgate never deploys.",
+    },
+    {
+      name: 'audit',
+      usage: `${CLI} audit anchor --server <url> --out <dir> [--tsa <url> [--tsa-ca <pem>]] [--report [--location <label>]] | ${CLI} audit verify --server <url> --anchors <dir> [--tsa-ca <pem>] [--allow-insecure-http]`,
+      about:
+        "The server's audit log checked from outside it (docs/trust.md). anchor reads the chain's head with an audit token (VGATE_AUDIT_TOKEN, vga_..., made by an instance admin), checks the chain since the last anchor (from the genesis the first time), and writes audit-anchor-<seq>.json (vgate.audit-anchor/1: server, seq, hash, at) to --out: a directory your own job commits (vgate never pushes). Run it on a schedule from a CI the server's admins do not control: that separation is the point. --tsa sends the anchor's SHA-256 to an RFC 3161 time-stamp authority and keeps its response (.tsr) and request (.tsq) beside it, checking the imprint, nonce, status and (with --tsa-ca, the CA file you trust) the certificate chain; --report tells the server which head was anchored so trust receipts can show it. verify recomputes every entry hash itself from /audit/entries (never trusting the server's own /audit/verify) and requires every anchor to be part of that chain: exit 1 names the entry removed or edited, a chain truncated below an anchor, a rewritten hash or the wrong server; 3 when the token or server is missing.",
+    },
+    {
+      name: 'evidence',
+      usage: `${CLI} evidence verify <run-id | dir> [--server <url>] [--keys <file>] [--save <dir>] [--replay --repo <dir>] [--allow-insecure-http]`,
+      about:
+        "Check one run's evidence without trusting the agent or the server (docs/trust.md). Downloads the bundle by run id (VGATE_READ_TOKEN) or reads a directory --save wrote, then prints one line per check, verified | failed | not verifiable: every file against the manifest's SHA-256 and size, the runner's Ed25519 signature over the manifest and over the upload request, each signed document, and that each verdict is bound to the commit, tree and service of the run. Keys come from --keys (a vgate.keys/1 file the operator publishes: key id, public key, validity dates, revocations) or, without it, the server's runner registry (GET /projects/<slug>/runner-keys), which only shows the evidence is intact. HMAC-signed evidence is never 'verified': only the holder of the secret can check it. --replay --repo <a clean checkout> clones the run's commit into a temporary directory, runs this same vgate version's gate for the service there and compares tests by name, steps, criteria states and guard findings (never timings). Exit 0 only when every check is verified.",
+    },
+    {
+      name: 'receipt',
+      usage: `${CLI} receipt <change> [--project <slug>] [--server <url>] [--allow-insecure-http]`,
+      about:
+        "The trust receipt of a change (vgate.trust-receipt/1, docs/trust.md): who wrote it (the agent's family and model when known), every run that judged it with its runner, signature and verdict, guard findings and who approved each, human sign-offs and overrides of an agent's failed verification, acceptance criteria, mutation scores, the audit entries about it and the anchor covering them. Read with VGATE_READ_TOKEN; --json prints the whole receipt. It is what the server holds or checked: re-check any run with evidence verify.",
     },
     { name: 'help', usage: `${CLI} help`, about: 'This catalogue.' },
     { name: 'version', usage: `${CLI} version`, about: 'The version of this build.' },
@@ -680,6 +703,54 @@ async function run(argv: string[]): Promise<Result> {
       dryRun: args['dry-run'] === true,
       allowInsecureHttp: args['allow-insecure-http'] === true,
     });
+  }
+
+  // The trust commands read a server and judge nothing of a project: no checkout, no runner key (docs/trust.md).
+  if (command === 'audit' || command === 'evidence' || command === 'receipt') {
+    for (const flag of [
+      'server',
+      'out',
+      'anchors',
+      'tsa',
+      'tsa-ca',
+      'keys',
+      'save',
+      'repo',
+      'project',
+      'location',
+    ] as const)
+      if (args[flag] === true) throw new UsageError(`--${flag} needs a value`);
+    const trust = { server: str(args.server), allowInsecureHttp: args['allow-insecure-http'] === true };
+    if (command === 'receipt') {
+      if (rest.length !== 1) throw new UsageError(`Usage: ${CLI} receipt <change> [--project <slug>] [--json]`);
+      return receipt({ ...trust, change: rest[0], project: str(args.project) });
+    }
+    if (command === 'evidence') {
+      if (rest[0] !== 'verify' || rest.length !== 2)
+        throw new UsageError(`Usage: ${CLI} evidence verify <run-id | dir> [--keys <file>] [--replay --repo <dir>]`);
+      return evidenceVerify({
+        ...trust,
+        target: rest[1],
+        keys: str(args.keys),
+        save: str(args.save),
+        replay: args.replay === true,
+        repo: str(args.repo),
+      });
+    }
+    if (rest[0] === 'anchor' && rest.length === 1)
+      return auditAnchor({
+        ...trust,
+        out: str(args.out),
+        tsa: str(args.tsa),
+        tsaCa: str(args['tsa-ca']),
+        report: args.report === true,
+        location: str(args.location),
+      });
+    if (rest[0] === 'verify' && rest.length === 1)
+      return auditVerify({ ...trust, anchors: str(args.anchors), tsaCa: str(args['tsa-ca']) });
+    throw new UsageError(
+      `Usage: ${CLI} audit anchor --out <dir> | ${CLI} audit verify --anchors <dir> (see ${CLI} help)`,
+    );
   }
 
   // Releases and promotions are the pipeline's: signed like a push, they need a checkout only for the default commit.

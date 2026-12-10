@@ -314,6 +314,11 @@ export interface NewBundle {
   signature: unknown | null;
   runnerId: string | null;
   uploaderId: string | null;
+  /**
+   * The runner's signature over the upload request, with what it covers (`POST /api/v1/bundles <date> <body sha256>`):
+   * kept so `vgate evidence verify` can check it later. Null for a manual bundle.
+   */
+  upload?: { keyId: string; date: string; bodySha256: string; signature: string } | null;
 }
 
 /** What the server parses per bundle: bounded, so a manifest cannot make it hold gigabytes of JSON. */
@@ -555,8 +560,8 @@ export async function createBundle(
   const canonical = canonicalJson(input.manifest);
   return transaction(db, async (tx) => {
     const inserted = await tx.query(
-      `INSERT INTO bundles (id, project_id, manifest, manifest_canonical, signature, runner_id, uploader_id)
-       VALUES ($1, $2, $3::text::jsonb, $4, $5::text::jsonb, $6, $7) ON CONFLICT (id) DO NOTHING RETURNING id`,
+      `INSERT INTO bundles (id, project_id, manifest, manifest_canonical, signature, runner_id, uploader_id, upload_signature)
+       VALUES ($1, $2, $3::text::jsonb, $4, $5::text::jsonb, $6, $7, $8::text::jsonb) ON CONFLICT (id) DO NOTHING RETURNING id`,
       [
         input.manifest.id,
         input.projectId,
@@ -565,6 +570,7 @@ export async function createBundle(
         input.signature === null ? null : JSON.stringify(input.signature),
         input.runnerId,
         input.uploaderId,
+        input.upload ? JSON.stringify(input.upload) : null,
       ],
     );
     if (inserted.rows.length === 0) {
