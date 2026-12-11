@@ -31,6 +31,8 @@ import {
   type GuardReport,
   type MutationReport,
   type Reproduction,
+  type ProfileEntry,
+  type ProfileSection,
   type ResourcesReport,
   type TestFailure,
   type Verification,
@@ -827,7 +829,16 @@ export function ResourcesView({ doc, path }: { doc: ResourcesReport; path: strin
                           </>
                         )}
                       </td>
-                      <td className="wrap">{str(f.detail)}</td>
+                      <td className="wrap">
+                        {str(f.detail)}
+                        {strings(f.explainedBy).length > 0 && (
+                          <>
+                            <br />
+                            <span className="muted">{t.resources.explainedBy}</span>
+                            <Lines items={strings(f.explainedBy)} mono />
+                          </>
+                        )}
+                      </td>
                       <td className="num">{value(f.base)}</td>
                       <td className="num">{value(f.head)}</td>
                       <td className="num">{value(f.limit)}</td>
@@ -839,12 +850,51 @@ export function ResourcesView({ doc, path }: { doc: ResourcesReport; path: strin
           </div>
         )}
       </Block>
+      {doc.profile && <ProfileBlock profile={doc.profile} />}
       {doc.mergeBase && (
         <p className="doc__meta">
           {t.resources.mergeBase} <Mono title={doc.mergeBase}>{shortSha(doc.mergeBase)}</Mono>
         </p>
       )}
     </DocCard>
+  );
+}
+
+/**
+ * Where the change got more expensive: the top functions of the CPU and allocation profile diffs, as text. The flame
+ * graphs are HTML files in the bundle: the dashboard never renders uploaded HTML or SVG (docs/push.md), they are
+ * downloads from the run's files.
+ */
+function ProfileBlock({ profile }: { profile: ProfileSection }) {
+  const { t } = useI18n();
+  const line = (entry: ProfileEntry, kind: 'cpu' | 'alloc') => {
+    const share =
+      typeof entry.self?.sharePct === 'number'
+        ? `${entry.self.sharePct >= 0 ? '+' : ''}${Math.round(entry.self.sharePct * 10) / 10}%`
+        : '';
+    const where = entry.file
+      ? ` (${entry.file.slice(entry.file.lastIndexOf('/') + 1)}${entry.line ? `:${entry.line}` : ''})`
+      : '';
+    return `${share} ${kind === 'cpu' ? t.resources.cpuShare : t.resources.allocShare}: ${str(entry.fn) ?? '?'}${where}${entry.new ? ` (${t.resources.newFunction})` : ''}`.trim();
+  };
+  const kinds = [
+    { kind: 'cpu' as const, entries: list(profile.cpu?.top) },
+    { kind: 'alloc' as const, entries: list(profile.alloc?.top) },
+  ];
+  return (
+    <Block title={t.resources.profile(str(profile.runtime) ?? '?')}>
+      {kinds.map(({ kind, entries }) => {
+        const shown = entries.filter((e) => e.significant === true).slice(0, 5);
+        return shown.length > 0 ? <Lines key={kind} items={shown.map((e) => line(e, kind))} mono /> : null;
+      })}
+      {kinds.every(({ entries }) => entries.filter((e) => e.significant === true).length === 0) && (
+        <p className="muted">{t.resources.profileNothing}</p>
+      )}
+      {strings(profile.notes).length > 0 && <Lines items={strings(profile.notes)} />}
+      {strings(profile.files).length > 0 && (
+        <p className="muted">{t.resources.profileFiles(strings(profile.files).join(', '))}</p>
+      )}
+    </Block>
   );
 }
 

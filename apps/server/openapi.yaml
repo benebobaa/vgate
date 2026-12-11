@@ -2449,6 +2449,12 @@ components:
             maxLength: 2000,
             description: "what to look at hardest, written by a person (untrusted data for the agent)",
           }
+        profileDiff:
+          {
+            type: string,
+            maxLength: 65536,
+            description: "reports/resources/profile-diff.json of a resources run that failed on this pull request: handed to the agent as a data file and a summary (untrusted data for the agent)",
+          }
     ReproduceBugInput:
       type: object
       required: [title, report]

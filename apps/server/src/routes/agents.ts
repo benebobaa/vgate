@@ -58,6 +58,11 @@ const VerifyPrInput = z
     headSha: COMMIT,
     baseSha: COMMIT.optional(),
     focus: z.string().max(2000).optional(),
+    /** `reports/resources/profile-diff.json` of a resources run that failed on this pull request (docs/agents.md). */
+    profileDiff: z
+      .string()
+      .max(64 * 1024)
+      .optional(),
   })
   .strict()
   .refine((v) => v.baseSha === undefined || v.baseSha !== v.headSha, {

@@ -160,7 +160,20 @@ export interface GuardReport {
 }
 
 export interface ResourceFinding {
-  signal?: Loose<'fds' | 'tcp' | 'threads' | 'memory' | 'latency' | 'cpu' | 'workload'>;
+  signal?: Loose<
+    | 'fds'
+    | 'tcp'
+    | 'threads'
+    | 'memory'
+    | 'latency'
+    | 'cpu'
+    | 'workload'
+    | 'queries'
+    | 'calls'
+    | 'bytes'
+    | 'sizing'
+    | 'profile'
+  >;
   kind?: string;
   severity?: Loose<'block' | 'approve' | 'note'>;
   operation?: string;
@@ -168,6 +181,28 @@ export interface ResourceFinding {
   base?: number | null;
   head?: number | null;
   limit?: number | null;
+  /** The functions the profile diff blames, one line each (vgate resources --profile). */
+  explainedBy?: string[];
+}
+
+/** One function of a profile diff (framework/profile/diff.ts DiffEntry), loosely. */
+export interface ProfileEntry {
+  fn?: string;
+  file?: string;
+  line?: number;
+  new?: boolean;
+  significant?: boolean;
+  self?: { sharePct?: number | null };
+}
+
+/** The profile section of a resources report (framework/resources/types.ts ProfileFacts), loosely. */
+export interface ProfileSection {
+  runtime?: string;
+  status?: Loose<'compared' | 'partial' | 'not-captured'>;
+  cpu?: { top?: ProfileEntry[] };
+  alloc?: { top?: ProfileEntry[] };
+  notes?: string[];
+  files?: string[];
 }
 
 export interface ResourcesReport {
@@ -178,6 +213,7 @@ export interface ResourcesReport {
   durationMs?: number;
   findings?: ResourceFinding[];
   reasons?: string[];
+  profile?: ProfileSection;
 }
 
 /**

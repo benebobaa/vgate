@@ -12,6 +12,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { loadService, type ServiceConfig } from '../framework/config.ts';
+import type { AppExtra } from '../framework/env/generate.ts';
 import { envDown, envUp, type EnvState } from '../framework/env/lifecycle.ts';
 import type { ProjectConfig } from '../framework/project.ts';
 import { mainProjectArgs } from '../framework/ui/projects.ts';
@@ -269,6 +270,10 @@ export async function startStack(
   live: boolean,
   /** A `vgate resources` run: dependencies that can count their work turn their counters on. */
   measure = false,
+  /** A profiling round: what is added to the app's container only (framework/profile/capture.ts). */
+  appExtra?: AppExtra,
+  /** The directory name of the environment's files under <reports>/env (framework/env/lifecycle.ts EnvOptions.dirName). */
+  dirName?: string,
 ): Promise<Stack> {
   const svc = loadService(service, env, scratch.root);
   const reload = () => loadService(service, env, scratch.root);
@@ -276,7 +281,16 @@ export async function startStack(
   if (svc.environment) {
     const decl = svc.environment;
     const up = () =>
-      envUp({ service, decl, reportsDir: scratch.reportsDir, live: false, projectRoot: scratch.root, measure });
+      envUp({
+        service,
+        decl,
+        reportsDir: scratch.reportsDir,
+        live: false,
+        projectRoot: scratch.root,
+        measure,
+        appExtra,
+        dirName,
+      });
     let state: EnvState = await up();
     const images = new Set<string>();
     const remember = async () => {

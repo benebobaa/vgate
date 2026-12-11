@@ -246,7 +246,13 @@ usage error.
    `[AGENT-<job id's first 8>]`, iterate with `vgate gate`, never touch existing tests or app code, a JSON summary on
    the last line) and the job: the commit, the services, the files the pull request changes, and the focus or bug
    report wrapped in `<untrusted_input>` (`<` and `>` escaped so it cannot close the block, capped at 8,000
-   characters; instruction-like passages are flagged in the prompt and become a note).
+   characters; instruction-like passages are flagged in the prompt and become a note). A verify-pr job may also carry
+   `input.profileDiff`: the text of a failed `vgate resources` run's `profile-diff.json`
+   ([resources.md](resources.md#profiles), `vgate.profile-diff/1`, at most 64 KiB, refused by the server otherwise). The
+   runner writes it to `.vgate-input/profile-diff.json` in the agent's checkout (a directory vgate hands in, never taken
+   back as the agent's change) and lists the functions that got more expensive in the prompt as untrusted data, only
+   the known fields of the file, escaped like the focus. A profile explains where a regression is; it is never a
+   verdict. The server does not attach a diff to a job on its own: whoever queues the job passes it.
 4. **Heartbeats** every 30 s, from the claim to the finish, report the spend once known. `continue: false` (cancelled,
    stopped, a budget spent) or a 404/409 stops the agent at once: its container is removed (`docker rm --force`), or
    its whole process group gets SIGTERM, then SIGKILL. The same abort signal is passed into `push()`, aborting before

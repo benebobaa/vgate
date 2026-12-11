@@ -92,6 +92,7 @@ const BOOLEANS = [
   'unsafe-worktree',
   'check',
   'hardware',
+  'profile',
 ] as const;
 
 /** Everything `help` says, as data: `help --json` is how an agent discovers the tool. */
@@ -210,9 +211,9 @@ const CATALOGUE = {
     },
     {
       name: 'resources',
-      usage: `${CLI} resources --service <name> --base <git ref> [--rounds 5] [--timeout 20m] [--attribution test|round]`,
+      usage: `${CLI} resources --service <name> --base <git ref> [--rounds 5] [--timeout 20m] [--attribution test|round] [--profile]`,
       about:
-        "Does the change make the service slower, hungrier or leaky? Runs the service's API tests (or budgets.workload.grep) against the merge base's app and the change's, side by side in scratch copies, one warm-up and then alternating measured rounds, and samples each app's processes: file descriptors, outbound TCP connections, threads, memory, CPU, p95 latency and response size per operation, and the work behind each call: database statements (Postgres, MySQL, MariaDB) and calls to stubbed dependencies, per round and per operation or test (N+1 queries, a second provider call). Reads a manifest's requests and limits against the peak the tests used as advice that never blocks. Judges by the stricter of the base's and the change's `budgets:` in service.yaml. Writes reports/resources.json for decide (policy.resources). Exit 1 regressed, breach or inconclusive; 0 pass or the change touches none of the service's code.",
+        "Does the change make the service slower, hungrier or leaky? Runs the service's API tests (or budgets.workload.grep) against the merge base's app and the change's, side by side in scratch copies, one warm-up and then alternating measured rounds, and samples each app's processes: file descriptors, outbound TCP connections, threads, memory, CPU, p95 latency and response size per operation, and the work behind each call: database statements (Postgres, MySQL, MariaDB) and calls to stubbed dependencies, per round and per operation or test (N+1 queries, a second provider call). Reads a manifest's requests and limits against the peak the tests used as advice that never blocks. With budgets.profile (or --profile) it captures a CPU and an allocation profile of each side in one extra round (JFR, pprof, V8, py-spy) and names the functions that got more expensive: in reports/resources/profile-diff.json, in differential flame graphs, and as `explainedBy` on the latency, CPU and memory findings it explains; profiles never decide. Judges by the stricter of the base's and the change's `budgets:` in service.yaml. Writes reports/resources.json for decide (policy.resources). Exit 1 regressed, breach or inconclusive; 0 pass or the change touches none of the service's code.",
     },
     {
       name: 'invariants',
@@ -1059,6 +1060,7 @@ async function run(argv: string[]): Promise<Result> {
       rounds: rounds === undefined ? undefined : Number(rounds),
       timeoutMs,
       attribution,
+      profile: args.profile === true,
       live,
     });
   }

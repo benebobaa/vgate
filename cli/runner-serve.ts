@@ -686,6 +686,8 @@ export function agentWork(
   for (const rawPath of untrackedRaw) {
     const path = rawPath.replace(/\/+$/, '');
     if (!path || trackedPaths.has(path)) continue;
+    // What the runner itself handed the agent (buildPrompt's input files) is not something the agent wrote.
+    if (path === AGENT_INPUT_DIR || path.startsWith(`${AGENT_INPUT_DIR}/`)) continue;
     const linkAncestor = findSymlinkAncestor(tree, path);
     if (linkAncestor) {
       refused.push(`${linkAncestor} (a symlink)`);
@@ -805,6 +807,49 @@ function plantFiles(to: string, files: AgentFile[], notes: string[]): void {
 
 const UNTRUSTED_CAP = 8000;
 
+/** Where the runner puts the files a job hands the agent (not part of the repository: never taken back as the agent's). */
+export const AGENT_INPUT_DIR = '.vgate-input';
+export const PROFILE_DIFF_INPUT = `${AGENT_INPUT_DIR}/profile-diff.json`;
+/** A profile diff a job carries is at most this many characters (the server refuses more). */
+export const PROFILE_DIFF_CAP = 64 * 1024;
+
+/**
+ * The profile diff of a failed resources run (`reports/resources/profile-diff.json`, docs/resources.md) as lines for the
+ * prompt: the functions that got more expensive, per kind, most expensive first. The text is untrusted data: only
+ * strings and numbers of the known shape are read, nothing else is copied, and it is escaped like any untrusted text.
+ * undefined when the text is not a profile diff.
+ */
+export function profileDiffSummary(text: string): string[] | undefined {
+  let doc: unknown;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (typeof doc !== 'object' || doc === null || (doc as { schema?: unknown }).schema !== 'vgate.profile-diff/1')
+    return undefined;
+  const lines: string[] = [];
+  for (const kind of ['cpu', 'alloc'] as const) {
+    const part = (doc as Record<string, unknown>)[kind];
+    const top =
+      typeof part === 'object' && part !== null ? (part as { topIncreases?: unknown }).topIncreases : undefined;
+    if (!Array.isArray(top)) continue;
+    for (const entry of top.slice(0, 10)) {
+      if (typeof entry !== 'object' || entry === null) continue;
+      const e = entry as { fn?: unknown; file?: unknown; line?: unknown; new?: unknown; self?: { sharePct?: unknown } };
+      if (typeof e.fn !== 'string') continue;
+      const share =
+        typeof e.self?.sharePct === 'number' ? `${e.self.sharePct >= 0 ? '+' : ''}${e.self.sharePct.toFixed(1)}%` : '?';
+      const where =
+        typeof e.file === 'string' ? ` (${printable(e.file)}${typeof e.line === 'number' ? `:${e.line}` : ''})` : '';
+      lines.push(
+        `${kind === 'cpu' ? 'CPU' : 'allocation'} ${share}: ${printable(e.fn)}${where}${e.new === true ? ' (new)' : ''}`,
+      );
+    }
+  }
+  return lines;
+}
+
 /** Text from outside, as data: `<` and `>` escaped (it cannot close the tag), capped. */
 export function untrusted(text: string, cap = UNTRUSTED_CAP): string {
   const capped = text.length > cap ? `${text.slice(0, cap)}\n[truncated: ${text.length - cap} more characters]` : text;
@@ -829,15 +874,25 @@ export function buildPrompt(
   const shortId = job.id.slice(0, 8);
   const input = job.input;
   const outside: string[] = [];
+  let profileLines: string[] = [];
   if (job.kind === 'verify-pr') {
     if (typeof input.focus === 'string' && input.focus !== '') outside.push(`focus: ${untrusted(input.focus, 2000)}`);
+    if (typeof input.profileDiff === 'string') {
+      profileLines = profileDiffSummary(input.profileDiff) ?? [];
+      if (profileLines.length > 0)
+        outside.push(
+          `profile of the resources run that failed (what got more expensive per test call; the whole diff is the file ${PROFILE_DIFF_INPUT}):\n${untrusted(profileLines.join('\n'), 3000)}`,
+        );
+    }
   } else {
     if (typeof input.title === 'string') outside.push(`title: ${untrusted(input.title.replace(/[\r\n]+/g, ' '), 200)}`);
     if (typeof input.service === 'string')
       outside.push(`service: ${untrusted(input.service.replace(/[\r\n]+/g, ' '), 100)}`);
     if (typeof input.report === 'string') outside.push(`report:\n${untrusted(input.report)}`);
   }
-  const raw = [input.focus, input.title, input.service, input.report].filter((v) => typeof v === 'string').join('\n');
+  const raw = [input.focus, input.title, input.service, input.report, profileLines.join('\n')]
+    .filter((v) => typeof v === 'string')
+    .join('\n');
   const injection = detectPromptInjectionSignals(raw);
   const lines = [
     playbook(job.kind, shortId),
@@ -1172,6 +1227,13 @@ export async function runJob(job: ClaimedJob, ctx: JobContext): Promise<JobRepor
     const agentTree = join(newDir('agent'), 'tree');
     trees.push(agentTree);
     const agentGitDir = addWorktree(repoCacheNow, agentTree, sha);
+    // An input file: the profile diff of the resources run that failed, as data (never a verdict, never taken back).
+    if (typeof input.profileDiff === 'string' && profileDiffSummary(input.profileDiff) !== undefined)
+      try {
+        writeInside(agentTree, PROFILE_DIFF_INPUT, input.profileDiff.slice(0, PROFILE_DIFF_CAP));
+      } catch (error) {
+        notes.push(`the profile diff could not be handed to the agent: ${printable((error as Error).message)}`);
+      }
     // The project and its services as the commit has them, strictly from git blobs (mode 100644/100755 only):
     // nothing here is read from the checkout filesystem.
     const prefix = projectPrefixAt(repoCacheNow.gitDir, sha);

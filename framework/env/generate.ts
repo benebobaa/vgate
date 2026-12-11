@@ -45,6 +45,28 @@ export interface PlanInput {
   projectRoot?: string;
   /** A `vgate resources` run: kinds that can count their work turn their counters on (KindContext.measure). */
   measure?: boolean;
+  /** What a profiling round adds to the app container only (framework/profile/capture.ts): never anything else. */
+  appExtra?: AppExtra;
+}
+
+/** Environment variables and bind mounts added to the app's container for one profiling round. */
+export interface AppExtra {
+  env: Record<string, string>;
+  /** `host-path:container-path` bind mounts (read-write). */
+  volumes: string[];
+}
+
+/** Options variables that hold several flags: an extra flag is appended to what the team set, never replaces it. */
+const FLAG_VARIABLES = new Set(['JAVA_TOOL_OPTIONS', 'NODE_OPTIONS']);
+
+/** The app's environment with the extra variables added: flag lists are appended to, anything else is replaced. */
+export function mergeAppEnv(existing: Record<string, unknown>, extra: Record<string, string>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...existing };
+  for (const [name, value] of Object.entries(extra)) {
+    const had = out[name];
+    out[name] = FLAG_VARIABLES.has(name) && typeof had === 'string' && had.trim() !== '' ? `${had} ${value}` : value;
+  }
+  return out;
 }
 
 /** A dependency's migrations: run by `docker compose run` on its tool service, between readiness and the seed. */
@@ -514,6 +536,13 @@ export function plan(input: PlanInput): Plan {
   });
 
   const app = multi.apps[0];
+  if (input.appExtra && app.appInside) {
+    const services = multi.compose.services as Record<string, Record<string, unknown>>;
+    const appService = services.app;
+    appService.environment = mergeAppEnv((appService.environment ?? {}) as Record<string, unknown>, input.appExtra.env);
+    if (input.appExtra.volumes.length > 0)
+      appService.volumes = [...((appService.volumes as string[] | undefined) ?? []), ...input.appExtra.volumes];
+  }
   return {
     project: multi.project,
     compose: multi.compose,

@@ -171,7 +171,18 @@ interface FileEntry {
 }
 
 /** The directories (directly under the reports directory) that hold the artifacts vgate's commands write. */
-const ARTIFACT_DIRS = ['junit', 'test-results', 'gate', 'ui', 'coverage', 'mobile', 'smoke', 'agent', 'logs'];
+const ARTIFACT_DIRS = [
+  'junit',
+  'test-results',
+  'gate',
+  'ui',
+  'coverage',
+  'mobile',
+  'smoke',
+  'agent',
+  'logs',
+  'resources',
+];
 
 /** Companion files vgate writes beside a document. */
 const COMPANIONS = ['decision.md', 'resources.md', ...CHECK_KINDS.map((kind) => CHECKS[kind].summary)];
@@ -470,6 +481,12 @@ function artifactsOf(
       break;
     case 'resources':
       add(named('resources.md'), 'report');
+      // The profile evidence of this run (vgate resources --profile): the diff, the flame graphs, each side's pprof. The
+      // run's marker (`<service>.run.json`) is vgate's bookkeeping, and a file older than the run is an earlier run's.
+      add(
+        under('resources').filter((f) => !f.rel.endsWith('.run.json') && fresh(f)),
+        (f) => (/\.(json|html)$/i.test(f.rel) ? 'report' : 'other'),
+      );
       break;
     case 'load':
     case 'dast':

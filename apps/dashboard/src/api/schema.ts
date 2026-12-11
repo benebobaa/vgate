@@ -4262,6 +4262,8 @@ export interface components {
             baseSha?: string;
             /** @description what to look at hardest, written by a person (untrusted data for the agent) */
             focus?: string;
+            /** @description reports/resources/profile-diff.json of a resources run that failed on this pull request: handed to the agent as a data file and a summary (untrusted data for the agent) */
+            profileDiff?: string;
         };
         ReproduceBugInput: {
             title: string;

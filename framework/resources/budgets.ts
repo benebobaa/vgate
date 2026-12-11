@@ -7,7 +7,14 @@
  * loosening first (budgetsLoosened -> config-loosened).
  */
 import { isAbsolute } from 'node:path';
-import { DEFAULT_BUDGETS, type Budgets, type SizingSettings } from './types.ts';
+import {
+  DEFAULT_BUDGETS,
+  PROFILE_RUNTIMES,
+  type Budgets,
+  type ProfileRuntime,
+  type ProfileSettings,
+  type SizingSettings,
+} from './types.ts';
 
 /** What a `budgets:` block states, validated: only the keys it wrote. */
 export interface StatedBudgets {
@@ -25,6 +32,7 @@ export interface StatedBudgets {
   calls?: { regressPct?: number; minDelta?: number };
   bytes?: { regressPct?: number; minDelta?: number; operations?: Record<string, { p95Bytes: number }> };
   sizing?: SizingSettings;
+  profile?: ProfileSettings;
 }
 
 /** The fewest measured rounds per side that can tell a trend from noise. */
@@ -40,6 +48,7 @@ const SECTIONS = {
   calls: ['regressPct', 'minDelta'],
   bytes: ['regressPct', 'minDelta', 'operations'],
   sizing: ['container', 'manifests', 'values'],
+  profile: ['runtime', 'cpu', 'alloc', 'go', 'python'],
 } as const;
 
 type Section = keyof typeof SECTIONS;
@@ -160,6 +169,64 @@ function sizing(raw: Record<string, unknown>, file: string): SizingSettings {
   return out;
 }
 
+/** A pinned image: `name@sha256:<64 hex>`. */
+const DIGEST_IMAGE = /^[^\s@]+@sha256:[0-9a-f]{64}$/;
+
+function flag(value: unknown, file: string, where: string): boolean | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'boolean')
+    throw new Error(`${file}: ${where} must be true or false, got ${JSON.stringify(value)}`);
+  return value;
+}
+
+/** `budgets.profile` (docs/resources.md, "Profiles"): what to capture, and per runtime what it needs. */
+function profile(raw: Record<string, unknown>, file: string): ProfileSettings {
+  const at = 'budgets.profile';
+  const runtime = raw.runtime;
+  if (runtime === 'php')
+    throw new Error(
+      `${file}: ${at}.runtime php is not profiled: a sampling profiler (excimer, SPX) needs an extension in the app's image, which vgate does not change (docs/resources.md, Profiles)`,
+    );
+  if (typeof runtime !== 'string' || !(PROFILE_RUNTIMES as readonly string[]).includes(runtime))
+    throw new Error(`${file}: ${at}.runtime is required: one of ${PROFILE_RUNTIMES.join(', ')}`);
+  const kind = runtime as ProfileRuntime;
+  const cpu = flag(raw.cpu, file, `${at}.cpu`) ?? true;
+  const alloc = flag(raw.alloc, file, `${at}.alloc`);
+  if (kind === 'python' && alloc === true)
+    throw new Error(
+      `${file}: ${at}.alloc: python allocation is not profiled in this version (py-spy samples CPU only)`,
+    );
+  const out: ProfileSettings = { runtime: kind, cpu, alloc: kind === 'python' ? false : (alloc ?? true) };
+  if (!out.cpu && !out.alloc) throw new Error(`${file}: ${at} captures nothing (cpu and alloc are both false)`);
+  const only = (key: 'go' | 'python') => {
+    if (raw[key] !== undefined && raw[key] !== null && kind !== key)
+      throw new Error(`${file}: ${at}.${key} is for runtime ${key}, not ${kind}`);
+  };
+  only('go');
+  only('python');
+  if (kind === 'go') {
+    const go = mapping(raw.go ?? {}, file, `${at}.go`);
+    onlyKeys(go, ['pprofPort'], file, `${at}.go`);
+    const port = go.pprofPort;
+    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535)
+      throw new Error(
+        `${file}: ${at}.go.pprofPort is required: the port (1-65535) the app serves net/http/pprof on, inside its container`,
+      );
+    out.go = { pprofPort: port };
+  }
+  if (kind === 'python') {
+    const python = mapping(raw.python ?? {}, file, `${at}.python`);
+    onlyKeys(python, ['image'], file, `${at}.python`);
+    const image = python.image;
+    if (typeof image !== 'string' || !DIGEST_IMAGE.test(image))
+      throw new Error(
+        `${file}: ${at}.python.image is required: an image with py-spy installed, pinned by digest (name@sha256:<64 hex>); vgate cannot install it in the sealed app's network`,
+      );
+    out.python = { image };
+  }
+  return out;
+}
+
 /** Drops the keys whose value is undefined, so a resolved budget holds only what applies. */
 function defined<T extends object>(value: T): T {
   return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as T;
@@ -234,6 +301,8 @@ export function parseBudgets(raw: unknown, file: string): StatedBudgets | undefi
   }
   const sizingBlock = section('sizing');
   if (sizingBlock) stated.sizing = sizing(sizingBlock, file);
+  const profileBlock = section('profile');
+  if (profileBlock) stated.profile = profile(profileBlock, file);
   return stated;
 }
 
@@ -273,6 +342,7 @@ export function effectiveBudgets(stated: StatedBudgets | undefined): Budgets {
       operations: stated?.bytes?.operations,
     }),
     ...(stated?.sizing ? { sizing: stated.sizing } : {}),
+    ...(stated?.profile ? { profile: stated.profile } : {}),
   };
 }
 
@@ -342,6 +412,8 @@ export function resolveBudgets(base: unknown, head: unknown, file = 'service.yam
     }),
     // Advice, not a budget: the change's own pointer to its manifests wins (it may have moved them), else the base's.
     ...((h.sizing ?? b.sizing) ? { sizing: h.sizing ?? b.sizing } : {}),
+    // Profiling explains and never judges: the change's own block when it has one, else the base's.
+    ...((h.profile ?? b.profile) ? { profile: h.profile ?? b.profile } : {}),
   };
 }
 
