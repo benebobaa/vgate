@@ -195,8 +195,10 @@ jobs:
             tests: >-
               framework/sms/sms-docker.test.ts framework/env/app-ports-docker.test.ts
               framework/logs/logs-docker.test.ts
-          - group: load, DAST, invariants
-            tests: cli/load-docker.test.ts cli/dast-docker.test.ts framework/invariants/invariants-docker.test.ts
+          - group: load, DAST, invariants, resources work counters
+            tests: >-
+              cli/load-docker.test.ts cli/dast-docker.test.ts framework/invariants/invariants-docker.test.ts
+              cli/resources-docker.test.ts
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

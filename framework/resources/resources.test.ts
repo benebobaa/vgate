@@ -124,6 +124,9 @@ describe('resolveBudgets', () => {
       memory: { peakMb: 512, regressPct: 10, leakMbPerRound: 2 },
       cpu: { regressPct: 30 },
       handles: { tolerance: 1 },
+      queries: { regressPct: 10, minDelta: 5 },
+      calls: { regressPct: 10, minDelta: 2 },
+      bytes: { regressPct: 25, minDelta: 1024 },
     });
   });
 

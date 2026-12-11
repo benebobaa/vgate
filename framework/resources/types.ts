@@ -14,6 +14,10 @@
  *   memory    RSS: growth per round is a leak (blocks when steady, needs a person when noisy); peak vs base
  *   latency   p95 per operation, from the observed calls; vs base and against absolute ceilings
  *   cpu       CPU seconds per round vs base
+ *   queries   statements the databases ran per round (and per operation or test): the N+1 a small test database hides
+ *   calls     calls the app made to each stubbed dependency per round (a second provider call per request)
+ *   bytes     p95 response size per operation (a response that now carries the whole object graph)
+ *   sizing    advisory only: what a manifest requests against the peak the test workload used (never blocks)
  *
  * This file holds only the shared shapes. Parsing: budgets.ts. Pure analysis: analyze.ts. Sampling: probe.ts.
  * The command: cli/resources.ts. The decision: cli/decide.ts (judgeResources).
@@ -66,6 +70,52 @@ export interface HandlesBudget {
   tolerance: number;
 }
 
+/**
+ * Work counters (statements a database ran, calls a stubbed dependency took): near-deterministic, so a regression
+ * that every round shows blocks, and one that only some show needs a person.
+ */
+export interface QueriesBudget {
+  /** Statements per round above the base's by more than this percentage count as a regression. Default 10. */
+  regressPct: number;
+  /** Differences smaller than this many statements never count. Default 5. */
+  minDelta: number;
+  /** Per-operation ceilings, keyed `METHOD /path/{template}`: statements per call above `perCall` blocks. Optional. */
+  operations?: Record<string, { perCall: number }>;
+}
+
+export interface CallsBudget {
+  /** Calls per round to one dependency above the base's by more than this percentage count as a regression. Default 10. */
+  regressPct: number;
+  /** Differences smaller than this many calls never count. Default 2. */
+  minDelta: number;
+}
+
+export interface BytesBudget {
+  /** An operation's p95 response size above the base's by more than this percentage needs a person. Default 25. */
+  regressPct: number;
+  /** Differences smaller than this many bytes never count. Default 1024. */
+  minDelta: number;
+  /** Per-operation ceilings, keyed `METHOD /path/{template}`: p95 response bytes above it blocks. Optional. */
+  operations?: Record<string, { p95Bytes: number }>;
+}
+
+/**
+ * Where the service's cluster sizing lives (advisory: docs/resources.md). Paths are relative to the project root and
+ * must stay inside it. Either Kubernetes manifests (Deployment, StatefulSet or DaemonSet; `container` names the
+ * container, optional when the pod has one) or a Helm values file with the dotted path of each quantity.
+ */
+export interface SizingSettings {
+  container?: string;
+  manifests?: string[];
+  values?: {
+    file: string;
+    cpuRequest?: string;
+    cpuLimit?: string;
+    memoryRequest?: string;
+    memoryLimit?: string;
+  };
+}
+
 export interface WorkloadSettings {
   /** Playwright --grep for the tests that drive the run (e.g. '@perf'). Default: the service's whole API suite. */
   grep?: string;
@@ -79,6 +129,11 @@ export interface Budgets {
   memory: MemoryBudget;
   cpu: CpuBudget;
   handles: HandlesBudget;
+  queries: QueriesBudget;
+  calls: CallsBudget;
+  bytes: BytesBudget;
+  /** Advisory right-sizing: the change's block when it has one, else the base's. Never judged as a budget. */
+  sizing?: SizingSettings;
 }
 
 export const DEFAULT_BUDGETS: Budgets = {
@@ -87,6 +142,9 @@ export const DEFAULT_BUDGETS: Budgets = {
   memory: { regressPct: 25, leakMbPerRound: 2 },
   cpu: { regressPct: 30 },
   handles: { tolerance: 2 },
+  queries: { regressPct: 10, minDelta: 5 },
+  calls: { regressPct: 10, minDelta: 2 },
+  bytes: { regressPct: 25, minDelta: 1024 },
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -109,6 +167,48 @@ export interface ProcessSample {
   cpuSeconds: number | null;
 }
 
+/**
+ * What the dependencies did during one round (framework/resources/work.ts). A counter is a number, or null when it
+ * could not be read: unmeasured, never zero.
+ */
+export interface WorkCounts {
+  /**
+   * Statements the supported databases ran (Postgres, MySQL, MariaDB). Absent when the environment has no such
+   * database; null when one exists but could not be read.
+   */
+  queries?: number | null;
+  /** Calls each stubbed dependency took, by dependency name (a dependency that could not be read is null). */
+  calls: Record<string, number | null>;
+}
+
+export interface RoundWork {
+  /** The whole round, from a snapshot before the first test to one after the last. */
+  total: WorkCounts;
+  /**
+   * `test`: every test was snapshotted on its own (one worker), so `units` attribute the counters. `round`: only the
+   * round's total exists (the tests ran in parallel, or the feed could not be read).
+   */
+  attribution: 'test' | 'round';
+  /**
+   * Attribution units, `test` attribution only. A test whose observed calls all go to one operation is attributed to
+   * that operation (`GET /orders`, `operation: true`); any other test is its own unit named `test: <title>`.
+   */
+  units?: Record<string, WorkUnit>;
+  /** Engines present in the environment that no counter is read for (mongodb, mssql, ...). */
+  unsupported?: string[];
+  /** Why a counter could not be read (one sentence each), so an unmeasured finding says what to fix. */
+  problems?: string[];
+}
+
+export interface WorkUnit {
+  /** True when the unit is one operation (a per-call ceiling can apply); false for a test that calls several. */
+  operation: boolean;
+  /** HTTP calls through vgate's client attributed to the unit (an operation unit: calls to that operation). */
+  httpCalls: number;
+  tests: number;
+  counts: WorkCounts;
+}
+
 /** One workload run against one side. */
 export interface RoundResult {
   side: 'base' | 'head';
@@ -122,6 +222,13 @@ export interface RoundResult {
   cpuSeconds: number | null;
   /** Per operation (`METHOD /path/{template}`): every call's duration in ms during this round. */
   latencies: Record<string, number[]>;
+  /**
+   * Per operation: every successful call's response size in bytes. Absent in reports written before sizes were
+   * recorded (and in a round whose feed carried none).
+   */
+  sizes?: Record<string, number[]>;
+  /** What the dependencies did this round; absent when nothing was read (no supported dependency, or an old report). */
+  work?: RoundWork;
   /**
    * Tests of the workload in this round: how many were selected, failed and skipped (`skipped` absent means 0). What
    * was executed is total - skipped: the comparison holds both sides to the same executed tests.
@@ -144,7 +251,8 @@ export interface SideRun {
 // Findings and the verdict.
 // ---------------------------------------------------------------------------------------------------------------
 
-export type Signal = 'fds' | 'tcp' | 'threads' | 'memory' | 'latency' | 'cpu' | 'workload';
+export type Signal =
+  'fds' | 'tcp' | 'threads' | 'memory' | 'latency' | 'cpu' | 'workload' | 'queries' | 'calls' | 'bytes' | 'sizing';
 
 /**
  * block: a breach the change must fix (a leak, an absolute ceiling) - the decision is `blocked`.
@@ -158,8 +266,12 @@ export interface ResourceFinding {
   /** `context`: a fact that explains the numbers (tests the base fails because the change adds them), never a judgement. */
   kind: 'leak' | 'ceiling' | 'regression' | 'pre-existing' | 'improvement' | 'unmeasured' | 'inconclusive' | 'context';
   severity: Severity;
-  /** Operation for latency findings: `METHOD /path/{template}`. */
+  /** Operation for per-operation findings: `METHOD /path/{template}`. */
   operation?: string;
+  /** The dependency a `calls` finding is about. */
+  dependency?: string;
+  /** What a `queries` or `calls` finding is attributed to: `round`, an `operation` or one `test` (the unit's title). */
+  per?: 'round' | 'operation' | 'test';
   /** One sentence a person who never reads code understands, with the numbers. */
   detail: string;
   base?: number | null;

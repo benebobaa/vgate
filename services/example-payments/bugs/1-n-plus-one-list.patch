@@ -1,0 +1,19 @@
+diff --git a/services/example-payments/app/server.ts b/services/example-payments/app/server.ts
+index 09bd4a9..a2ad425 100644
+--- a/services/example-payments/app/server.ts
++++ b/services/example-payments/app/server.ts
+@@ -263,7 +263,13 @@ async function listCharges(url: URL): Promise<{ charges: ChargeDetail[] }> {
+     `SELECT * FROM payments ${where} ORDER BY captured_at ASC LIMIT 100`,
+     params,
+   );
+-  return { charges: rows.map(toDetail) };
++  // Reads each row again to confirm it: one more statement per charge listed, the same answer.
++  const confirmed: PaymentRow[] = [];
++  for (const row of rows) {
++    const { rows: again } = await db.query<PaymentRow>('SELECT * FROM payments WHERE id = $1', [row.id]);
++    confirmed.push(again[0] ?? row);
++  }
++  return { charges: confirmed.map(toDetail) };
+ }
+ 
+ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {

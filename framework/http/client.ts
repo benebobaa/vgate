@@ -142,6 +142,8 @@ export interface CallRecord {
   code?: string;
   requestId?: string;
   durationMs: number;
+  /** The response body's length in bytes as received (responseBody keeps only its first 4000 characters). */
+  responseBytes?: number;
   requestBody?: string;
   responseBody: string;
   /** Streams: how many events arrived and how the stream ended. */
@@ -165,11 +167,12 @@ export class CallRecorder {
   record(call: CallRecord): void {
     this.calls.push(call);
     if (this.observedFile) {
-      // `path` is the operation's template (`/orders/{id}`); `durationMs` feeds the latency budgets (vgate resources).
-      const { method, path, status, code, validated, durationMs } = call;
+      // `path` is the operation's template (`/orders/{id}`); `durationMs` and `responseBytes` feed the latency and size
+      // budgets (vgate resources). A line without `responseBytes` (an older feed) still reads: its size is unknown.
+      const { method, path, status, code, validated, durationMs, responseBytes } = call;
       appendFileSync(
         this.observedFile,
-        `${JSON.stringify({ method, path, status, code: code ?? null, validated, test: this.test, durationMs })}\n`,
+        `${JSON.stringify({ method, path, status, code: code ?? null, validated, test: this.test, durationMs, ...(responseBytes === undefined ? {} : { responseBytes }) })}\n`,
       );
     }
   }
@@ -583,6 +586,7 @@ export class ApiClient<P = Record<string, unknown>, D extends DataPath = undefin
     const decoder = new TextDecoder();
     const terminals = rules.terminal;
     let raw = '';
+    let receivedBytes = 0;
     let cutOff = false;
     let sawTerminal = false;
     const take = (batch: SseEvent[]) => {
@@ -604,6 +608,7 @@ export class ApiClient<P = Record<string, unknown>, D extends DataPath = undefin
           break;
         }
         if (chunk.done) break;
+        receivedBytes += chunk.value.byteLength;
         const text = decoder.decode(chunk.value, { stream: true });
         raw += text;
         if (streaming) take(parser.push(text));
@@ -641,6 +646,7 @@ export class ApiClient<P = Record<string, unknown>, D extends DataPath = undefin
       code: result.code,
       requestId: result.requestId,
       durationMs: Date.now() - started,
+      responseBytes: receivedBytes,
       requestBody: data,
       responseBody: raw.slice(0, 4000),
       validated: options.validate !== false,
@@ -697,6 +703,7 @@ export class ApiClient<P = Record<string, unknown>, D extends DataPath = undefin
       code: result.code,
       requestId: result.requestId,
       durationMs: Date.now() - started,
+      responseBytes: Buffer.byteLength(text, 'utf8'),
       requestBody: data,
       responseBody: text.slice(0, 4000),
       validated: options.validate !== false,

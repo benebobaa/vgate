@@ -210,9 +210,9 @@ const CATALOGUE = {
     },
     {
       name: 'resources',
-      usage: `${CLI} resources --service <name> --base <git ref> [--rounds 5] [--timeout 20m]`,
+      usage: `${CLI} resources --service <name> --base <git ref> [--rounds 5] [--timeout 20m] [--attribution test|round]`,
       about:
-        "Does the change make the service slower, hungrier or leaky? Runs the service's API tests (or budgets.workload.grep) against the merge base's app and the change's, side by side in scratch copies, one warm-up and then alternating measured rounds, and samples each app's processes: file descriptors, outbound TCP connections, threads, memory, CPU, and p95 latency per operation. Judges by the stricter of the base's and the change's `budgets:` in service.yaml. Writes reports/resources.json for decide (policy.resources). Exit 1 regressed, breach or inconclusive; 0 pass or the change touches none of the service's code.",
+        "Does the change make the service slower, hungrier or leaky? Runs the service's API tests (or budgets.workload.grep) against the merge base's app and the change's, side by side in scratch copies, one warm-up and then alternating measured rounds, and samples each app's processes: file descriptors, outbound TCP connections, threads, memory, CPU, p95 latency and response size per operation, and the work behind each call: database statements (Postgres, MySQL, MariaDB) and calls to stubbed dependencies, per round and per operation or test (N+1 queries, a second provider call). Reads a manifest's requests and limits against the peak the tests used as advice that never blocks. Judges by the stricter of the base's and the change's `budgets:` in service.yaml. Writes reports/resources.json for decide (policy.resources). Exit 1 regressed, breach or inconclusive; 0 pass or the change touches none of the service's code.",
     },
     {
       name: 'invariants',
@@ -1046,12 +1046,19 @@ async function run(argv: string[]): Promise<Result> {
     } catch (error) {
       throw new UsageError((error as Error).message);
     }
+    const attributionText = str(args.attribution);
+    if (args.attribution === true || (attributionText !== undefined && !['test', 'round'].includes(attributionText)))
+      throw new UsageError(
+        '--attribution needs round (the whole round is counted, the default) or test (one test at a time: names the operation, slower)',
+      );
+    const attribution = attributionText as 'test' | 'round' | undefined;
     return resources(project, runtime, {
       service: resolveService(root, serviceFlag),
       base: str(args.base),
       env: envName,
       rounds: rounds === undefined ? undefined : Number(rounds),
       timeoutMs,
+      attribution,
       live,
     });
   }

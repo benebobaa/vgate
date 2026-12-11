@@ -38,6 +38,17 @@ import { readState, runLabels } from '../framework/env/lifecycle.ts';
 import { readProject, type ProjectConfig } from '../framework/project.ts';
 import { mainProjectArgs } from '../framework/ui/projects.ts';
 import { analyze, analyzeExtra } from '../framework/resources/analyze.ts';
+import { readSizing, sizingFindings, workloadUse } from '../framework/resources/sizing.ts';
+import {
+  attributeWork,
+  observedCallsFrom,
+  parseWorkFeed,
+  roundWorkOf,
+  WORK_FEED_ENV,
+  workFeedOf,
+  WorkMeter,
+  type Snapshot,
+} from '../framework/resources/work.ts';
 import { resolveBudgets } from '../framework/resources/budgets.ts';
 import { containerProber, emptySample, hostProber, removeProbes, type Prober } from '../framework/resources/probe.ts';
 import {
@@ -49,6 +60,7 @@ import {
   type ResourcesReport,
   type ResourcesVerdict,
   type RoundResult,
+  type RoundWork,
   type SideRun,
 } from '../framework/resources/types.ts';
 import { changeSet, type ChangeSet } from './affected.ts';
@@ -87,6 +99,13 @@ export interface ResourcesOptions {
   /** Measured rounds per side; raises budgets.workload.rounds, never lowers it. */
   rounds?: number;
   timeoutMs?: number;
+  /**
+   * How the work counters (statements, calls) are attributed. `round` (default): the tests keep their parallel workers
+   * and only the whole round is counted. `test`: the tests run one at a time, each snapshotted, so a regression names
+   * its operation or test and a per-call ceiling can be checked, at the cost of the suite's parallelism (+65 % round
+   * time on example-payments, measured: more than the ~20 % the default may add).
+   */
+  attribution?: 'test' | 'round';
   live: boolean;
 }
 
@@ -297,6 +316,30 @@ export function latenciesFrom(texts: string[]): Record<string, number[]> {
       if (typeof method !== 'string' || typeof path !== 'string') continue;
       if (typeof status !== 'number' || status >= 400 || typeof durationMs !== 'number') continue;
       (out[`${method} ${path}`] ??= []).push(durationMs);
+    }
+  return out;
+}
+
+/**
+ * Per operation, the response sizes in bytes of the successful calls (status below 400) in observed-feed text. A line
+ * from before sizes were recorded (no `responseBytes`) is skipped, so an older feed still reads. Pure.
+ */
+export function sizesFrom(texts: string[]): Record<string, number[]> {
+  const out: Record<string, number[]> = {};
+  for (const text of texts)
+    for (const line of text.split('\n')) {
+      if (line.trim() === '') continue;
+      let call: { method?: unknown; path?: unknown; status?: unknown; responseBytes?: unknown };
+      try {
+        call = JSON.parse(line) as typeof call;
+      } catch {
+        continue;
+      }
+      const { method, path, status, responseBytes } = call;
+      if (typeof method !== 'string' || typeof path !== 'string') continue;
+      if (typeof status !== 'number' || status >= 400) continue;
+      if (typeof responseBytes !== 'number' || !Number.isFinite(responseBytes) || responseBytes < 0) continue;
+      (out[`${method} ${path}`] ??= []).push(responseBytes);
     }
   return out;
 }
@@ -743,6 +786,10 @@ interface SideState {
   probeProblem?: string;
   /** Exactly these tests (the change-only phase); otherwise the workload's grep. */
   only?: ListedTest[];
+  /** What reads the databases' and stubs' work counters from the host; undefined when there is nothing to count. */
+  meter?: WorkMeter;
+  /** The tests could not be snapshotted one by one although they were asked to be: the work is judged per round. */
+  attributionLost?: boolean;
 }
 
 export async function resources(project: ProjectConfig, runtime: Runtime, options: ResourcesOptions): Promise<Result> {
@@ -882,6 +929,8 @@ export async function resources(project: ProjectConfig, runtime: Runtime, option
     if (!state) return;
     await state.prober?.close().catch(() => undefined);
     state.prober = undefined;
+    await state.meter?.close().catch(() => undefined);
+    state.meter = undefined;
     await removeProbes(runLabels(state.project.reportsDir, service)).catch(() => 0);
     await state.stack?.stop().catch(() => undefined);
     state.stack = undefined;
@@ -911,7 +960,7 @@ export async function resources(project: ProjectConfig, runtime: Runtime, option
   /** Starts a side's app and its probe; the reason when it did not start. */
   const startSide = async (state: SideState): Promise<string | undefined> => {
     try {
-      state.stack = await startStack(state.project, runtime, service, options.env, false);
+      state.stack = await startStack(state.project, runtime, service, options.env, false, true);
     } catch (error) {
       return (error as Error).message;
     }
@@ -937,6 +986,12 @@ export async function resources(project: ProjectConfig, runtime: Runtime, option
     }
     state.prober = prober;
     state.probe = prober.kind;
+    // The work counters: the databases' statements and the stubs' journals, read from the host like the tests do.
+    try {
+      state.meter = await WorkMeter.open(scratchSvc.env);
+    } catch (error) {
+      progress(`resources ${state.side}: the work counters cannot be read: ${(error as Error).message}`);
+    }
     return undefined;
   };
 
@@ -959,6 +1014,10 @@ export async function resources(project: ProjectConfig, runtime: Runtime, option
   const round = async (state: SideState, index: number): Promise<RoundResult | 'timeout'> => {
     const before = await sample(state);
     let peak = before.rssBytes;
+    // --attribution test: one worker, so that each test's statements and calls are its own; the run falls back to the
+    // whole round when that cannot be had (a meter that cannot be read, or tests that never write the feed).
+    const attribute = options.attribution === 'test' && state.meter?.readable === true;
+    const workBefore: Snapshot | undefined = state.meter ? await state.meter.snapshot() : undefined;
     let running = true;
     const sampler = (async () => {
       while (running) {
@@ -971,6 +1030,7 @@ export async function resources(project: ProjectConfig, runtime: Runtime, option
       stopAtFirstFailure: false,
       timeoutMs: Math.max(1000, deadline - Date.now()),
       ...(state.only ? { only: state.only } : { grep: budgets.workload.grep }),
+      ...(attribute ? { env: { [WORK_FEED_ENV]: '1', WORKERS: '1' } } : {}),
     });
     running = false;
     await sampler;
@@ -979,13 +1039,28 @@ export async function resources(project: ProjectConfig, runtime: Runtime, option
       progress(`resources ${state.side} round ${index}: the tests did not run:\n${tail(tests.out, 8)}`);
     peak = higher(peak, (await sample(state)).rssBytes);
     const idle = await settle(state);
+    const observed = observedOf(state.project.reportsDir, tests.runId);
+    let work: RoundWork | undefined;
+    if (state.meter && workBefore) {
+      const total = state.meter.counts(workBefore, await state.meter.snapshot());
+      const units = attribute
+        ? attributeWork(parseWorkFeed(workFeedOf(state.project.reportsDir, tests.runId)), observedCallsFrom(observed))
+        : undefined;
+      if (attribute && Object.keys(units ?? {}).length === 0 && !tests.error) state.attributionLost = true;
+      work = roundWorkOf(total, units, {
+        unsupported: state.meter.unsupported,
+        problems: [...state.meter.problems],
+      });
+    }
     const result: RoundResult = {
       side: state.side,
       round: index,
       idle,
       peakRssBytes: peak,
       cpuSeconds: idle.cpuSeconds !== null && before.cpuSeconds !== null ? idle.cpuSeconds - before.cpuSeconds : null,
-      latencies: latenciesFrom(observedOf(state.project.reportsDir, tests.runId)),
+      latencies: latenciesFrom(observed),
+      sizes: sizesFrom(observed),
+      ...(work ? { work } : {}),
       // An empty or unreported run measured nothing: never a round of zero failures.
       tests:
         tests.summary && !tests.error
@@ -1034,12 +1109,33 @@ export async function resources(project: ProjectConfig, runtime: Runtime, option
           ]
         : [];
     });
+    const lost = (['base', 'head', 'extra'] as const).some((key) => sides[key]?.attributionLost);
+    const attributionNote: ResourceFinding[] = lost
+      ? [
+          {
+            signal: 'queries',
+            kind: 'context',
+            severity: 'note',
+            detail:
+              "the tests could not be snapshotted one by one (the service's own test fixtures do not extend vgate's, or only one run could be read), so statements and calls are judged per round, not per operation; a per-call ceiling cannot be checked",
+          },
+        ]
+      : [];
+    // Right-sizing is advice: what the budgets point at (a manifest, a values file) against what the change used.
+    const head = sideRun('head');
+    const extra = sideRun('extra');
+    const sizing = budgets.sizing
+      ? sizingFindings(
+          readSizing(budgets.sizing, project.root),
+          workloadUse(head && measuredRounds(head) > 0 ? head : extra),
+        )
+      : [];
     const measured: Measured = {
       base: sideRun('base'),
-      head: sideRun('head'),
-      extra: sideRun('extra'),
+      head,
+      extra,
       stopped,
-      findings: [...own, ...probeFindings],
+      findings: [...own, ...probeFindings, ...attributionNote, ...sizing],
     };
     report.sides = { base: measured.base, head: measured.head, extra: measured.extra ?? null };
     const judged = judgeRun(measured, budgets);

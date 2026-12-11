@@ -6,7 +6,8 @@
  * tighten a budget at once while a looser one takes effect only after it merges. The guard asks a person about a
  * loosening first (budgetsLoosened -> config-loosened).
  */
-import { DEFAULT_BUDGETS, type Budgets } from './types.ts';
+import { isAbsolute } from 'node:path';
+import { DEFAULT_BUDGETS, type Budgets, type SizingSettings } from './types.ts';
 
 /** What a `budgets:` block states, validated: only the keys it wrote. */
 export interface StatedBudgets {
@@ -20,6 +21,10 @@ export interface StatedBudgets {
   memory?: { peakMb?: number; regressPct?: number; leakMbPerRound?: number };
   cpu?: { regressPct?: number };
   handles?: { tolerance?: number };
+  queries?: { regressPct?: number; minDelta?: number; operations?: Record<string, { perCall: number }> };
+  calls?: { regressPct?: number; minDelta?: number };
+  bytes?: { regressPct?: number; minDelta?: number; operations?: Record<string, { p95Bytes: number }> };
+  sizing?: SizingSettings;
 }
 
 /** The fewest measured rounds per side that can tell a trend from noise. */
@@ -31,6 +36,10 @@ const SECTIONS = {
   memory: ['peakMb', 'regressPct', 'leakMbPerRound'],
   cpu: ['regressPct'],
   handles: ['tolerance'],
+  queries: ['regressPct', 'minDelta', 'operations'],
+  calls: ['regressPct', 'minDelta'],
+  bytes: ['regressPct', 'minDelta', 'operations'],
+  sizing: ['container', 'manifests', 'values'],
 } as const;
 
 type Section = keyof typeof SECTIONS;
@@ -75,17 +84,78 @@ function grep(value: unknown, file: string, where: string): string | undefined {
   return value;
 }
 
-function operations(value: unknown, file: string, where: string): Record<string, { p95Ms: number }> | undefined {
+/** A `METHOD /path/{template}` ceiling table: every entry names its one ceiling `field`, in `unit`. */
+function ceilings<K extends string>(
+  value: unknown,
+  file: string,
+  where: string,
+  field: K,
+  unit: string,
+): Record<string, Record<K, number>> | undefined {
   if (value === undefined || value === null) return undefined;
   const raw = mapping(value, file, where);
-  const out: Record<string, { p95Ms: number }> = {};
+  const out: Record<string, Record<K, number>> = {};
   for (const [op, entry] of Object.entries(raw)) {
     const at = `${where}['${op}']`;
     const fields = mapping(entry, file, at);
-    onlyKeys(fields, ['p95Ms'], file, at);
-    const p95Ms = amount(fields.p95Ms, file, `${at}.p95Ms`);
-    if (p95Ms === undefined) throw new Error(`${file}: ${at}.p95Ms is required (the operation's ceiling in ms)`);
-    out[op] = { p95Ms };
+    onlyKeys(fields, [field], file, at);
+    const limit = amount(fields[field], file, `${at}.${field}`);
+    if (limit === undefined)
+      throw new Error(`${file}: ${at}.${field} is required (the operation's ceiling in ${unit})`);
+    out[op] = { [field]: limit } as Record<K, number>;
+  }
+  return out;
+}
+
+const operations = (value: unknown, file: string, where: string) => ceilings(value, file, where, 'p95Ms', 'ms');
+
+/** A path inside the repository: relative, no `..`, no placeholders. */
+function repoPath(value: unknown, file: string, where: string): string {
+  if (typeof value !== 'string' || value.trim() === '')
+    throw new Error(`${file}: ${where} must be a path relative to the project root`);
+  if (isAbsolute(value) || value.split(/[\\/]/).includes('..') || /[{}$]/.test(value))
+    throw new Error(
+      `${file}: ${where} must be a path inside the repository (relative, without '..'), got ${JSON.stringify(value)}`,
+    );
+  return value;
+}
+
+const SIZING_VALUES = ['file', 'cpuRequest', 'cpuLimit', 'memoryRequest', 'memoryLimit'] as const;
+
+/** `budgets.sizing`: manifests or a values file, never both, never neither. */
+function sizing(raw: Record<string, unknown>, file: string): SizingSettings {
+  const out: SizingSettings = {};
+  if (raw.container !== undefined && raw.container !== null) {
+    if (typeof raw.container !== 'string' || raw.container.trim() === '')
+      throw new Error(`${file}: budgets.sizing.container must be a container name`);
+    out.container = raw.container;
+  }
+  const hasManifests = raw.manifests !== undefined && raw.manifests !== null;
+  const hasValues = raw.values !== undefined && raw.values !== null;
+  if (hasManifests === hasValues)
+    throw new Error(
+      `${file}: budgets.sizing needs exactly one of manifests (Kubernetes files) or values (a Helm values file)`,
+    );
+  if (hasManifests) {
+    if (!Array.isArray(raw.manifests) || raw.manifests.length === 0)
+      throw new Error(`${file}: budgets.sizing.manifests must be a non-empty list of paths`);
+    out.manifests = raw.manifests.map((m, i) => repoPath(m, file, `budgets.sizing.manifests[${i}]`));
+  } else {
+    const values = mapping(raw.values, file, 'budgets.sizing.values');
+    onlyKeys(values, SIZING_VALUES, file, 'budgets.sizing.values');
+    const paths: Record<string, string> = {};
+    for (const key of SIZING_VALUES.slice(1)) {
+      const dotted = values[key];
+      if (dotted === undefined || dotted === null) continue;
+      if (typeof dotted !== 'string' || !/^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/.test(dotted))
+        throw new Error(`${file}: budgets.sizing.values.${key} must be a dotted path such as resources.requests.cpu`);
+      paths[key] = dotted;
+    }
+    if (Object.keys(paths).length === 0)
+      throw new Error(
+        `${file}: budgets.sizing.values names no quantity (cpuRequest, cpuLimit, memoryRequest, memoryLimit)`,
+      );
+    out.values = { file: repoPath(values.file, file, 'budgets.sizing.values.file'), ...paths };
   }
   return out;
 }
@@ -139,6 +209,31 @@ export function parseBudgets(raw: unknown, file: string): StatedBudgets | undefi
   if (cpu) stated.cpu = defined({ regressPct: amount(cpu.regressPct, file, 'budgets.cpu.regressPct') });
   const handles = section('handles');
   if (handles) stated.handles = defined({ tolerance: amount(handles.tolerance, file, 'budgets.handles.tolerance') });
+  const queries = section('queries');
+  if (queries) {
+    stated.queries = defined({
+      regressPct: amount(queries.regressPct, file, 'budgets.queries.regressPct'),
+      minDelta: amount(queries.minDelta, file, 'budgets.queries.minDelta'),
+      operations: ceilings(queries.operations, file, 'budgets.queries.operations', 'perCall', 'statements per call'),
+    });
+  }
+  const calls = section('calls');
+  if (calls) {
+    stated.calls = defined({
+      regressPct: amount(calls.regressPct, file, 'budgets.calls.regressPct'),
+      minDelta: amount(calls.minDelta, file, 'budgets.calls.minDelta'),
+    });
+  }
+  const bytes = section('bytes');
+  if (bytes) {
+    stated.bytes = defined({
+      regressPct: amount(bytes.regressPct, file, 'budgets.bytes.regressPct'),
+      minDelta: amount(bytes.minDelta, file, 'budgets.bytes.minDelta'),
+      operations: ceilings(bytes.operations, file, 'budgets.bytes.operations', 'p95Bytes', 'bytes'),
+    });
+  }
+  const sizingBlock = section('sizing');
+  if (sizingBlock) stated.sizing = sizing(sizingBlock, file);
   return stated;
 }
 
@@ -163,6 +258,21 @@ export function effectiveBudgets(stated: StatedBudgets | undefined): Budgets {
     }),
     cpu: { regressPct: stated?.cpu?.regressPct ?? d.cpu.regressPct },
     handles: { tolerance: stated?.handles?.tolerance ?? d.handles.tolerance },
+    queries: defined({
+      regressPct: stated?.queries?.regressPct ?? d.queries.regressPct,
+      minDelta: stated?.queries?.minDelta ?? d.queries.minDelta,
+      operations: stated?.queries?.operations,
+    }),
+    calls: {
+      regressPct: stated?.calls?.regressPct ?? d.calls.regressPct,
+      minDelta: stated?.calls?.minDelta ?? d.calls.minDelta,
+    },
+    bytes: defined({
+      regressPct: stated?.bytes?.regressPct ?? d.bytes.regressPct,
+      minDelta: stated?.bytes?.minDelta ?? d.bytes.minDelta,
+      operations: stated?.bytes?.operations,
+    }),
+    ...(stated?.sizing ? { sizing: stated.sizing } : {}),
   };
 }
 
@@ -173,13 +283,19 @@ function lowerCeiling(a: number | undefined, b: number | undefined): number | un
   return Math.min(a, b);
 }
 
-function stricterOperations(
-  a: Record<string, { p95Ms: number }> | undefined,
-  b: Record<string, { p95Ms: number }> | undefined,
-): Record<string, { p95Ms: number }> | undefined {
+function stricterOperations<K extends string>(
+  a: Record<string, Record<K, number>> | undefined,
+  b: Record<string, Record<K, number>> | undefined,
+  field: K,
+): Record<string, Record<K, number>> | undefined {
   if (!a && !b) return undefined;
   const keys = [...new Set([...Object.keys(a ?? {}), ...Object.keys(b ?? {})])].sort();
-  return Object.fromEntries(keys.map((op) => [op, { p95Ms: lowerCeiling(a?.[op]?.p95Ms, b?.[op]?.p95Ms) as number }]));
+  return Object.fromEntries(
+    keys.map((op) => [
+      op,
+      { [field]: lowerCeiling(a?.[op]?.[field], b?.[op]?.[field]) as number } as Record<K, number>,
+    ]),
+  );
 }
 
 /**
@@ -201,7 +317,7 @@ export function resolveBudgets(base: unknown, head: unknown, file = 'service.yam
       regressPct: Math.min(b.latency.regressPct, h.latency.regressPct),
       minDeltaMs: Math.min(b.latency.minDeltaMs, h.latency.minDeltaMs),
       p95Ms: lowerCeiling(b.latency.p95Ms, h.latency.p95Ms),
-      operations: stricterOperations(b.latency.operations, h.latency.operations),
+      operations: stricterOperations(b.latency.operations, h.latency.operations, 'p95Ms'),
     }),
     memory: defined({
       peakMb: lowerCeiling(b.memory.peakMb, h.memory.peakMb),
@@ -210,6 +326,22 @@ export function resolveBudgets(base: unknown, head: unknown, file = 'service.yam
     }),
     cpu: { regressPct: Math.min(b.cpu.regressPct, h.cpu.regressPct) },
     handles: { tolerance: Math.min(b.handles.tolerance, h.handles.tolerance) },
+    queries: defined({
+      regressPct: Math.min(b.queries.regressPct, h.queries.regressPct),
+      minDelta: Math.min(b.queries.minDelta, h.queries.minDelta),
+      operations: stricterOperations(b.queries.operations, h.queries.operations, 'perCall'),
+    }),
+    calls: {
+      regressPct: Math.min(b.calls.regressPct, h.calls.regressPct),
+      minDelta: Math.min(b.calls.minDelta, h.calls.minDelta),
+    },
+    bytes: defined({
+      regressPct: Math.min(b.bytes.regressPct, h.bytes.regressPct),
+      minDelta: Math.min(b.bytes.minDelta, h.bytes.minDelta),
+      operations: stricterOperations(b.bytes.operations, h.bytes.operations, 'p95Bytes'),
+    }),
+    // Advice, not a budget: the change's own pointer to its manifests wins (it may have moved them), else the base's.
+    ...((h.sizing ?? b.sizing) ? { sizing: h.sizing ?? b.sizing } : {}),
   };
 }
 
@@ -263,6 +395,24 @@ export function budgetsLoosened(before: unknown, after: unknown): string[] {
         ),
       ),
     ...ceilingFindings('memory.peakMb', b.memory.peakMb, a.memory.peakMb),
+    ...Object.keys(b.queries.operations ?? {})
+      .sort()
+      .flatMap((op) =>
+        ceilingFindings(
+          `queries.operations['${op}'].perCall`,
+          b.queries.operations?.[op]?.perCall,
+          a.queries.operations?.[op]?.perCall,
+        ),
+      ),
+    ...Object.keys(b.bytes.operations ?? {})
+      .sort()
+      .flatMap((op) =>
+        ceilingFindings(
+          `bytes.operations['${op}'].p95Bytes`,
+          b.bytes.operations?.[op]?.p95Bytes,
+          a.bytes.operations?.[op]?.p95Bytes,
+        ),
+      ),
   ];
   const relative: Array<[string, number, number]> = [
     ['latency.regressPct', b.latency.regressPct, a.latency.regressPct],
@@ -271,6 +421,12 @@ export function budgetsLoosened(before: unknown, after: unknown): string[] {
     ['memory.leakMbPerRound', b.memory.leakMbPerRound, a.memory.leakMbPerRound],
     ['cpu.regressPct', b.cpu.regressPct, a.cpu.regressPct],
     ['handles.tolerance', b.handles.tolerance, a.handles.tolerance],
+    ['queries.regressPct', b.queries.regressPct, a.queries.regressPct],
+    ['queries.minDelta', b.queries.minDelta, a.queries.minDelta],
+    ['calls.regressPct', b.calls.regressPct, a.calls.regressPct],
+    ['calls.minDelta', b.calls.minDelta, a.calls.minDelta],
+    ['bytes.regressPct', b.bytes.regressPct, a.bytes.regressPct],
+    ['bytes.minDelta', b.bytes.minDelta, a.bytes.minDelta],
   ];
   for (const [path, from, to] of relative) {
     if (to > from) found.push(`budgets.${path} raised: ${from} -> ${to}`);

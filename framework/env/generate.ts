@@ -43,6 +43,8 @@ export interface PlanInput {
   labels?: Record<string, string>;
   /** The project root (vgate.yaml's directory): a dependency's `migrate.dir` resolves against it. */
   projectRoot?: string;
+  /** A `vgate resources` run: kinds that can count their work turn their counters on (KindContext.measure). */
+  measure?: boolean;
 }
 
 /** A dependency's migrations: run by `docker compose run` on its tool service, between readiness and the seed. */
@@ -119,6 +121,8 @@ export interface MultiPlanInput {
   labels?: Record<string, string>;
   /** Pass `-proxy-metrics` to Toxiproxy so `/metrics` exposes per-proxy byte counters. */
   proxyMetrics?: boolean;
+  /** A `vgate resources` run (KindContext.measure). */
+  measure?: boolean;
   dependencies: DependencyUnit[];
   buildApps: (ctx: {
     edgeApi: string;
@@ -295,6 +299,7 @@ export function planEnvironment(input: MultiPlanInput): MultiPlan {
       external: externalEndpoint,
       internal: internalEndpoint,
       envDir: input.envDir,
+      ...(input.measure ? { measure: true } : {}),
     };
     for (const [rel, contents] of Object.entries(kind.files?.(ctx) ?? {})) {
       if (rel.startsWith('/') || rel.split('/').includes('..'))
@@ -312,7 +317,7 @@ export function planEnvironment(input: MultiPlanInput): MultiPlan {
       image: dep.image ?? kind.defaultImage,
       ...(kind.platform ? { platform: kind.platform } : {}),
       ...(kind.environment ? { environment: kind.environment(ctx) } : {}),
-      ...(kind.command ? { command: kind.command(ctx) } : {}),
+      ...(kind.command && kind.command(ctx).length > 0 ? { command: kind.command(ctx) } : {}),
       ...(Object.keys(mounts).length > 0
         ? { volumes: Object.entries(mounts).map(([from, to]) => `${from}:${to}:ro`) }
         : {}),
@@ -483,6 +488,7 @@ export function plan(input: PlanInput): Plan {
     envDir: input.envDir,
     hostPort: input.hostPort,
     labels: input.labels,
+    measure: input.measure,
     dependencies,
     buildApps: ({ edgeApi, units }) => {
       const internal: Values = {};

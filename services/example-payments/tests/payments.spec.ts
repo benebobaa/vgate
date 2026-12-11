@@ -280,6 +280,14 @@ test.describe('GET /charges and GET /charges/{chargeId}', () => {
     expect(byCustomer.charges[0].id).toBe(charge.id);
   });
 
+  test('[LST-200-SEEDED] lists the twenty charges the seed holds for a customer', async ({ api }) => {
+    // load/seed.sql: ten customers, cust-load-0 to cust-load-9, twenty settled charges each.
+    const listed = (await api.as('orders').get('/charges', { query: { customer: 'cust-load-3' } })).expectSuccess();
+    expect(listed.charges).toHaveLength(20);
+    expect(new Set(listed.charges.map((c) => c.id)).size).toBe(20);
+    expect(listed.charges.every((c) => c.customer === 'cust-load-3' && c.status === 'succeeded')).toBe(true);
+  });
+
   test('[LST-400] returns 400 for an invalid reference or customer filter', async ({ api }) => {
     const emptyRef = await api.as('orders').get('/charges', { query: { reference: '' } });
     expect(emptyRef.expectError(400)).toMatchObject({ code: 'invalid_request' });

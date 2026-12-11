@@ -36,6 +36,11 @@ export interface KindContext {
   internal: Endpoint;
   /** The run's environment directory (absolute): files from `files` are written under `<envDir>/<name>/`. */
   envDir?: string;
+  /**
+   * Set for a `vgate resources` run only: a kind that can count the work it does (Postgres: pg_stat_statements) turns
+   * its counter on, which every other run leaves off (docs/resources.md).
+   */
+  measure?: boolean;
 }
 
 export type HealthCheck =

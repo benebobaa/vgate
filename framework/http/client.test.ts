@@ -303,7 +303,10 @@ describe('ApiClient with a dotted codeField', () => {
       const recorder = new CallRecorder(observed, 'orders');
       const api = new ApiClient(ctx, withEnvelope, contract, new Auth(env), recorder);
       (await api.as('reader').send('GET', '/orders/{id}', { params: { id: '9' } })).expectError(404, 'ORD404');
-      const { durationMs, ...line } = JSON.parse(readFileSync(observed, 'utf8')) as Record<string, unknown>;
+      const { durationMs, responseBytes, ...line } = JSON.parse(readFileSync(observed, 'utf8')) as Record<
+        string,
+        unknown
+      >;
       assert.deepEqual(line, {
         method: 'GET',
         path: '/orders/{id}',
@@ -314,6 +317,8 @@ describe('ApiClient with a dotted codeField', () => {
       });
       // How long the call took: the latency budgets of `vgate resources` read it.
       assert.ok(typeof durationMs === 'number' && durationMs >= 0);
+      // How large the answer was, in bytes as received: the size budgets of `vgate resources` read it.
+      assert.ok(typeof responseBytes === 'number' && responseBytes > 0);
     } finally {
       await ctx.dispose();
       rmSync(dir, { recursive: true, force: true });

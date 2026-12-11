@@ -126,6 +126,30 @@ describe('plan', () => {
     assert.equal(p.external.edge.api, 'http://127.0.0.1:41001');
   });
 
+  it('turns on the database statistics only for a resources run: preloaded library, extension, no other change', () => {
+    const services = (p: ReturnType<typeof plan>) =>
+      (p.compose as { services: Record<string, { command?: string[] }> }).services;
+    assert.equal(services(plan(input())).db.command, undefined, 'an ordinary run keeps the image default');
+    assert.equal(services(plan(input({ measure: true }))).payments.command?.length, 1, 'other kinds are untouched');
+    const measured = plan(input({ measure: true }));
+    assert.deepEqual(services(measured).db.command, [
+      'postgres',
+      '-c',
+      'shared_preload_libraries=pg_stat_statements',
+      '-c',
+      'pg_stat_statements.track=all',
+      '-c',
+      'pg_stat_statements.max=10000',
+    ]);
+    const db = measured.dependencies.find((d) => d.name === 'db')!;
+    const setup = db.kind.setup!(db.ctx).map((c) => c.at(-1));
+    assert.deepEqual(setup[1], 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements');
+    const plain = plan(input()).dependencies.find((d) => d.name === 'db')!;
+    assert.ok(
+      !plain.kind.setup!(plain.ctx).some((c) => c.includes('CREATE EXTENSION IF NOT EXISTS pg_stat_statements')),
+    );
+  });
+
   it('advertises Kafka at the host port the tests dial', () => {
     const p = plan(input());
     const env = (p.compose as { services: Record<string, { environment: Record<string, string> }> }).services.events

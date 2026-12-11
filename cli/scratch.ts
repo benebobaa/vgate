@@ -267,13 +267,16 @@ export async function startStack(
   service: string,
   env: string,
   live: boolean,
+  /** A `vgate resources` run: dependencies that can count their work turn their counters on. */
+  measure = false,
 ): Promise<Stack> {
   const svc = loadService(service, env, scratch.root);
   const reload = () => loadService(service, env, scratch.root);
   const healthOf = (s: ServiceConfig) => `${s.env.baseUrl}${s.env.healthPath ?? '/'}`;
   if (svc.environment) {
     const decl = svc.environment;
-    const up = () => envUp({ service, decl, reportsDir: scratch.reportsDir, live: false, projectRoot: scratch.root });
+    const up = () =>
+      envUp({ service, decl, reportsDir: scratch.reportsDir, live: false, projectRoot: scratch.root, measure });
     let state: EnvState = await up();
     const images = new Set<string>();
     const remember = async () => {
@@ -384,6 +387,8 @@ export async function runTests(
     grep?: string;
     /** Only these spec files (relative to the service's tests directory), every test in them. */
     files?: string[];
+    /** More environment variables for the test run (`vgate resources`: the work feed and one worker). */
+    env?: Record<string, string>;
   },
 ): Promise<TestRun> {
   const junit = join(scratch.reportsDir, 'junit', 'playwright-api.xml');
@@ -419,6 +424,7 @@ export async function runTests(
         TEST_ENV: env,
         PW_SUITE: 'api',
         RUN_ID: runId,
+        ...options.env,
       },
       timeoutMs: options.timeoutMs,
     },
