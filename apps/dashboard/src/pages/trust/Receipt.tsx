@@ -33,7 +33,7 @@ export function ReceiptSummary({ receipt }: { receipt: TrustReceipt }) {
 function Runs({ receipt, slug }: { receipt: TrustReceipt; slug: string }) {
   const { t, fmt } = useI18n();
   return (
-    <div className="table-wrap">
+    <div className="table-wrap" tabIndex={0}>
       <table className="table table--compact trust-table">
         <thead>
           <tr>
@@ -215,7 +215,7 @@ export function ReceiptBody({ receipt, slug }: { receipt: TrustReceipt; slug: st
           <p>
             {audit.anchor ? t.trust.anchorLine(fmt.dateTime(audit.anchor.anchoredAt), anchorWhere) : t.trust.noAnchor}
           </p>
-          <div className="table-wrap">
+          <div className="table-wrap" tabIndex={0}>
             <table className="table table--compact trust-table">
               <thead>
                 <tr>

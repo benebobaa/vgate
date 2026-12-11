@@ -69,7 +69,16 @@ export function bundleRuntime(sourceRoot: string): Record<string, string> {
     const path = join(sourceRoot, entry);
     if (!existsSync(path)) throw new Error(`runtime: ${entry} is missing in ${sourceRoot}`);
     const paths = lstatSync(path).isDirectory() ? walk(path, sourceRoot) : [entry];
-    for (const file of paths.sort()) files[file] = readFileSync(join(sourceRoot, file), 'utf8');
+    for (const file of paths.sort()) {
+      const bytes = readFileSync(join(sourceRoot, file));
+      const text = bytes.toString('utf8');
+      // The binary embeds text: a file that is not valid UTF-8 would come out changed (store it base64 instead).
+      if (!Buffer.from(text, 'utf8').equals(bytes))
+        throw new Error(
+          `runtime: ${file} is not UTF-8 text; the runtime carries text only (keep binary fixtures base64)`,
+        );
+      files[file] = text;
+    }
   }
   return files;
 }

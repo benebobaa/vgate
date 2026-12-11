@@ -32,6 +32,8 @@ const common = () => ({ server: server.url, token: AUDIT_TOKEN, env: {}, retry: 
 const anchor = (out: string, extra: Record<string, unknown> = {}) => auditAnchor({ ...common(), out, ...extra });
 const verify = (anchors: string, extra: Record<string, unknown> = {}) =>
   auditVerify({ ...common(), anchors, ...extra });
+/** A DER fixture, kept base64 (`<name>.b64`) because the release runtime carries its files as UTF-8 text. */
+const fixtureDer = (name: string) => Buffer.from(readFileSync(join(FIXTURES, `${name}.b64`), 'utf8'), 'base64');
 const read = (file: string) => JSON.parse(readFileSync(file, 'utf8'));
 const text = (r: Result) => `${r.summary}\n${(r.text ?? []).join('\n')}`;
 const anchorFile = (dir: string, seq: number) => join(dir, `audit-anchor-${String(seq).padStart(12, '0')}.json`);
@@ -287,7 +289,7 @@ describe('time stamps beside the anchors (RFC 3161)', () => {
   it('a rejected response next to an anchor fails verify with the authority’s reason', async () => {
     const out = tmp('anchors-');
     await anchor(out);
-    writeFileSync(`${anchorFile(out, 12)}.tsr`, readFileSync(join(FIXTURES, 'rejected.tsr')));
+    writeFileSync(`${anchorFile(out, 12)}.tsr`, fixtureDer('rejected.tsr'));
     const result = await verify(out);
     assert.equal(result.exitCode, EXIT.failed);
     assert.match(text(result), /its time stamp is not valid: .*rejection/);
@@ -296,7 +298,7 @@ describe('time stamps beside the anchors (RFC 3161)', () => {
   it('a time stamp issued for other data fails (the anchor was swapped after it was stamped)', async () => {
     const out = tmp('anchors-');
     await anchor(out);
-    writeFileSync(`${anchorFile(out, 12)}.tsr`, readFileSync(join(FIXTURES, 'good.tsr')));
+    writeFileSync(`${anchorFile(out, 12)}.tsr`, fixtureDer('good.tsr'));
     const result = await verify(out, { tsaCa: join(FIXTURES, 'ca.crt') });
     assert.equal(result.exitCode, EXIT.failed);
     assert.match(text(result), /issued for other data/);
@@ -445,9 +447,7 @@ describe('time stamps beside the anchors (RFC 3161)', () => {
       const replay = createServer((req, res) => {
         req.resume();
         req.on('end', () =>
-          res
-            .writeHead(200, { 'content-type': 'application/timestamp-reply' })
-            .end(readFileSync(join(FIXTURES, 'good.tsr'))),
+          res.writeHead(200, { 'content-type': 'application/timestamp-reply' }).end(fixtureDer('good.tsr')),
         );
       });
       await new Promise<void>((done) => replay.listen(0, '127.0.0.1', done));
