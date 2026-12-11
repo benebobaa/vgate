@@ -186,6 +186,57 @@ describe('untrusted words are never looked up on the prototype', () => {
   });
 });
 
+describe('resources profile', () => {
+  const profiled = (over: Record<string, unknown> = {}) => ({
+    schema: 'vgate.resources/1',
+    service: 'orders',
+    verdict: 'regressed',
+    findings: [
+      {
+        severity: 'approve',
+        signal: 'cpu',
+        kind: 'regression',
+        detail: 'CPU rose 40%',
+        explainedBy: ['+28% CPU share: OrderMapper.toDto (OrderMapper.java:41)'],
+      },
+    ],
+    profile: {
+      runtime: 'jvm',
+      status: 'compared',
+      cpu: {
+        top: [
+          {
+            fn: 'shop.OrderMapper.toDto',
+            file: 'OrderMapper.java',
+            line: 41,
+            significant: true,
+            self: { sharePct: 28 },
+          },
+          { fn: 'tiny', significant: false, self: { sharePct: 0.2 } },
+        ],
+      },
+      notes: ['profiles sample: a small difference is noise'],
+      files: ['resources/profile-diff.json', 'resources/flame-cpu.html'],
+    },
+    ...over,
+  });
+  it('shows the functions a finding is explained by, and the profile block, as text', () => {
+    const out = html(profiled());
+    expect(out).toContain('Where the profile points:');
+    expect(out).toContain('OrderMapper.toDto (OrderMapper.java:41)');
+    expect(out).toContain('Where it got more expensive (jvm profile)');
+    expect(out).toContain('+28% CPU share: shop.OrderMapper.toDto (OrderMapper.java:41)');
+    expect(out).not.toContain('tiny');
+    expect(out).toContain('resources/flame-cpu.html');
+    expect(out).not.toContain('[object Object]');
+  });
+  it('renders without a profile, and with a damaged one', () => {
+    expect(html(profiled({ profile: undefined }))).not.toContain('Where it got more expensive');
+    for (const bad of [null, 'x', 3, { cpu: 'x', notes: 4, files: {} }])
+      expect(html(profiled({ profile: bad }))).not.toContain('[object Object]');
+  });
+});
+
 describe('check findings and facts', () => {
   it('shows a finding that is not an object as an unreadable finding that counts as a breach', () => {
     for (const bad of [null, 'text', 3, [1]]) {

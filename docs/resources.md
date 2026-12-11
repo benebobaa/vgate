@@ -7,7 +7,7 @@ and a person reviewing a diff rarely does either. `vgate resources` measures it,
 from, and `vgate decide` holds the pull request to the result.
 
 ```bash
-vgate resources --service <name> --base <merge base> [--rounds 5] [--timeout 20m] [--json]
+vgate resources --service <name> --base <merge base> [--rounds 5] [--timeout 20m] [--profile] [--json]
 ```
 
 ## What it measures
@@ -149,6 +149,10 @@ budgets:
   sizing: # optional: where the service's Kubernetes requests and limits are (see Right-sizing)
     manifests: [deploy/k8s/orders.yaml] # a Deployment, StatefulSet or DaemonSet; or `values:` for a Helm values file
     container: orders # needed when the pod has more than one container
+  profile: # optional: explain regressions with CPU and allocation profiles (see Profiles); never judged
+    runtime: jvm # jvm, go, node or python
+    cpu: true # default true
+    alloc: true # default true (python: CPU only)
 ```
 
 The run judges by the **stricter** of the merge base's budgets and the change's: a pull request can tighten a budget
@@ -165,6 +169,130 @@ could not be checked this way is `unmeasured` and needs a person, never silently
 Latency is compared per operation (`METHOD /path/{template}`) over successful calls (status below 400), using each
 round's p95 and the median of those across rounds. An operation needs at least 3 calls on a side to be compared; one
 that only the change serves (a new endpoint) is held to the ceilings alone.
+
+## Profiles
+
+A finding says that a call got slower or the app got heavier; it does not say **where**. With `budgets.profile` in
+`service.yaml` (or `vgate resources --profile` on a service that declares it) the run takes a CPU profile and an
+allocation profile of each side under the same workload, and names the functions that got more expensive.
+
+**A profile explains and never decides.** It adds no finding that blocks or asks a person, changes no verdict and no
+finding's severity, and a capture that fails is a note in the report, never an error. The profile of the change's side
+is data about the change's own code: it is shown to a person and handed to an agent as data, never as an instruction.
+
+```yaml
+budgets:
+  profile:
+    runtime: jvm # jvm | go | node | python (required)
+    cpu: true # default true
+    alloc: true # default true; python has no allocation profile in this version
+    go: { pprofPort: 6060 } # go only, required: the port the app already serves net/http/pprof on, inside its container
+    python: { image: 'registry.example.com/team/py-spy@sha256:<64 hex>' } # python only, required: the profiler image
+```
+
+`budgets.profile` is not a budget: it is not part of what the guard calls a loosening, and the change's block is used
+when it has one, else the base's. `runtime: php` is refused with a sentence (see "php" below).
+
+### How a profile is captured
+
+Each side gets **its own extra round after the measured ones** (base, then head), with the base's tests as the
+workload, in an app started again with the capture switched on. The profiling round is never one of the measured
+rounds, so the profiler's overhead never enters latency, CPU or memory numbers. The team's code and image are not
+changed. A helper container (`busybox:1.36.1`, labelled like the run's other probes so a sweep removes it) joins the
+app's network namespace, and its PID namespace for jvm, node and python.
+
+| Runtime | The app container gets                                                                                                                                                           | What is read                                                                                                                                                                    |
+| ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| jvm     | `JAVA_TOOL_OPTIONS` with a Flight Recorder (`jdk.ExecutionSample` and `jdk.ObjectAllocationSample` only), and an output mount and a read-only input mount                        | the `.jfr` file, after the helper sent SIGTERM to the JVM, read by vgate's own JFR reader (the image need not have a `jfr` tool); only events inside the workload's time window |
+| go      | nothing                                                                                                                                                                          | pprof over HTTP from the declared port, from the helper: CPU in chunks while the workload runs, `allocs` before and after (the difference is what the round allocated)          |
+| node    | `NODE_OPTIONS` with `--cpu-prof` and a small `--require` hook that samples allocation (`HeapProfiler`, including collected objects), an output mount and a read-only input mount | the `.cpuprofile` and the allocation profile the processes write when the helper sends SIGTERM                                                                                  |
+| python  | nothing                                                                                                                                                                          | `py-spy record` in the helper (the declared image), attached to the app's python process, stopped with SIGINT after the workload                                                |
+
+Allocation for node is sampled by the hook rather than by `--heap-prof`, because `--heap-prof` reports only the objects
+still alive at exit, which hides exactly the short-lived garbage a regression produces.
+
+**Privileges.** The app container receives an environment variable (jvm, node) and two bind mounts, nothing else: an
+**input** directory, mounted read-only (`:ro`), with the Node hook or the JFR settings (files 0o444, the directory
+writable by vgate alone), so the pull request's code cannot replace what vgate loads into its own runtime; and an
+**output** directory it writes its profile to. The output directory is world-writable with the sticky bit (0o1777),
+because the app runs as whatever user its image names. The app is untrusted, so nothing in the output directory is
+trusted: vgate reads each file through one reader that refuses a symbolic link or anything that is not a regular file,
+a hard-linked file, a file that resolves outside the directory, and a file above the size limit (256 MiB for a JFR
+recording, 64 MiB for a V8 or py-spy file; at most 64 files per kind), opens with `O_NOFOLLOW`, and turns every refusal
+into a note that never holds the file's content or its link target. The python helper's output directory follows the same rules. The helper joins the app's namespaces and has no capability, except for python: py-spy
+attaches with `ptrace`, so **only the python helper is started with `SYS_PTRACE`**. (The run's existing sidecar probe,
+which reads the app's processes, is a separate container that already has it.) Nothing is installed in the app and no
+network is opened: the sealed environment stays sealed, which is why the python image must already contain py-spy and
+is pinned by digest, and why a JVM, Node or Go app needs nothing downloaded.
+
+### What comes out
+
+Everything is written under `<reports>/resources/`:
+
+| File                                         | Holds                                                                                                                                            |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `profile-diff.json` (`vgate.profile-diff/1`) | for CPU and for allocation: both sides' totals, the per-call cost, and **every** function's change; the top increases and decreases listed first |
+| `flame-cpu.html`, `flame-alloc.html`         | a differential flame graph: red where the change spends more, blue where it spends less; one self-contained file                                 |
+| `profile-{base,head}-{cpu,alloc}.pb.gz`      | each side's profile as pprof (`profile.proto`, gzipped): read it with `go tool pprof`, `pprof`, or speedscope's importer                         |
+
+`resources.json` carries the same as `profile`: the status (`compared`, `partial`, `not-captured`), the calls each
+round made, the **top 20 per kind** and the file names, plus the notes. `vgate push` uploads the folder. The
+dashboard lists the top functions under the finding they explain; it shows the flame graphs as **downloads**, never
+inline, because an uploaded HTML or SVG file is never served as a page.
+
+- **Per call.** Both sides are compared per test call (the HTTP calls vgate's client recorded in that round), so a
+  side that happened to run more calls is not blamed. When a side recorded no call, the raw values are compared and a
+  note says so.
+- **The share.** An entry's `sharePct` is its change as a percentage of the base's whole per-call cost, so "+28% CPU
+  share: `OrderMapper.toDto`" reads as "this function alone adds a little over a quarter to what a call cost". An
+  entry is **significant** when that share is at least 1% and, for CPU, the change's side has at least 3 samples of it.
+  Smaller differences are in the file and never described as a cause.
+- **Order.** By the function's own (self) increase, then its total increase, then its name, so equal increases always
+  come out in the same order.
+- **`explainedBy`.** A latency, CPU or memory-peak **regression or ceiling** finding gets `explainedBy`: up to three
+  lines naming the functions the profile blames (CPU profile for latency and CPU, allocation profile for memory). The
+  finding's severity, numbers and detail are untouched. Leaks, handle counts and work counters are not explained by
+  a profile and carry nothing.
+- **Names, never contents.** A profile holds function names, files and lines, and what the runtime puts beside them.
+  vgate reads only those: JFR thread names, py-spy's thread and process pseudo-frames (which carry command lines),
+  pprof labels and mapping paths are dropped, control characters are removed, names are cut at 300 characters, and any
+  value of the service's environment that looks like a secret (a variable or dependency option named like a password,
+  secret, token or key) is masked in every name of every file.
+
+### What the profiles do not tell
+
+- They are samples: JFR samples about every 10 ms, py-spy 100 times a second, Go's profiler 100 times a second, V8 about
+  every millisecond; a function that ran for a few milliseconds per round may not appear. The notes say how many
+  samples a capture holds.
+- One extra round is a small workload. Read a profile as "where the time went in these tests", not as a benchmark.
+- A JVM stack deeper than 128 frames loses its root frames (the notes count them). Inlined frames are reported as the
+  runtime reports them.
+- The base's profile is taken after the measured rounds, in a freshly started app, so a one-time warm-up cost can
+  appear in either side's profile; both sides are treated alike.
+- The profile is of the whole workload, not of one operation: `explainedBy` on a latency finding names what got more
+  expensive across all the tests' calls, which need not be the operation the finding is about.
+- A sampler charges cost to the function it caught running. The ranking by a function's own (self) cost can therefore
+  name a library method the changed function calls (a JVM inlines small callees, so `Integer.formatUnsignedInt`
+  rather than your `toDto`); the diff's inclusive (total) ranking, `topTotals` in `profile-diff.json`, and the flame
+  graph show the function that calls it.
+- When the app has to be stopped to write its profile (jvm, node), it must exit on SIGTERM. An app started through a
+  script that does not pass the signal on writes nothing, and the note says so.
+
+### Handing the diff to an agent
+
+The profile diff is an input to a verify-pr job: `VerifyPrInput.profileDiff` carries the text of
+`profile-diff.json` (at most 64 KiB, server-validated), the runner writes it to `.vgate-input/profile-diff.json` in the
+agent's working tree (never taken back as the agent's change) and adds the top increases to the prompt as untrusted
+data. See [agents.md](agents.md). The server does not attach a diff to a job by itself.
+
+### php
+
+Not implemented; a design note. PHP has no sampler that works from outside the process without a change in the app:
+the useful ones, **excimer** and **SPX**, are PHP extensions that must be installed and enabled in the app's image.
+vgate does not change the team's image, so a php service would declare a profiler build of its own image (an
+`environment.app.build` argument or a second target) that loads one of them and writes its output to a mounted
+directory, and vgate would read excimer's collapsed stacks the same way as py-spy's raw format. Until a service ships
+such an image, `runtime: php` is refused with a sentence that says so, rather than silently producing nothing.
 
 ## Right-sizing (advisory)
 
@@ -249,6 +377,7 @@ Of two reports for one service the worse wins, as for every other kind of eviden
   escape becomes an incident and a test ([learning-loop.md](learning-loop.md)).
 - Throughput under concurrency is not measured: the rounds run the suite as it is written. A dedicated load test
   remains `vgate perf` (k6), outside the gate.
+- Profiles are samples of the test workload, not a benchmark and not a verdict (see Profiles). php is not profiled.
 - Web frontends (`ui:` services) are held to their web-vitals budgets ([frontend.md](frontend.md)); the browser's JS
   heap is not yet measured.
 - CPU time on a shared runner varies; that is why only a relative regression is judged for it, and it never blocks.

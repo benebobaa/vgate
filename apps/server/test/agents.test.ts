@@ -138,6 +138,24 @@ describe('agent runners', () => {
     assertStatus(await w.admin.get('/projects/shop/jobs?state=done'), 400);
   });
 
+  test('a verify-pr job may carry the profile diff of the failed resources run: kept as given, capped at 64 KiB', async () => {
+    const diff = JSON.stringify({ schema: 'vgate.profile-diff/1', cpu: { topIncreases: [] } });
+    const pr = newPr();
+    const made = await w.admin.post('/projects/shop/jobs', {
+      kind: 'verify-pr',
+      input: { pullRequest: pr.number, headSha: pr.headSha, profileDiff: diff },
+    });
+    assertStatus(made, 201);
+    assert.equal(made.body.input.profileDiff, diff);
+    const big = newPr();
+    const refused = await w.admin.post('/projects/shop/jobs', {
+      kind: 'verify-pr',
+      input: { pullRequest: big.number, headSha: big.headSha, profileDiff: 'x'.repeat(64 * 1024 + 1) },
+    });
+    assertStatus(refused, 400);
+    assert.match(refused.body.details.join(' '), /profileDiff/);
+  });
+
   test('runner requests are refused from headers alone: unknown, revoked, unsigned, stale, altered', async () => {
     const stranger = { keyId: 'ed25519:' + '0'.repeat(32), privateKey: runner.privateKey };
     const unknown = await runnerRequest(w, stranger, '/runners/jobs/claim', CLAIM, {

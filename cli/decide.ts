@@ -601,7 +601,7 @@ export function judgeResources(
     capReasons(
       service,
       RESOURCES_FILE,
-      findings.filter((f) => f.severity === severity).map((f) => `${service}: ${String(f.detail)}`),
+      findings.filter((f) => f.severity === severity).map((f) => `${service}: ${findingText(f)}`),
     );
   const state = resourcesVerdict({ verdict: report.verdict, findings });
   if (state === 'breach') {
@@ -1464,7 +1464,20 @@ const SIGNAL_WORDS: Record<ResourceFinding['signal'], string> = {
   calls: 'calls to a dependency',
   bytes: 'response size',
   sizing: 'cluster sizing',
+  profile: 'profiling',
 };
+
+/**
+ * What a finding says, with the functions the profile diff blames after it (`explainedBy`, docs/resources.md): the
+ * reviewer sees the cause next to the finding. The list is untrusted JSON: at most 3 strings, each cut short.
+ */
+export function findingText(f: Pick<ResourceFinding, 'detail' | 'explainedBy'>): string {
+  const lines = (Array.isArray(f.explainedBy) ? f.explainedBy : [])
+    .filter((l): l is string => typeof l === 'string' && l !== '')
+    .slice(0, 3)
+    .map((l) => (l.length > 160 ? `${l.slice(0, 160)}…` : l));
+  return lines.length > 0 ? `${String(f.detail)} Where the profile points: ${lines.join('; ')}.` : String(f.detail);
+}
 
 /** A measured number for a table cell: '-' when unmeasured, at most two decimals. */
 function measured(value: number | null | undefined): string {
@@ -1501,7 +1514,7 @@ function renderResources(checks: ResourcesCheck[]): string[] {
       const words = Object.hasOwn(SIGNAL_WORDS, f.signal) ? SIGNAL_WORDS[f.signal] : mdText(f.signal);
       const signal = f.operation ? `${words} (${mdText(f.operation)})` : words;
       lines.push(
-        `| ${severityWord(f.severity)} | ${signal} | ${mdText(clip(String(f.detail)))} | ${measured(f.base)} | ${measured(f.head)} | ${measured(f.limit)} |`,
+        `| ${severityWord(f.severity)} | ${signal} | ${mdText(clip(findingText(f)))} | ${measured(f.base)} | ${measured(f.head)} | ${measured(f.limit)} |`,
       );
     }
     if (shown.length > 15) lines.push('', `… and ${shown.length - 15} more (see resources.json)`);

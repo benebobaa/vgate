@@ -23,6 +23,7 @@
  * The command: cli/resources.ts. The decision: cli/decide.ts (judgeResources).
  */
 import type { TreeState } from '../../cli/commit.ts';
+import type { DiffEntry } from '../profile/diff.ts';
 
 export const RESOURCES_SCHEMA = 'vgate.resources/1';
 export const RESOURCES_FILE = 'resources.json';
@@ -116,6 +117,25 @@ export interface SizingSettings {
   };
 }
 
+export type ProfileRuntime = 'jvm' | 'go' | 'node' | 'python';
+export const PROFILE_RUNTIMES: readonly ProfileRuntime[] = ['jvm', 'go', 'node', 'python'];
+
+/**
+ * `budgets.profile`: capture CPU and allocation profiles of base and head in one extra round each and name the
+ * functions that got more expensive (docs/resources.md, "Profiles"). Not a budget: profiles explain, never decide.
+ */
+export interface ProfileSettings {
+  runtime: ProfileRuntime;
+  /** Default true. */
+  cpu: boolean;
+  /** Default true; python has no allocation profile in v1 (false there). */
+  alloc: boolean;
+  /** go only: the port the app already serves net/http/pprof on, inside its container. */
+  go?: { pprofPort: number };
+  /** python only: the profiler image (py-spy installed), pinned by digest. */
+  python?: { image: string };
+}
+
 export interface WorkloadSettings {
   /** Playwright --grep for the tests that drive the run (e.g. '@perf'). Default: the service's whole API suite. */
   grep?: string;
@@ -134,6 +154,8 @@ export interface Budgets {
   bytes: BytesBudget;
   /** Advisory right-sizing: the change's block when it has one, else the base's. Never judged as a budget. */
   sizing?: SizingSettings;
+  /** Profiling: the change's block when it has one, else the base's. Never judged as a budget. */
+  profile?: ProfileSettings;
 }
 
 export const DEFAULT_BUDGETS: Budgets = {
@@ -252,7 +274,18 @@ export interface SideRun {
 // ---------------------------------------------------------------------------------------------------------------
 
 export type Signal =
-  'fds' | 'tcp' | 'threads' | 'memory' | 'latency' | 'cpu' | 'workload' | 'queries' | 'calls' | 'bytes' | 'sizing';
+  | 'fds'
+  | 'tcp'
+  | 'threads'
+  | 'memory'
+  | 'latency'
+  | 'cpu'
+  | 'workload'
+  | 'queries'
+  | 'calls'
+  | 'bytes'
+  | 'sizing'
+  | 'profile';
 
 /**
  * block: a breach the change must fix (a leak, an absolute ceiling) - the decision is `blocked`.
@@ -277,6 +310,37 @@ export interface ResourceFinding {
   base?: number | null;
   head?: number | null;
   limit?: number | null;
+  /**
+   * The functions the profile diff blames, one line each (`+28% CPU share: OrderMapper.toDto (OrderMapper.java:41)`):
+   * on a latency, CPU or memory-peak regression or ceiling when profiles were captured. Never changes the finding.
+   */
+  explainedBy?: string[];
+}
+
+/** What the profiles of one kind found (docs/resources.md, "Profiles"): the most expensive increases, per call. */
+export interface ProfileKindFacts {
+  unit: 'samples' | 'bytes';
+  baseTotal: number;
+  headTotal: number;
+  /** Per test call (or raw, when `normalised` is false). */
+  perCall: { base: number; head: number };
+  normalised: boolean;
+  /** At most 20, the largest self increase first; the whole diff is in `files.diff`. */
+  top: DiffEntry[];
+}
+
+export interface ProfileFacts {
+  runtime: ProfileRuntime;
+  /** compared: both sides captured; partial: some kind or side is missing; not-captured: nothing to compare. */
+  status: 'compared' | 'partial' | 'not-captured';
+  /** Test calls of each side's profiling round. */
+  calls: { base: number; head: number };
+  cpu?: ProfileKindFacts;
+  alloc?: ProfileKindFacts;
+  /** Why something is missing, and what to read the profiles with (limits that apply to this capture). */
+  notes: string[];
+  /** Paths below the reports directory: the diff, the flame graphs, the pprof files of each side. */
+  files: string[];
 }
 
 /**
@@ -308,6 +372,8 @@ export interface ResourcesReport {
   findings: ResourceFinding[];
   /** Why the verdict is what it is, in sentences (the first is the headline). */
   reasons: string[];
+  /** The profile diff, when profiling was asked for (`budgets.profile`, `--profile`). Explains; never decides. */
+  profile?: ProfileFacts;
 }
 
 /**

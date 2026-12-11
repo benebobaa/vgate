@@ -19,11 +19,18 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
-import { basename, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { stringify } from 'yaml';
 import { kindOf } from './catalog/index.ts';
 import { appPortKeys, type EnvironmentDecl } from './declare.ts';
-import { plan, writeKindFiles, type Plan, type PlannedDependency, type PlannedMigration } from './generate.ts';
+import {
+  plan,
+  writeKindFiles,
+  type AppExtra,
+  type Plan,
+  type PlannedDependency,
+  type PlannedMigration,
+} from './generate.ts';
 import { withoutJudgeSecrets } from '../../packages/verification/secrets.ts';
 import type { Values } from './placeholders.ts';
 import {
@@ -74,6 +81,14 @@ export interface EnvOptions {
   projectRoot?: string;
   /** A `vgate resources` run: dependencies that can count their work turn their counters on. */
   measure?: boolean;
+  /** A profiling round: what is added to the app's container, and nothing else (framework/profile/capture.ts). */
+  appExtra?: AppExtra;
+  /**
+   * The name of the directory under <reports>/env that holds this environment's files (default: the service's name).
+   * An environment started again at the path of one just removed is started by Docker (seen on OrbStack) without its
+   * bind-mounted files, so a second start of the same service in one run takes a name of its own.
+   */
+  dirName?: string;
 }
 
 export const statePath = (reportsDir: string, service: string) => join(reportsDir, 'env', `${service}.json`);
@@ -187,7 +202,9 @@ export async function envUp(options: EnvOptions): Promise<EnvState> {
   // environment is never adopted, always started by this run.
   await envDown(options.reportsDir, options.service);
 
-  const dir = envDir(options.reportsDir, options.service);
+  const dir = options.dirName
+    ? join(options.reportsDir, 'env', options.dirName)
+    : envDir(options.reportsDir, options.service);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   // The log capture of an earlier environment never stands in for this one's (docs/logs.md).
@@ -219,6 +236,7 @@ export async function envUp(options: EnvOptions): Promise<EnvState> {
       labels,
       projectRoot: options.projectRoot ?? resolve(options.reportsDir, '..'),
       measure: options.measure,
+      appExtra: options.appExtra,
     });
     const composeFile = join(dir, 'compose.yaml');
     writeFileSync(composeFile, stringify(planned.compose));
@@ -476,6 +494,9 @@ export async function envDown(reportsDir: string, service: string, live = false)
   if (state.appImage) await removeSupersededImages(state.appImage);
   rmSync(statePath(reportsDir, service), { force: true });
   rmSync(envDir(reportsDir, service), { recursive: true, force: true });
+  // An environment started with a `dirName` keeps its files in a directory of its own, next to the default one.
+  const own = dirname(state.composeFile);
+  if (dirname(own) === join(reportsDir, 'env')) rmSync(own, { recursive: true, force: true });
   return true;
 }
 

@@ -37,6 +37,9 @@ import { kindOf } from '../framework/env/catalog/index.ts';
 import { readState, runLabels } from '../framework/env/lifecycle.ts';
 import { readProject, type ProjectConfig } from '../framework/project.ts';
 import { mainProjectArgs } from '../framework/ui/projects.ts';
+import { appExtraFor, captureProfiles, prepareProfileDir, realDocker } from '../framework/profile/capture.ts';
+import { describeEntry } from '../framework/profile/diff.ts';
+import { buildProfileReport, explainFindings, type SideCapture } from '../framework/profile/report.ts';
 import { analyze, analyzeExtra } from '../framework/resources/analyze.ts';
 import { readSizing, sizingFindings, workloadUse } from '../framework/resources/sizing.ts';
 import {
@@ -56,6 +59,7 @@ import {
   RESOURCES_SCHEMA,
   type Budgets,
   type ProcessSample,
+  type ProfileFacts,
   type ResourceFinding,
   type ResourcesReport,
   type ResourcesVerdict,
@@ -106,6 +110,11 @@ export interface ResourcesOptions {
    * time on example-payments, measured: more than the ~20 % the default may add).
    */
   attribution?: 'test' | 'round';
+  /**
+   * Capture CPU and allocation profiles of base and head in one extra round each and name what got more expensive
+   * (`--profile`). Needs `budgets.profile` in service.yaml; a service that declares it is profiled without the flag.
+   */
+  profile?: boolean;
   live: boolean;
 }
 
@@ -344,6 +353,46 @@ export function sizesFrom(texts: string[]): Record<string, number[]> {
   return out;
 }
 
+/** The first line of an error (what went wrong) and its last (what the logs ended with), for a note. Pure. */
+export function firstAndLast(message: string): string {
+  const lines = message.split('\n').filter((l) => l.trim() !== '');
+  if (lines.length <= 2) return lines.join(' | ');
+  return `${lines[0]} | ... | ${lines[lines.length - 1]}`;
+}
+
+/** How many calls through vgate's HTTP client the observed-feed text holds, successful or not: a profile's divisor. Pure. */
+export function callsIn(texts: string[]): number {
+  let n = 0;
+  for (const text of texts)
+    for (const line of text.split('\n')) {
+      if (line.trim() === '') continue;
+      try {
+        const call = JSON.parse(line) as { method?: unknown; path?: unknown };
+        if (typeof call.method === 'string' && typeof call.path === 'string') n++;
+      } catch {
+        /* not a call */
+      }
+    }
+  return n;
+}
+
+/** The secret values of a service's environment (app variables and dependency options named like a secret). Pure. */
+export function secretsOfEnvironment(
+  decl: { app: { env: Record<string, unknown> }; dependencies: object } | undefined,
+): string[] {
+  if (!decl) return [];
+  const found = new Set<string>();
+  const visit = (value: unknown, name: string, depth: number) => {
+    if (typeof value === 'string') {
+      if (/PASSWORD|SECRET|TOKEN|KEY/i.test(name) && value.length >= 4 && !/^[{$]/.test(value)) found.add(value);
+    } else if (value !== null && typeof value === 'object' && depth < 5)
+      for (const [k, v] of Object.entries(value)) visit(v, k, depth + 1);
+  };
+  visit(decl.app.env, '', 0);
+  visit(decl.dependencies, '', 0);
+  return [...found].sort((a, b) => b.length - a.length);
+}
+
 /** The observed-call feed of one test run (its RUN_ID), as text per worker file. */
 function observedOf(reportsDir: string, runId: string | undefined): string[] {
   const dir = join(reportsDir, 'observed');
@@ -536,10 +585,36 @@ function sideLines(report: ResourcesReport): string[] {
   });
 }
 
+/** A finding's sentence, with the functions the profile blames after it when there are any. */
+const withCause = (f: Pick<ResourceFinding, 'detail' | 'explainedBy'>): string =>
+  f.explainedBy && f.explainedBy.length > 0
+    ? `${f.detail} Where the profile points: ${f.explainedBy.join('; ')}.`
+    : f.detail;
+
+/** The profile's lines for a person: what got more expensive per kind (the top `limit`), the files and the notes. Pure. */
+export function profileLines(report: Pick<ResourcesReport, 'profile'>, limit = 5): string[] {
+  const p = report.profile;
+  if (!p) return [];
+  const out: string[] = [];
+  for (const kind of ['cpu', 'alloc'] as const) {
+    const facts = p[kind];
+    if (!facts) continue;
+    const top = facts.top.filter((e) => e.significant).slice(0, limit);
+    out.push(
+      top.length > 0
+        ? `${kind === 'cpu' ? 'CPU' : 'allocation'}, more expensive than the base:`
+        : `${kind === 'cpu' ? 'CPU' : 'allocation'}: no function stands out as more expensive`,
+      ...top.map((e) => `  ${describeEntry(e, kind, p.runtime)}`),
+    );
+  }
+  if (p.files.length > 0) out.push(`files: ${p.files.join(', ')}`);
+  return out;
+}
+
 export function renderMarkdown(report: ResourcesReport): string {
   const rows = report.findings.map(
     (f) =>
-      `| ${f.severity} | ${f.signal}${f.operation ? ` ${f.operation}` : ''} | ${f.kind} | ${n(f.base)} | ${n(f.head)} | ${n(f.limit)} | ${f.detail.replace(/\|/g, '\\|')} |`,
+      `| ${f.severity} | ${f.signal}${f.operation ? ` ${f.operation}` : ''} | ${f.kind} | ${n(f.base)} | ${n(f.head)} | ${n(f.limit)} | ${withCause(f).replace(/\|/g, '\\|')} |`,
   );
   return [
     `# Resources: ${report.service}`,
@@ -560,6 +635,15 @@ export function renderMarkdown(report: ResourcesReport): string {
       : []),
     ...sideLines(report).map((l) => `- ${l}`),
     '',
+    ...(report.profile
+      ? [
+          `## Profile (${report.profile.runtime}, ${report.profile.status})`,
+          '',
+          ...profileLines(report).map((l) => (l.startsWith('  ') ? `  - ${l.trim()}` : `- ${l}`)),
+          ...report.profile.notes.map((note) => `- note: ${note}`),
+          '',
+        ]
+      : []),
   ].join('\n');
 }
 
@@ -581,9 +665,10 @@ export function toResult(report: ResourcesReport, file: string, base = report.me
     text: [
       ...report.findings.map(
         (f) =>
-          `${f.severity.padEnd(7)} ${f.signal.padEnd(8)} ${f.operation && !f.detail.includes(f.operation) ? `${f.operation}: ` : ''}${f.detail}`,
+          `${f.severity.padEnd(7)} ${f.signal.padEnd(8)} ${f.operation && !f.detail.includes(f.operation) ? `${f.operation}: ` : ''}${withCause(f)}`,
       ),
       ...(report.verdict === 'not-applicable' ? [] : sideLines(report)),
+      ...profileLines(report, 3).map((l) => `profile ${l}`),
       `Report: ${file}`,
     ],
   };
@@ -851,6 +936,10 @@ export async function resources(project: ProjectConfig, runtime: Runtime, option
       workload: { ...budgets.workload, rounds: Math.max(budgets.workload.rounds, options.rounds) },
     };
 
+  if (options.profile && !budgets.profile)
+    throw new UsageError(
+      `--profile needs budgets.profile in ${yamlRel}: the app's runtime (jvm, go, node or python), e.g. budgets: { profile: { runtime: jvm } } (docs/resources.md, Profiles)`,
+    );
   const how: ResourcesReport['how'] = svc.environment ? 'declared' : 'script';
   const report: ResourcesReport = {
     schema: RESOURCES_SCHEMA,
@@ -1130,19 +1219,154 @@ export async function resources(project: ProjectConfig, runtime: Runtime, option
           workloadUse(head && measuredRounds(head) > 0 ? head : extra),
         )
       : [];
+    // A profile that was asked for and not captured is a note, never an error: profiles explain, they never decide.
+    const profileWhy = !budgets.profile
+      ? []
+      : profileFacts
+        ? profileFacts.notes
+        : profileNotes.length > 0
+          ? profileNotes
+          : [profileSkipped ?? 'profiles were not captured: the comparison did not finish'];
+    const profileNoteFindings: ResourceFinding[] = profileWhy.map((detail) => ({
+      signal: 'profile' as const,
+      kind: 'context' as const,
+      severity: 'note' as const,
+      detail,
+    }));
     const measured: Measured = {
       base: sideRun('base'),
       head,
       extra,
       stopped,
-      findings: [...own, ...probeFindings, ...attributionNote, ...sizing],
+      findings: [...own, ...probeFindings, ...attributionNote, ...sizing, ...profileNoteFindings],
     };
     report.sides = { base: measured.base, head: measured.head, extra: measured.extra ?? null };
     const judged = judgeRun(measured, budgets);
     report.verdict = judged.verdict;
-    report.findings = judged.findings;
+    report.findings = profileFacts
+      ? explainFindings(judged.findings, profileDiffs, profileFacts.runtime)
+      : judged.findings;
     report.reasons = judged.reasons;
+    if (budgets.profile)
+      report.profile = profileFacts ?? {
+        runtime: budgets.profile.runtime,
+        status: 'not-captured',
+        calls: { base: 0, head: 0 },
+        notes: profileWhy,
+        files: [],
+      };
     return write();
+  };
+
+  // Profiles: one extra round per side after the measured ones (never part of the numbers judged). Everything that goes
+  // wrong here is a note: profiles explain, they never decide.
+  const profileNotes: string[] = [];
+  const profileSides: Partial<Record<Side, SideCapture>> = {};
+  let profileFacts: ProfileFacts | undefined;
+  /** Why no profiling round was tried at all (a new service, a base that did not start). */
+  let profileSkipped: string | undefined;
+  let profileDiffs: ReturnType<typeof buildProfileReport>['diffs'] = {};
+  const profileRound = async (side: Side, settings: NonNullable<Budgets['profile']>): Promise<void> => {
+    const state = sides[side];
+    if (!state) return;
+    const hostDir = join(state.project.reportsDir, 'profile', side);
+    prepareProfileDir(settings, hostDir);
+    try {
+      // The environment's files go in a directory name of their own: one started again at the path of the measured
+      // rounds' (just removed) is started by Docker without its bind-mounted files (see EnvOptions.dirName).
+      state.stack = await startStack(
+        state.project,
+        runtime,
+        service,
+        options.env,
+        false,
+        true,
+        appExtraFor(settings, hostDir),
+        `${service}-profile-${side}`,
+      );
+    } catch (error) {
+      profileNotes.push(
+        `the ${side}'s app did not start for its profiling round: ${firstAndLast((error as Error).message)}`,
+      );
+      return;
+    }
+    const envState = readState(state.project.reportsDir, service);
+    if (!envState) {
+      profileNotes.push(`the ${side}'s environment state was not found for its profiling round`);
+      return;
+    }
+    progress(`resources ${side} profiling round (${settings.runtime})`);
+    const captured = await captureProfiles(
+      realDocker,
+      settings,
+      {
+        project: envState.project,
+        composeFile: envState.composeFile,
+        // Swept with the side's other probes (stopSide, sweepResources) should the run end before the helper is removed.
+        labels: runLabels(state.project.reportsDir, service),
+        name: service,
+        hostDir,
+      },
+      () =>
+        runTests(state.project, runtime, service, options.env, {
+          stopAtFirstFailure: false,
+          timeoutMs: Math.max(1000, deadline - Date.now()),
+          grep: budgets.workload.grep,
+        }),
+    );
+    const tests = captured.result;
+    profileNotes.push(...captured.notes.map((n) => `${side}: ${n}`));
+    if (tests.timedOut) {
+      profileNotes.push(`${side}: the profiling round reached the time limit: its profile was not used`);
+      return;
+    }
+    if (!tests.summary || tests.error) {
+      profileNotes.push(
+        `${side}: the tests of the profiling round did not run, so its profile was not used: ${firstAndLast(tail(tests.out, 4))}`,
+      );
+      return;
+    }
+    const calls = callsIn(observedOf(state.project.reportsDir, tests.runId));
+    profileSides[side] = {
+      ...(captured.cpu ? { cpu: captured.cpu } : {}),
+      ...(captured.alloc ? { alloc: captured.alloc } : {}),
+      calls,
+    };
+    progress(
+      `resources ${side} profiling round: ${tests.summary?.total ?? 0} tests, ${calls} calls${captured.cpu ? `, ${captured.cpu.samples.length} CPU stacks` : ''}${captured.alloc ? `, ${captured.alloc.samples.length} allocation stacks` : ''}`,
+    );
+  };
+  const profilePhase = async () => {
+    const settings = budgets.profile;
+    if (!settings) return;
+    const gone = (why: string) => profileNotes.push(`profiles were not captured: ${why}`);
+    if (!svc.environment)
+      return gone('the service has no declared environment (profiling starts the app in a sealed one)');
+    for (const side of ['base', 'head'] as const) {
+      if (interrupted) return;
+      if (Date.now() >= deadline) return gone('the run reached its time limit before the profiling rounds');
+      try {
+        await profileRound(side, settings);
+      } catch (error) {
+        profileNotes.push(`${side}: the profiling round failed: ${tail((error as Error).message, 2)}`);
+      } finally {
+        await stopSide(sides[side]);
+      }
+    }
+    const built = buildProfileReport({
+      settings,
+      base: profileSides.base,
+      head: profileSides.head,
+      notes: profileNotes.splice(0),
+      secrets: secretsOfEnvironment(svc.environment),
+    });
+    profileFacts = built.facts;
+    profileDiffs = built.diffs;
+    for (const file of built.files) {
+      const at = join(project.reportsDir, file.path);
+      mkdirSync(dirname(at), { recursive: true });
+      writeFileSync(at, file.content);
+    }
   };
 
   const interleaved = svc.environment !== undefined;
@@ -1213,6 +1437,7 @@ export async function resources(project: ProjectConfig, runtime: Runtime, option
         severity: 'approve',
         detail: `${service} is new: there is nothing at the merge base to compare against, so only its own tests were measured`,
       });
+      profileSkipped = `profiles were not captured: ${service} is new, so there is no base to compare a profile with`;
     } else {
       // The head tree's services directory becomes trunk's, but for this service's app code; its service.yaml is the
       // base's with the change's environment (the change's code may need it).
@@ -1285,7 +1510,11 @@ export async function resources(project: ProjectConfig, runtime: Runtime, option
       }
       await stopSide(sides.head);
       await stopSide(sides.base);
-      if (baseDown) own.push({ signal: 'workload', kind: 'inconclusive', severity: 'approve', detail: baseDown });
+      if (baseDown) {
+        own.push({ signal: 'workload', kind: 'inconclusive', severity: 'approve', detail: baseDown });
+        profileSkipped =
+          "profiles were not captured: the merge base's app did not start, so there is nothing to compare with";
+      } else if (budgets.profile && !interrupted) await profilePhase();
     }
     if (interrupted) return finish();
 
