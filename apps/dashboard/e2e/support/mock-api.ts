@@ -38,6 +38,7 @@ import type {
   Stage,
   StageLadder,
   User,
+  TrustReceipt,
 } from '../../src/api/types.ts';
 import {
   AGENT_POLICY,
@@ -643,6 +644,47 @@ export class MockApi {
           nextCursor: offset + limit < items.length ? String(offset + limit) : null,
         });
       }
+      const rcpt = /^\/changes\/([^/]+)\/receipt$/.exec(rest);
+      if (rcpt && method === 'GET') {
+        const id = decodeURIComponent(rcpt[1] ?? '');
+        const change = this.changes().find((c) => c.id === id);
+        if (!change) return error(404, 'not_found', 'No such change.');
+        // A small receipt: no signed runs and nothing anchored, so the summary shows the plain "not yet" sentences.
+        const receipt: TrustReceipt = {
+          schema: 'vgate.trust-receipt/1',
+          generatedAt: new Date().toISOString(),
+          project: { slug: 'toko-kopi', name: 'Toko Kopi' },
+          change: { id, title: change.title, headSha: null },
+          author: {
+            kind: 'unknown',
+            family: null,
+            harness: null,
+            model: null,
+            sessionId: null,
+            source: 'none',
+            attested: false,
+            runId: null,
+          },
+          runs: [],
+          guard: { total: 0, approved: 0, approvers: [], findings: [] },
+          approvals: [],
+          overrides: [],
+          releases: [],
+          criteria: [],
+          mutation: [],
+          agentNotes: [],
+          audit: { visible: true, entries: [], anchoredEntries: 0, anchor: null, firstAnchor: null },
+          summary: {
+            author: { kind: 'unknown', family: null, model: null, attested: false },
+            runners: [],
+            signatures: { verified: 0, total: 0 },
+            guardFindings: { total: 0, approved: 0, approvers: [] },
+            overrides: 0,
+            anchoredAt: null,
+          },
+        } as unknown as TrustReceipt;
+        return json(200, receipt);
+      }
       const cm = /^\/changes\/([^/]+)$/.exec(rest);
       if (cm && method === 'GET') {
         const id = decodeURIComponent(cm[1] ?? '');
@@ -986,6 +1028,7 @@ export class MockApi {
           const token: ReadToken = {
             id: randomUUID(),
             name: b.name,
+            role: b.role === 'auditor' ? 'auditor' : 'stakeholder',
             createdBy: me.name,
             createdAt: new Date().toISOString(),
             expiresAt: new Date(Date.now() + days * 24 * 3_600_000).toISOString(),

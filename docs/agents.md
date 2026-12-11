@@ -3,6 +3,7 @@
 vgate's verdicts come from deterministic tools. Agents (Claude Code, Codex, any harness) make that judge far more
 powerful: they write the tests nobody wrote, try the paths nobody tried, reproduce the bug a customer reported. This
 page is how vgate lets the team's own agents do that work unattended, without ever being able to fool the judge.
+How a person checks the result without trusting the agent or the server is in [trust.md](trust.md).
 
 ```
 dashboard / webhook ──► server: job queue, budgets, stop switch, hourly audit

@@ -58,7 +58,12 @@ const TokenExchangeInput = z
   .strict();
 
 const ReadTokenInput = z
-  .object({ name: z.string().trim().min(1).max(100), expiresInDays: z.number().int().min(1).max(365) })
+  .object({
+    name: z.string().trim().min(1).max(100),
+    expiresInDays: z.number().int().min(1).max(365),
+    // Who the token acts as: a stakeholder (the default) or an auditor (docs/trust.md), read-only either way.
+    role: z.enum(['stakeholder', 'auditor']).default('stakeholder'),
+  })
   .strict();
 
 const IDENTITY_SELECT = `SELECT i.*, u.name AS created_by_name FROM ci_identities i LEFT JOIN users u ON u.id = i.created_by`;
@@ -83,6 +88,7 @@ function readTokenJson(row: any) {
   return {
     id: row.id,
     name: row.name,
+    role: row.role,
     createdBy: row.created_by_name ?? 'unknown',
     createdAt: iso(row.created_at),
     expiresAt: iso(row.expires_at),
@@ -332,9 +338,9 @@ export function ciRoutes(api: Hono<AppEnv>, deps: Deps): void {
     const row = await transaction(db, async (tx) => {
       const created = (
         await tx.query(
-          `INSERT INTO read_tokens (project_id, name, token_sha256, created_by, expires_at)
-           VALUES ($1, $2, $3, $4, now() + make_interval(days => $5)) RETURNING *`,
-          [project.id, input.name, sha256Hex(token), user.id, input.expiresInDays],
+          `INSERT INTO read_tokens (project_id, name, token_sha256, created_by, expires_at, role)
+           VALUES ($1, $2, $3, $4, now() + make_interval(days => $5), $6) RETURNING *`,
+          [project.id, input.name, sha256Hex(token), user.id, input.expiresInDays, input.role],
         )
       ).rows[0];
       await appendAudit(tx, {
@@ -342,7 +348,7 @@ export function ciRoutes(api: Hono<AppEnv>, deps: Deps): void {
         actor: { type: 'user', id: user.id, name: user.name },
         action: 'read_token.created',
         target: `read_token:${created.id}`,
-        details: { name: input.name, expiresAt: iso(created.expires_at), session: user.sessionLabel },
+        details: { name: input.name, role: input.role, expiresAt: iso(created.expires_at), session: user.sessionLabel },
       });
       return created;
     });

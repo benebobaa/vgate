@@ -84,6 +84,7 @@ describe('read tokens', () => {
         'lastUsedAt',
         'name',
         'revokedAt',
+        'role',
       ]);
     }
     assert.ok(!list.text.includes(token));

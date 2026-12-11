@@ -131,7 +131,9 @@ signs off; `stakeholder` views and signs off; `engineer` views and uploads manua
 - **Notifications**: outgoing webhooks only to `http(s)` URLs that do not resolve to loopback, link-local or private
   ranges unless the instance allows it (`VGATE_ALLOW_PRIVATE_WEBHOOKS=1`), each signed with its rule's secret.
 - **Audit**: each entry's hash covers its content and the previous entry's hash; `GET /api/v1/audit/verify`
-  recomputes the chain.
+  recomputes the chain. The head can be anchored outside the server (`vgate audit anchor`, optionally RFC 3161
+  time-stamped) and verified against it; a run's evidence can be re-checked from its signatures (`vgate evidence
+verify`) and a change's history read as a trust receipt. See [trust.md](trust.md).
 
 ## Milestones
 

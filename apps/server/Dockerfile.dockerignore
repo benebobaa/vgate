@@ -4,6 +4,7 @@
 !apps/dashboard
 !packages/schema
 !packages/verification/signing.ts
+!packages/verification/audit-chain.ts
 **/node_modules
 **/.vite
 **/dist

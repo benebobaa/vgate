@@ -53,6 +53,7 @@ that page is gone.
    | `qa_lead`     | issue runner tokens, revoke runners, sign off, read the audit log    |
    | `engineer`    | see everything, upload manual results                                |
    | `stakeholder` | see everything, sign off                                             |
+   | `auditor`     | read runs, evidence, receipts and the audit log; sign off nothing    |
 
    Nobody can sign off a manual result they uploaded themselves.
 
@@ -306,6 +307,10 @@ hash-chained log: each entry's hash covers the one before it, and the database r
 Administration → Audit chain recomputes the whole chain and names the first entry that does not match. A project's
 entries are under Project settings → Audit log.
 
+To make the history checkable by someone who does not trust the server's administrators, anchor the head of the chain
+from a CI they do not control (`vgate audit anchor`) and verify against it (`vgate audit verify`); the same page covers
+checking one run's evidence (`vgate evidence verify`) and the per-change trust receipt. See [trust.md](trust.md).
+
 ## Security checklist
 
 - TLS in front of the server; `VGATE_PUBLIC_URL` with `https` (it makes the session cookie `Secure` and turns on HSTS).
@@ -322,5 +327,5 @@ entries are under Project settings → Audit log.
 - Files are served from the dashboard's own origin, as downloads unless they are images, video, plain text or JSON;
   a separate, cookieless origin for files is planned.
 - `GET /audit/verify` proves the chain was not edited; it cannot prove the newest entries were not removed without an
-  external anchor (export the head hash to somewhere else if you need that).
+  external anchor: anchor it with `vgate audit anchor` (see [trust.md](trust.md)).
 - One file range per request for video.

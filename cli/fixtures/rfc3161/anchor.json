@@ -1,0 +1,7 @@
+{
+  "schema": "vgate.audit-anchor/1",
+  "server": "https://vgate.example.test",
+  "seq": 4242,
+  "hash": "ad547897059a40b1e90686003e83a85de3ab178d8a9a7778093b69e0326d559c",
+  "at": "2026-12-10T17:40:00.000Z"
+}

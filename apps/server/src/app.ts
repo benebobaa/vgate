@@ -1,12 +1,13 @@
 /** The HTTP application: middleware, the API under /api/v1, health checks and the dashboard. */
 import { randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
-import { readTokenMiddleware, sessionMiddleware } from './auth.ts';
+import { auditTokenMiddleware, readTokenMiddleware, sessionMiddleware } from './auth.ts';
 import { isUniqueViolation, migrationsCurrent } from './db.ts';
 import { HttpError } from './errors.ts';
 import type { AppEnv, Deps } from './http.ts';
 import { log } from './log.ts';
 import { agentRoutes } from './routes/agents.ts';
+import { auditRoutes } from './routes/audit.ts';
 import { authRoutes } from './routes/auth.ts';
 import { bundleRoutes } from './routes/bundles.ts';
 import { changeRoutes } from './routes/changes.ts';
@@ -105,6 +106,7 @@ export function createApp(deps: Deps): Hono<AppEnv> {
   const api = new Hono<AppEnv>();
   api.use('*', sessionMiddleware(deps));
   api.use('*', readTokenMiddleware(deps));
+  api.use('*', auditTokenMiddleware(deps));
   authRoutes(api, deps);
   userRoutes(api, deps);
   projectRoutes(api, deps);
@@ -113,6 +115,7 @@ export function createApp(deps: Deps): Hono<AppEnv> {
   runRoutes(api, deps);
   notificationRoutes(api, deps);
   statsAndAuditRoutes(api, deps);
+  auditRoutes(api, deps);
   changeRoutes(api, deps);
   agentRoutes(api, deps);
   stageRoutes(api, deps);

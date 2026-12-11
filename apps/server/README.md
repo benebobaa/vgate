@@ -133,7 +133,10 @@ it becomes a run (`validateJourneyBinding` in `src/bundles.ts`). Sign-off and pr
 - **Read tokens**: `Authorization: Bearer vgr_...` is a read-only stakeholder of one project on `GET` requests (and
   `GET` of a run or job of that project); any other method, project or instance route is 403, an expired or revoked
   token 401. Only `sha256(token)` is stored; `last_used_at` moves at most once a minute. A token replaces any session
-  cookie on the request, so it can only narrow what the request may do.
+  cookie on the request, so it can only narrow what the request may do. A token made with `role: auditor` acts as the
+  project's auditor (docs/trust.md): the same reads, plus the audit log.
+- **Trust receipt**: `GET /projects/{slug}/changes/{id}/receipt` (`vgate.trust-receipt/1`) and `GET /runs/{id}/bundle`
+  (manifest, signatures, upload signature) feed the dashboard's receipt and `vgate receipt` / `vgate evidence verify`.
 
 ## Security notes
 
@@ -186,6 +189,10 @@ it becomes a run (`validateJourneyBinding` in `src/bundles.ts`). Sign-off and pr
   JSON (independent of locale), written in the action's own transaction under an advisory lock.
   `GET /api/v1/audit/verify` recomputes the chain; `GET /api/v1/audit/head` exports the newest entry, and
   `verify?seq=&hash=` checks the chain still reaches it (catches deleted newest entries or a rewritten chain).
+  `vgate audit anchor` keeps that head outside the server and `vgate audit verify` checks the whole chain against it
+  (docs/trust.md); `GET /audit/entries` and `GET|POST /audit/anchors` serve them, with `vga_` audit tokens an instance
+  admin makes at `POST /audit/tokens`. Migration 0009 adds the `auditor` role, audit tokens, anchors and the stored
+  upload signature.
 
 ### Rotating VGATE_SECRET_KEY
 

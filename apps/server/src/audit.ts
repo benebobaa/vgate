@@ -6,11 +6,11 @@
  *
  * canonicalJson sorts object keys by UTF-16 code unit, never by locale, so the hash is the same under any LANG.
  */
-import { canonicalJson } from '../../../packages/verification/signing.ts';
-import { sha256Hex } from './crypto.ts';
+import { entryHash, GENESIS } from '../../../packages/verification/audit-chain.ts';
 import { LOCKS, transaction, type Db, type Queryable, type Row, type Tx } from './db.ts';
 
-export const GENESIS = '0'.repeat(64);
+// The chain's definition is shared with the CLI, which recomputes it from outside (packages/verification/audit-chain.ts).
+export { entryHash, GENESIS };
 
 export type AuditAction =
   | 'user.created'
@@ -55,7 +55,10 @@ export type AuditAction =
   | 'ci_identity.deleted'
   | 'ci_token.exchanged'
   | 'read_token.created'
-  | 'read_token.revoked';
+  | 'read_token.revoked'
+  | 'audit_token.created'
+  | 'audit_token.revoked'
+  | 'audit.anchor_reported';
 
 export interface Actor {
   type: 'user' | 'runner' | 'system';
@@ -69,23 +72,6 @@ export interface AuditInput {
   action: AuditAction;
   target: string;
   details?: Record<string, unknown>;
-}
-
-interface HashedFields {
-  seq: number;
-  at: string;
-  projectId: string | null;
-  actor: Actor;
-  action: string;
-  target: string;
-  details: Record<string, unknown>;
-}
-
-export function entryHash(prevHash: string, fields: HashedFields): string {
-  const actor: Actor = { type: fields.actor.type };
-  if (fields.actor.id) actor.id = fields.actor.id;
-  if (fields.actor.name) actor.name = fields.actor.name;
-  return sha256Hex(prevHash + canonicalJson({ ...fields, actor }));
 }
 
 /** Appends one entry. Must run inside a transaction: the lock is released when it ends. */
@@ -208,6 +194,49 @@ export function auditEntryJson(row: AuditRow) {
     target: row.target,
     details: row.details,
     hash: row.hash,
+  };
+}
+
+/**
+ * An entry with everything its hash covers, for `GET /audit/entries`: whoever holds the entries can recompute the chain
+ * (`entryHash`) without trusting this server's own `verify`.
+ */
+export function auditEntryRawJson(row: AuditRow) {
+  return {
+    seq: Number(row.seq),
+    at: row.at.toISOString(),
+    projectId: row.project_id,
+    actor: actorOf(row),
+    action: row.action,
+    target: row.target,
+    details: row.details,
+    prevHash: row.prev_hash,
+    hash: row.hash,
+  };
+}
+
+/** Up to `limit` entries after `after`, oldest first. */
+export async function auditEntriesAfter(db: Queryable, after: number, limit: number): Promise<AuditRow[]> {
+  const { rows } = await db.query<AuditRow>('SELECT * FROM audit_log WHERE seq > $1 ORDER BY seq LIMIT $2', [
+    after,
+    limit,
+  ]);
+  return rows;
+}
+
+const iso = (d: Date | null | undefined): string | null => (d ? d.toISOString() : null);
+
+/** An anchor row (`audit_anchors`) as the API shows it. */
+export function anchorJson(row: any) {
+  return {
+    id: row.id,
+    seq: Number(row.seq),
+    hash: row.hash,
+    anchoredAt: iso(row.anchored_at),
+    reportedAt: iso(row.reported_at),
+    location: row.location ?? null,
+    tsa: row.tsa ?? null,
+    reportedBy: { type: row.reported_by_type, name: row.reported_by_name ?? null },
   };
 }
 
