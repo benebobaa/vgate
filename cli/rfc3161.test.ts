@@ -7,7 +7,11 @@ import { buildTimestampRequest, newNonce, verifyTimestamp } from './rfc3161.ts';
 
 /** Real RFC 3161 DER recorded offline with OpenSSL (cli/fixtures/rfc3161/README.md). */
 const dir = join(import.meta.dirname, 'fixtures', 'rfc3161');
-const file = (name: string) => readFileSync(join(dir, name));
+// DER fixtures are kept base64 (`<name>.b64`): the release runtime carries its files as UTF-8 text (cli/runtime.ts).
+const file = (name: string) =>
+  name.endsWith('.tsr') || name.endsWith('.tsq')
+    ? Buffer.from(readFileSync(join(dir, `${name}.b64`), 'utf8'), 'base64')
+    : readFileSync(join(dir, name));
 const data = file('anchor.json');
 const nonce = Buffer.from(file('nonce.hex').toString('utf8'), 'hex');
 const good = file('good.tsr');

@@ -20,7 +20,7 @@ WORKDIR /src
 COPY apps/server/package.json apps/server/bun.lock apps/server/
 RUN cd apps/server && bun install --frozen-lockfile
 COPY packages/schema/ packages/schema/
-COPY packages/verification/signing.ts packages/verification/signing.ts
+COPY packages/verification/signing.ts packages/verification/audit-chain.ts packages/verification/
 COPY apps/server/ apps/server/
 RUN cd apps/server && bun run build
 
