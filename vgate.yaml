@@ -1,6 +1,6 @@
 # This repository is both the framework and a project: its own reference services live in services/.
 # version follows package.json (a selftest checks it), so a binary built from this tree runs here.
-version: 0.1.1
+version: 0.7.0
 servicesDir: services
 
 # Tier-2 formal checks (docs/formal.md): TLA+ models of the platform server's concurrency, checked by TLC in CI with
