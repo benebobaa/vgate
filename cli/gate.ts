@@ -44,6 +44,8 @@ import {
 } from './mobile.ts';
 import { runStreamed, type Streamed } from './stack.ts';
 import { envOutbound, type Outbound } from '../framework/env/lifecycle.ts';
+import type { LogFacts } from '../framework/logs/analyze.ts';
+import { FINDINGS_FILE, judgeLogs, unmeasuredFacts } from '../framework/logs/evidence.ts';
 import type { UiFindings } from '../framework/ui/fixtures.ts';
 import { browserOfProject } from '../framework/ui/projects.ts';
 import { writeSignedOrPlainJson } from '../packages/verification/index.ts';
@@ -136,6 +138,11 @@ export interface Verdict {
   ui?: UiFacts;
   /** A mobile service's device facts (docs/mobile.md): devices, flows per device, crashes, ANRs, accessibility. */
   mobile?: MobileFacts;
+  /**
+   * What the app wrote to its logs (docs/logs.md): lines captured and attributed to tests, sensitive-data and contract
+   * findings, or why the capture could not be judged (`unmeasured`). A finding fails the verdict.
+   */
+  logs?: LogFacts;
   evidence: Record<string, string | string[]>;
 }
 
@@ -555,6 +562,7 @@ export function summarise(verdict: Verdict): string {
         : `browser${browserNames.length > 1 ? ` (${browserNames.join(', ')})` : ''}: ${ui.pages} page${ui.pages === 1 ? '' : 's'}, accessible, no outbound call`,
     );
   }
+  if (verdict.logs) parts.push(logsSummary(verdict.logs));
   if (verdict.mobile) {
     const m = verdict.mobile;
     const ran = m.devices.filter((d) => d.ran).length;
@@ -583,6 +591,24 @@ export function summarise(verdict: Verdict): string {
   }
   const head = `GATE ${verdict.verdict === 'pass' ? 'PASSED' : 'FAILED'} ${verdict.service}/${verdict.environment}`;
   return `${head}: ${parts.join('; ')} (${seconds(verdict.durationMs)})`;
+}
+
+/** `logs: clean (120 lines)`, `logs: 2 sensitive (pan 1, known 1), 1 contract finding(s)`, or why it was not measured. */
+export function logsSummary(logs: LogFacts): string {
+  const { total, sensitive, contract, byDetector } = logs.findings;
+  const lines = `${logs.captured} line${logs.captured === 1 ? '' : 's'}`;
+  if (total > 0) {
+    const detectors = Object.entries(byDetector)
+      .filter(([name]) => name !== 'contract')
+      .map(([name, n]) => `${name} ${n}`)
+      .join(', ');
+    const said = [
+      ...(sensitive > 0 ? [`${sensitive} sensitive value${sensitive === 1 ? '' : 's'} (${detectors})`] : []),
+      ...(contract > 0 ? [`${contract} line${contract === 1 ? '' : 's'} breaking the log contract`] : []),
+    ];
+    return `logs: ${said.join(', ')} in ${lines}${logs.unmeasured ? `; not fully measured: ${logs.unmeasured}` : ''}`;
+  }
+  return logs.unmeasured ? `logs: not measured (${logs.unmeasured})` : `logs: clean (${lines})`;
 }
 
 const SHOWN = 20;
@@ -627,6 +653,20 @@ export function render(verdict: Verdict): string[] {
         .slice(0, SHOWN)
         .map((path) => `UNCOMPARED  ${path} (a committed visual baseline no test compares)`),
     );
+  }
+  const logs = verdict.logs;
+  if (logs) {
+    for (const f of logs.first) {
+      const who = f.tests.length > 0 ? ` [${f.tests.join(' | ')}${f.testCount > f.tests.length ? ' ...' : ''}]` : '';
+      lines.push(
+        f.kind === 'sensitive'
+          ? `LOG SENSITIVE  line ${f.line}: ${f.detector} ${f.name}${who}: ${f.masked}`
+          : `LOG CONTRACT  line ${f.line}: ${f.message}${who}: ${f.masked}`,
+      );
+    }
+    lines.push(...more(logs.findings.total - logs.first.length));
+    if (logs.unmeasured) lines.push(`LOG NOT MEASURED  ${logs.unmeasured}`);
+    for (const skipped of logs.skippedKnown ?? []) lines.push(`LOG NOTE  not searched: ${skipped}`);
   }
   for (const path of verdict.ui?.baselinesWritten ?? []) lines.push(`BASELINE WRITTEN  ${path}`);
   for (const gap of verdict.ui?.browserGaps ?? []) lines.push(`BROWSER  ${gap}`);
@@ -817,11 +857,19 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
       ...(ui ?? uiFacts([])),
       baselinesWritten: baselinesWritten.map((path) => relative(root, join(svc.dir, path))),
     };
+  // What the app wrote while the tests ran, judged while its environment is still up (docs/logs.md).
+  const logs =
+    steps.includes('test') && !svc.mobile
+      ? await judgeLogs(svc, reports).catch((error: unknown) =>
+          unmeasuredFacts(svc.logs?.declared === true, `the logs could not be judged: ${(error as Error).message}`),
+        )
+      : undefined;
   const pass =
     failed.length === 0 &&
     escaped.length === 0 &&
     baselinesWritten.length === 0 &&
-    (ui?.browserGaps ?? []).length === 0;
+    (ui?.browserGaps ?? []).length === 0 &&
+    (logs?.findings.total ?? 0) === 0;
   const verdict: Verdict = {
     schema: 'vgate.verdict/1',
     service,
@@ -841,10 +889,12 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
     sandbox,
     ui,
     mobile: mobileFacts,
+    ...(logs ? { logs } : {}),
     evidence: {
       junit,
       traces: shown(join(reports, 'test-results')),
       ...(svc.mobile ? { mobile: shown(join(reports, 'mobile', 'findings.jsonl')) } : {}),
+      ...(logs ? { logFindings: shown(join(reports, 'logs', FINDINGS_FILE)) } : {}),
       coverage: shown(join(reports, 'coverage', 'coverage.md')),
       ...(criteria ? { criteria: shown(join(reports, 'coverage', 'criteria.json')) } : {}),
       logs: shown(logDir),
@@ -857,6 +907,10 @@ export async function gate(project: ProjectConfig, runtime: Runtime, options: Ga
   // The summary names the hosts; the fix is in the app's configuration, after which the gate runs again.
   if ((escaped.length > 0 || (ui?.browserGaps ?? []).length > 0) && next.length === 0)
     next.push(`${CLI} gate --service ${service}`);
+  if ((logs?.findings.total ?? 0) > 0)
+    next.push(
+      `stop the app logging what ${shown(join(reports, 'logs', FINDINGS_FILE))} names (masked there), restart the environment (${CLI} up --service ${service}) and run ${CLI} gate --service ${service} again`,
+    );
   if (baselinesWritten.length > 0)
     next.push(
       `review the written baselines (git diff), commit them if they are right, and run ${CLI} gate --service ${service} without VGATE_UPDATE_SNAPSHOTS`,

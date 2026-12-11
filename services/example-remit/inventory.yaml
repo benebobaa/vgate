@@ -94,6 +94,16 @@ operations:
         as: ops
         expect: { status: 201, downstream: [one 0200 whose field 4 is exact, a pacs.008 with the same amount] }
         sources: [deps/corebank.iso8583.yaml 4]
+      - id: TRF-LOG-AUDIT
+        title: logs one audit event for the completed transfer, as JSON, with no account number
+        as: ops
+        expect:
+          {
+            status: 201,
+            downstream: [one pacs.008],
+            logs: [one transfer.completed event carrying the transfer id and amount, no account number, no error line],
+          }
+        sources: [service.yaml logs, docs/logs.md]
       - id: TRF-402
         title: a 0210 with response code 51 returns 402 insufficient_funds and keeps nothing
         as: ops

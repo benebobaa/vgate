@@ -17,6 +17,10 @@
 #           failing test <ID> whose message (the first line of the failure, verdict.tests.failures[].message)
 #           contains <text>, a text the deciding assertion writes itself,
 #        f. no failing test outside the patch's allowed set.
+#      A bug the TESTS cannot see by design but the logs must (bug 7) has the signal `logs:<detector>~<text>` instead:
+#      every test passes (the `test` step and its JUnit files are clean, and a failing test is NOT PROVEN), and
+#      verdict.logs must hold a finding of exactly that detector (no other) whose name contains <text>; (d) and (f)
+#      then ask for the opposite: no failed test case.
 #      Any other outcome is "NOT PROVEN" and fails the script.
 #   3. The patch is reverted and `vgate down --service example-remit` runs on every path (trap), and when the loop is
 #      over the service directory must be byte-identical to what it was before the first patch (a revert that went
@@ -44,6 +48,10 @@
 #        JOB-RECON-200 and JOB-RECON-MISMATCH compare amounts; JOB-RECON-422 drops a row of amount 0.00, which the job
 #        no longer sees (it reads the fee beside it), so the file is no longer refused: 200 instead of 422, and the
 #        coverage step then misses the 422 (as (b) says).
+#   7  debug-logs-full-card: a debug line logs the full account number of the debit (a 16-digit Luhn-valid number,
+#        which the fixtures make on purpose: support/fixtures.ts `account`).
+#        No test asserts on it and every test passes: the gate's log check (docs/logs.md) finds the card number in the
+#        app container's output and fails the verdict. Needs no allowed test and no extra step.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -55,7 +63,7 @@ LOG_DIR="${PROVE_LOG_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/prove-bugs.XXXXXX")}"
 APPLIED_PATCH=""
 mkdir -p "$LOG_DIR"
 
-MQ_DEPENDENT="TRF-201 TRF-ISO-AMOUNT GET-200 CLR-IN-ACSC CLR-IN-RJCT CLR-IN-RJCT-NOREASON CLR-IN-UNKNOWN CLR-IN-FINAL CLR-IN-REVERSED CLR-IN-DOWNTIME JOB-SETTLE-200 JOB-SETTLE-MANY JOB-SETTLE-RERUN JOB-RECON-200 JOB-RECON-MISMATCH JOB-RECON-422"
+MQ_DEPENDENT="TRF-201 TRF-ISO-AMOUNT TRF-LOG-AUDIT GET-200 CLR-IN-ACSC CLR-IN-RJCT CLR-IN-RJCT-NOREASON CLR-IN-UNKNOWN CLR-IN-FINAL CLR-IN-REVERSED CLR-IN-DOWNTIME JOB-SETTLE-200 JOB-SETTLE-MANY JOB-SETTLE-RERUN JOB-RECON-200 JOB-RECON-MISMATCH JOB-RECON-422"
 
 # name|signals (separated by ;) as test:<ID>~<text>|allowed tests|steps besides `test` that may fail
 TABLE=(
@@ -65,6 +73,7 @@ TABLE=(
   "4-pacs008-missing-creditor.patch|test:TRF-201~breaks its schema|$MQ_DEPENDENT|coverage"
   "5-trailer-total-all-amounts.patch|test:JOB-SETTLE-200~but the sum of detail.amount|JOB-SETTLE-200|"
   "6-recon-wrong-column.patch|test:JOB-RECON-200~amount_mismatch|JOB-RECON-200 JOB-RECON-MISMATCH JOB-RECON-422|coverage"
+  "7-debug-logs-full-card.patch|logs:pan~card number||"
 )
 
 # name|result|detail, for the final table
@@ -135,6 +144,11 @@ if [ "$GATE_EXIT" -ne 0 ] || [ "$(jq -r .verdict "$VERDICT" 2>/dev/null)" != "pa
   echo "The clean service does not pass (exit $GATE_EXIT): fix it before proving bugs. Logs: $LOG_DIR" >&2
   exit 1
 fi
+# The log check really ran on the clean service: a capture was judged (not "not measured") and held nothing.
+if ! jq -e '.logs.declared == true and (.logs.unmeasured == null) and .logs.captured > 0 and .logs.findings.total == 0' "$VERDICT" >/dev/null; then
+  echo "The clean service's logs were not judged clean ($(jq -c '.logs // "no logs facts"' "$VERDICT")): fix it before proving bugs. Logs: $LOG_DIR" >&2
+  exit 1
+fi
 vgate down --service "$SERVICE" >/dev/null 2>&1 || true
 
 shopt -s nullglob
@@ -158,6 +172,10 @@ for patch in "${patches[@]}"; do
     continue
   fi
   IFS='|' read -r _ signals allowed extra_steps <<<"$row"
+  # A signal that is only about the logs: the tests are expected to pass.
+  logs_only=1
+  IFS=';' read -r -a kinds <<<"$signals"
+  for signal in "${kinds[@]}"; do [ "${signal%%:*}" = logs ] || logs_only=0; done
 
   echo "=== Proving seeded bug: $name ==="
   git apply --check "$patch"
@@ -200,11 +218,22 @@ for patch in "${patches[@]}"; do
     nameless="$(jq -r '[(.tests.failures // [])[] | select((.id // "") == "") | .title] | join(" / ")' "$VERDICT")"
     [ -z "$nameless" ] || unexpected="$unexpected [$nameless]"
 
-    # e. the signal: the failing test and its reason.
+    # e. the signal: the failing test and its reason, or the log finding.
     IFS=';' read -r -a wanted <<<"$signals"
     for signal in "${wanted[@]}"; do
       kind="${signal%%:*}"
       value="${signal#*:}"
+      if [ "$kind" = logs ]; then
+        detector="${value%%~*}"
+        text="${value#*~}"
+        # Findings of exactly this detector, one whose name has the text, and nothing about the log contract.
+        if jq -e --arg d "$detector" --arg text "$text" \
+          '(.logs.findings.byDetector // {} | keys) == [$d] and ([(.logs.first // [])[] | select(.detector == $d and ((.name // "") | contains($text)))] | length > 0)' \
+          "$VERDICT" >/dev/null; then
+          matched="$matched log finding $detector: \"$text\" ($(jq -r '.logs.findings.total' "$VERDICT") on the app's output)"
+        fi
+        continue
+      fi
       [ "$kind" = test ] || continue
       id="${value%%~*}"
       text="${value#*~}"
@@ -218,7 +247,9 @@ for patch in "${patches[@]}"; do
       reason="step(s) failed that this bug cannot explain:$bad_steps"
     elif [ -n "$from_app" ]; then
       reason="the app tried to reach outside the sealed environment: $from_app"
-    elif [ "$test_step" != "fail" ] || [ "$junit" -lt 1 ]; then
+    elif [ "$logs_only" -eq 1 ] && { [ "$test_step" != "pass" ] || [ "$junit" -ne 0 ] || [ -n "$ids" ]; }; then
+      reason="a bug only the logs may see failed a test (test step \"$test_step\", $junit failed test case(s)): the logs are not the reason alone"
+    elif [ "$logs_only" -eq 0 ] && { [ "$test_step" != "fail" ] || [ "$junit" -lt 1 ]; }; then
       reason="the test step is \"$test_step\" with $junit failed test case(s) in the JUnit files: a failure no test explains"
     elif [ -n "${unexpected# }" ]; then
       reason="unexpected failing test(s):$unexpected"

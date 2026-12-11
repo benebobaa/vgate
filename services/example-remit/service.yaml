@@ -22,6 +22,15 @@ schemathesis:
   users: [ops]
   maxExamples: 25
 
+# What the app writes to its logs, and what it may never write (docs/logs.md). The gate captures the app container's
+# output, judges every line, and fails on a card number, a credential or a seeded secret in it, or on a line that
+# breaks this contract. `startup: lenient`: the runtime may print a plain-text warning before the app is ready.
+logs:
+  format: json
+  required: [timestamp, level, message]
+  levels: [debug, info, warn, error]
+  startup: lenient
+
 environment:
   app:
     build: { context: services/example-remit/app }

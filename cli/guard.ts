@@ -1195,6 +1195,78 @@ export function uiConfigRule(file: string, base: string | undefined, head: strin
   return result;
 }
 
+const listOfStrings = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [];
+const display = (value: unknown): string =>
+  value === undefined ? '(none)' : typeof value === 'string' ? value : JSON.stringify(value);
+
+/** The `logs:` block read raw (docs/logs.md): enough to compare, even when the rest of the file does not validate. */
+function rawLogs(text: string | undefined): Record<string, unknown> | undefined {
+  const logs = at(yamlSafe(text), 'logs');
+  return isObject(logs) ? logs : undefined;
+}
+
+/**
+ * What the app may write to its logs, loosened: the log check removed, a detector switched off, an `allow` added, a
+ * pattern dropped or changed, fewer required fields, more allowed levels, `format` moved away from json, or the start-up
+ * made lenient. Each is a person's call, because it lets something through that the gate stopped before.
+ */
+export function logsConfigRule(file: string, base: string | undefined, head: string | undefined): RuleOutcome {
+  const result = outcome();
+  const before = rawLogs(base);
+  if (!before) {
+    // A service that had no `logs:` is held to the defaults: a head that switches one off or allows a form loosens them.
+    const after = rawLogs(head);
+    if (!after) return result;
+    const sensitive = isObject(after.sensitive) ? after.sensitive : {};
+    for (const detector of listOfStrings(sensitive.disable))
+      result.findings.push({
+        rule: 'config-loosened',
+        file,
+        detail: `logs.sensitive.disable switches off the ${detector} detector (it was on by default)`,
+      });
+    for (const allow of listOfStrings(sensitive.allow))
+      result.findings.push({ rule: 'config-loosened', file, detail: `logs.sensitive.allow now lets ${allow} through` });
+    return result;
+  }
+  const find = (detail: string) => result.findings.push({ rule: 'config-loosened', file, detail });
+  const after = rawLogs(head);
+  if (!after) {
+    find('logs: removed: what the app writes to its logs is no longer held to the contract and the extra detectors');
+    return result;
+  }
+  if (before.format === 'json' && after.format !== 'json')
+    find(`logs.format moved away from json: ${display(before.format)} -> ${display(after.format)}`);
+  const requiredBefore = listOfStrings(before.required);
+  const requiredAfter = listOfStrings(after.required);
+  for (const name of requiredBefore.filter((n) => !requiredAfter.includes(n)))
+    find(`logs.required no longer demands the field ${name}`);
+  if (Array.isArray(before.levels)) {
+    if (!Array.isArray(after.levels)) find('logs.levels removed: any level value is accepted now');
+    else
+      for (const level of listOfStrings(after.levels).filter((l) => !listOfStrings(before.levels).includes(l)))
+        find(`logs.levels now accepts ${level}`);
+  }
+  if (before.startup !== 'lenient' && after.startup === 'lenient')
+    find('logs.startup is lenient now: lines before the app is ready are not held to the contract');
+  const sensitiveBefore = isObject(before.sensitive) ? before.sensitive : {};
+  const sensitiveAfter = isObject(after.sensitive) ? after.sensitive : {};
+  const disabledBefore = listOfStrings(sensitiveBefore.disable);
+  for (const detector of listOfStrings(sensitiveAfter.disable).filter((d) => !disabledBefore.includes(d)))
+    find(`logs.sensitive.disable switches off the ${detector} detector`);
+  const allowBefore = listOfStrings(sensitiveBefore.allow);
+  for (const allow of listOfStrings(sensitiveAfter.allow).filter((a) => !allowBefore.includes(a)))
+    find(`logs.sensitive.allow now lets ${allow} through`);
+  const patternsBefore = isObject(sensitiveBefore.patterns) ? sensitiveBefore.patterns : {};
+  const patternsAfter = isObject(sensitiveAfter.patterns) ? sensitiveAfter.patterns : {};
+  for (const [name, source] of Object.entries(patternsBefore)) {
+    if (!(name in patternsAfter)) find(`logs.sensitive.patterns.${name} removed: it is no longer looked for`);
+    else if (patternsAfter[name] !== source)
+      find(`logs.sensitive.patterns.${name} changed: ${display(source)} -> ${display(patternsAfter[name])}`);
+  }
+  return result;
+}
+
 /** The `mobile:` block read raw (docs/mobile.md): enough to compare, even when the rest of the file does not validate. */
 function rawMobile(text: string | undefined): Record<string, unknown> | undefined {
   const mobile = at(yamlSafe(text), 'mobile');
@@ -1600,6 +1672,7 @@ export function guard(root: string, options: { service?: string; base: string | 
           sources(repo.headFiles(`${svc}/incidents`), (path) => repo.headFile(path), INCIDENT_FILE),
         ),
         uiConfigRule(`${svc}/service.yaml`, baseService, headService),
+        logsConfigRule(`${svc}/service.yaml`, baseService, headService),
         mobileConfigRule(`${svc}/service.yaml`, baseService, headService),
         mobileFlowsRule(
           flowSources(

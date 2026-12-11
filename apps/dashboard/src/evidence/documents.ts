@@ -122,6 +122,25 @@ export interface GateVerdict {
     budgetBreaches?: string[];
     baselinesWritten?: string[];
   };
+  /** What the app wrote to its logs (docs/logs.md): the log check's facts, every line shown masked. */
+  logs?: {
+    declared?: boolean;
+    captured?: number;
+    attributed?: number;
+    windowed?: number;
+    findings?: { total?: number; sensitive?: number; contract?: number; byDetector?: Record<string, number> };
+    first?: Array<{
+      kind?: string;
+      detector?: string;
+      name?: string;
+      line?: number;
+      tests?: string[];
+      message?: string;
+      masked?: string;
+    }>;
+    unmeasured?: string;
+    skippedKnown?: string[];
+  };
   mobile?: MobileFactsDoc;
 }
 

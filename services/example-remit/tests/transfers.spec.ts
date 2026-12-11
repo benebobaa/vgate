@@ -114,6 +114,32 @@ test.describe('POST /transfers', () => {
     });
   }
 
+  test('[TRF-LOG-AUDIT] logs one audit event for the completed transfer, as JSON, with no account number', async ({
+    api,
+    soap,
+    iso8583,
+    mq,
+    logs,
+    unique,
+  }) => {
+    const input = newTransfer(unique);
+    await kycAnswers(soap.kyc, input, 'CLEAR');
+    await hostAnswers(iso8583.corebank, input, '00');
+    const created = (await api.as('ops').post('/transfers', { body: input })).expectSuccess(201);
+    await mq.expect('CLEARING.OUT', { EndToEndId: created.id });
+
+    // The line carries this test's trace id (the client sent it in `traceparent`), so no other test's line can match.
+    const audit = await logs.expect({
+      event: 'transfer.completed',
+      fields: { actor: 'api-key', transferId: created.id, amount: input.amount, currency: 'IDR' },
+    });
+    expect(audit.json).toMatchObject({ level: 'info', message: 'transfer completed' });
+    // The audit record names the transfer, never the accounts: no line of this test holds either account number.
+    expect(await logs.lines({ match: input.fromAccount })).toEqual([]);
+    expect(await logs.lines({ match: input.toAccount })).toEqual([]);
+    await logs.expectNone({ level: 'error', waitMs: 300 });
+  });
+
   test('[TRF-402] a 0210 with response code 51 returns 402 insufficient_funds and keeps nothing', async ({
     api,
     soap,

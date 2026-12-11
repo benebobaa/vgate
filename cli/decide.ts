@@ -84,7 +84,7 @@ import { staleTree, treeState, type TreeState } from './commit.ts';
 import { compatFor, serviceSources, type CompatResult } from './compat.ts';
 import { configFor, describeMissing, type ConfigResult } from './config-check.ts';
 import { hardwareNotSelected, hardwareSelectedIn } from '../framework/mobile/facts.ts';
-import { STEPS, type Verdict } from './gate.ts';
+import { logsSummary, STEPS, type Verdict } from './gate.ts';
 import { git, type Finding, type GuardReport } from './guard.ts';
 import type { KnownFailureHit, TestFailure } from './junit.ts';
 import type { MigrationsReport } from './migrations.ts';
@@ -113,6 +113,12 @@ export interface ServiceDecision {
   failures: TestFailure[];
   guardFindings: Finding[];
   knownFailures: KnownFailureHit[];
+  /**
+   * What the gate saw in the app's logs (docs/logs.md). A sensitive or contract finding already fails the gate; a
+   * capture that could not be judged (`unmeasured`) needs a person when the service declares `logs:`, and is a note
+   * otherwise.
+   */
+  logs?: { declared: boolean; findings: number; unmeasured?: string };
 }
 
 /**
@@ -895,7 +901,13 @@ function judgeGate(
     return { gate: 'missing', gateDetail: `partial run (${verdict.steps.map((s) => s.name).join(', ')} only)` };
   if (verdict.verdict !== 'pass') {
     const failed = verdict.steps.filter((s) => s.status === 'fail').map((s) => s.name);
-    return { gate: 'fail', gateDetail: `failed: ${failed.join(', ') || 'see the verdict'}` };
+    // A sensitive value or a broken line contract in the app's logs fails the gate like a failed test.
+    const loggedBadly = (verdict.logs?.findings.total ?? 0) > 0;
+    const named = [...failed, ...(loggedBadly ? ['logs'] : [])];
+    return {
+      gate: 'fail',
+      gateDetail: `failed: ${named.join(', ') || 'see the verdict'}${loggedBadly ? ` (${logsSummary(verdict.logs!)})` : ''}`,
+    };
   }
   if (!verdict.commit || verdict.commit.sha === null)
     return {
@@ -1270,6 +1282,10 @@ export function decideFrom(input: {
         `${s.name}: the guard found ${s.guardFindings.length} weakened expectation${s.guardFindings.length === 1 ? '' : 's'}`,
       );
     else if (s.guard === 'missing') reasons.push(`${s.name}: ${s.guardDetail}`);
+    // A service that asked for its logs to be judged and could not be: a person confirms what the app logs. A service
+    // that did not ask is only told (the decision comment); never a pass on nothing, never a block either.
+    if (s.change === 'affected' && s.logs?.declared && s.logs.unmeasured)
+      reasons.push(`${s.name}: the logs were not measured (${s.logs.unmeasured}): a person confirms what the app logs`);
   }
   const judge = input.risk.matches.filter((m) => m.judge).map((m) => m.file);
   if (judge.length > 0)
@@ -1601,6 +1617,9 @@ export function renderMarkdown(d: Decision): string {
     if (s.failures.length > SHOWN) lines.push(`- … and ${s.failures.length - SHOWN} more (see the details)`);
     lines.push('');
   }
+  // The logs of a service that did not ask for them to be judged: said, never decisive.
+  for (const s of d.services.filter((x) => x.logs && !x.logs.declared && x.logs.unmeasured))
+    lines.push(`**${mdText(s.name)}: logs not measured**: ${mdText(clip(s.logs!.unmeasured!))}`, '');
   const findings = d.services.flatMap((s) => s.guardFindings.map((f) => ({ ...f, service: s.name })));
   if (findings.length > 0) {
     lines.push('**What a human must look at**', '');
@@ -1806,6 +1825,15 @@ export async function decide(project: ProjectConfig, options: DecideOptions): Pr
       coverage: usable?.coverage ? { covered: usable.coverage.covered, demanded: usable.coverage.demanded } : undefined,
       failures: usable?.tests?.failures ?? [],
       knownFailures: usable?.tests?.knownFailures ?? [],
+      ...(usable?.logs
+        ? {
+            logs: {
+              declared: usable.logs.declared === true,
+              findings: usable.logs.findings?.total ?? 0,
+              ...(typeof usable.logs.unmeasured === 'string' ? { unmeasured: usable.logs.unmeasured } : {}),
+            },
+          }
+        : {}),
     };
   });
 

@@ -171,7 +171,7 @@ interface FileEntry {
 }
 
 /** The directories (directly under the reports directory) that hold the artifacts vgate's commands write. */
-const ARTIFACT_DIRS = ['junit', 'test-results', 'gate', 'ui', 'coverage', 'mobile', 'smoke', 'agent'];
+const ARTIFACT_DIRS = ['junit', 'test-results', 'gate', 'ui', 'coverage', 'mobile', 'smoke', 'agent', 'logs'];
 
 /** Companion files vgate writes beside a document. */
 const COMPANIONS = ['decision.md', 'resources.md', ...CHECK_KINDS.map((kind) => CHECKS[kind].summary)];
@@ -449,6 +449,12 @@ function artifactsOf(
       // A mobile service's findings (crashes, ANRs, accessibility): one JSON object per line.
       add(
         under('mobile').filter((f) => f.rel.endsWith('.jsonl') && fresh(f)),
+        'report',
+      );
+      // What the app logged that it must not (docs/logs.md): the masked findings only. The raw capture beside it
+      // (logs/<service>/app.log) can hold the values themselves and never leaves the machine.
+      add(
+        under('logs').filter((f) => f.rel === 'logs/findings.jsonl' && fresh(f)),
         'report',
       );
       break;

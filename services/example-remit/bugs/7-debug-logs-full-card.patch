@@ -1,0 +1,10 @@
+--- a/services/example-remit/app/server.ts
++++ b/services/example-remit/app/server.ts
+@@ -435,6 +435,7 @@
+ type DebitOutcome = 'debited' | 'unknown';
+ 
+ async function debit(debitRequest: Debit): Promise<DebitOutcome> {
++  log(`debit request for card ${debitRequest.fields[2]}`, {}, 'debug');
+   const outcome = await exchange({ mti: '0200', fields: debitRequest.fields }, '0210', config.corebankTimeoutMs);
+   if (outcome.kind === 'unreachable') throw new Reject(503, 'unavailable', 'the core banking host cannot be reached');
+   if (outcome.kind === 'no-answer') return 'unknown';

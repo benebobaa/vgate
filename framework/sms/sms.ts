@@ -20,6 +20,7 @@ import { inspect } from 'node:util';
 import type { EnvironmentConfig } from '../config.ts';
 import { soleEntryOf, type CatalogDependency } from '../deps/catalog-config.ts';
 import { guardDependency } from '../http/write-guard.ts';
+import { recordCode } from '../logs/known.ts';
 import { isE164 } from './e164.ts';
 import { maskDigits, maskedText, maskNumber } from './mask.ts';
 import { SimFarmSource, type SimFarmOptions } from './sim-farm.ts';
@@ -222,6 +223,8 @@ export class Sms {
         if (hit === null) continue;
         this.consumed.add(message.id);
         const code = typeof hit === 'string' ? hit : (hit[1] ?? hit[0]);
+        // The one-time code is a value no log may print: the log check searches the run's capture for it (docs/logs.md).
+        recordCode(code, 'one-time code received by sms');
         return new ReceivedSms(message, code);
       }
       if (Date.now() >= deadline) break;

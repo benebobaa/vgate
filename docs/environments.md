@@ -59,6 +59,8 @@ environments:
 - `app.ports: { iso8583: 8583 }` publishes further TCP ports of the app, by name, through the edge like the HTTP one;
   the tests resolve `{app.iso8583}` to `127.0.0.1:<host port>` (docs/terminals.md, for a service that is an ISO 8583
   host). A name is letters and digits, may not be `url` or `port`, and no port may repeat another of the app.
+- The app's standard output and error are captured while the environment is up and judged by the gate for sensitive
+  data and for a declared log contract (`logs:` in `service.yaml`; docs/logs.md).
 - Host ports are never written down: each run chooses free ones, so two runs (two pull requests on one runner, a
   laptop and its CI) never collide. A dependency with `ports:` is refused.
 - `faults: true` routes the app's calls to that dependency through the edge, on a proxy named after it; the tests slow
