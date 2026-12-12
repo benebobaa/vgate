@@ -2,7 +2,7 @@
 
 **Vendor-agnostic deterministic verification gate and guardrail harness for AI coding agents** — ship high-velocity PRs without degrading quality.
 
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![CI](https://github.com/benebobaa/vgate/actions/workflows/ci.yml/badge.svg)](https://github.com/benebobaa/vgate/actions/workflows/ci.yml) [![Release](https://img.shields.io/badge/release-v0.1.1-green.svg)](https://vgate.benelabs.tech/latest.json) [![MCP](https://img.shields.io/badge/MCP-stdio-purple.svg)](docs/cli.md)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![CI](https://github.com/benebobaa/vgate/actions/workflows/ci.yml/badge.svg)](https://github.com/benebobaa/vgate/actions/workflows/ci.yml) [![Release](https://img.shields.io/badge/release-v0.7.0-green.svg)](https://vgate.benelabs.tech/latest.json) [![MCP](https://img.shields.io/badge/MCP-stdio-purple.svg)](docs/cli.md)
 
 Works with **Claude Code**, **Cursor**, **Codex**, **Antigravity**, **OpenCode**, **Pi**, **OMP**, **GrokBot**, or any MCP client.
 
