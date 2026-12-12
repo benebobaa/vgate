@@ -265,6 +265,30 @@ export function runRoutes(api: Hono<AppEnv>, deps: Deps): void {
     });
   });
 
+  /**
+   * What a stranger needs to check a run without trusting this server's say-so (docs/trust.md, `vgate evidence
+   * verify`): the signed manifest exactly as the runner signed it, its `vgate.signature/1`, the runner's signature over
+   * the upload request, and the key id. The files are the run's own (`/runs/{id}/files/{sha256}`).
+   */
+  api.get('/runs/:runId/bundle', async (c) => {
+    const { run } = await runFor(c, db, 'runs.view');
+    const bundle = (
+      await db.query('SELECT id, manifest, signature, upload_signature, created_at FROM bundles WHERE id = $1', [
+        run.bundle_id,
+      ])
+    ).rows[0];
+    return c.json({
+      runId: run.id,
+      project: run.project_slug,
+      bundleId: bundle.id,
+      origin: run.runner_id ? 'runner' : 'manual',
+      receivedAt: iso(run.received_at),
+      manifest: bundle.manifest,
+      signature: bundle.signature ?? null,
+      upload: bundle.upload_signature ?? null,
+    });
+  });
+
   api.get('/runs/:runId/files/:sha256', async (c) => {
     const { run } = await runFor(c, db, 'runs.view');
     const sha256 = c.req.param('sha256');

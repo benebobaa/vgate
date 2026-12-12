@@ -1,0 +1,70 @@
+/* The trust receipt (docs/trust.md): a summary, then the facts behind it. Shares the paper layout of the printed reports. */
+.trust {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.trust-h {
+  margin: var(--space-4) 0 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+  break-after: avoid;
+}
+
+.trust-summary {
+  padding: var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md, 8px);
+  background: var(--surface-2);
+}
+
+.trust-summary .trust-h {
+  margin-top: 0;
+}
+
+.trust-summary__list,
+.trust-list {
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.trust-quote {
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-3);
+  border-left: 3px solid var(--line);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.trust-table td,
+.trust-table th {
+  vertical-align: top;
+}
+
+.trust-cmd {
+  margin: 0;
+  padding: var(--space-3);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md, 8px);
+  font-family: var(--font-mono, monospace);
+  font-size: var(--text-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media print {
+  .trust-summary,
+  .trust-table tr,
+  .trust-quote {
+    break-inside: avoid;
+  }
+
+  .trust-cmd {
+    background: none;
+  }
+}

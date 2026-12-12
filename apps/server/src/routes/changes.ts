@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { CHANGE_ID } from '../../../../packages/schema/bundle.ts';
 import { autoReproduce } from '../agents.ts';
 import { appendAudit } from '../audit.ts';
-import { projectFor, requireUser } from '../auth.ts';
+import { allowed, projectFor, requireUser } from '../auth.ts';
 import {
   changeFacts,
   changeHead,
@@ -16,6 +16,7 @@ import {
   type ChangeState,
 } from '../changes.ts';
 import { isUniqueViolation, transaction } from '../db.ts';
+import { buildReceipt } from '../receipt.ts';
 import { badRequest, conflict, HttpError, notFound } from '../errors.ts';
 import { GITHUB_CONTEXT, queueGithubStatus, secretBoxOf } from '../github.ts';
 import {
@@ -113,6 +114,18 @@ export function changeRoutes(api: Hono<AppEnv>, deps: Deps): void {
       incidents: incidents.rows.map(incidentJson),
       head,
     });
+  });
+
+  /**
+   * The trust receipt of a change (docs/trust.md): who wrote it, which runners judged and signed what, who approved
+   * what, and the audit entries that record it, with the newest anchor covering them. Only what the server holds.
+   */
+  api.get('/projects/:slug/changes/:changeId/receipt', async (c) => {
+    const project = await projectFor(c, db, slugParam(c), 'changes.view');
+    // The receipt embeds rows of the audit chain, so it shows them only to whoever may read the audit log directly
+    // (`audit.view`): everyone else gets the rest of the receipt and `audit.visible: false`, and the log is not queried.
+    const includeAudit = allowed(project.role, false, 'audit.view');
+    return c.json(await buildReceipt(db, project, changeIdParam(c), { includeAudit }));
   });
 
   api.get('/projects/:slug/kpis', async (c) => {

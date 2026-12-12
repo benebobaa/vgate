@@ -178,7 +178,14 @@ export function bundleRoutes(api: Hono<AppEnv>, deps: Deps): void {
 
     const { created, state } = await createBundle(
       db,
-      { manifest, projectId: runner.project_id, signature, runnerId: runner.id, uploaderId: null },
+      {
+        manifest,
+        projectId: runner.project_id,
+        signature,
+        runnerId: runner.id,
+        uploaderId: null,
+        upload: { keyId, date, bodySha256: bodySha, signature: requestSignature },
+      },
       limits,
       { type: 'runner', id: runner.id, name: runner.name },
     );

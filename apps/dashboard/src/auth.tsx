@@ -127,7 +127,7 @@ export const can = {
   manageRunners: (role: ProjectRole | null) => role === 'admin' || role === 'qa_lead',
   manageMembers: (role: ProjectRole | null) => role === 'admin',
   manageNotifications: (role: ProjectRole | null) => role === 'admin',
-  readAudit: (role: ProjectRole | null) => role === 'admin' || role === 'qa_lead',
+  readAudit: (role: ProjectRole | null) => role === 'admin' || role === 'qa_lead' || role === 'auditor',
   /** Queue and cancel agent jobs (docs/agents.md). */
   runAgents: (role: ProjectRole | null) => role === 'engineer' || role === 'qa_lead' || role === 'admin',
   /** The stop switch: stop or resume all agent work. */

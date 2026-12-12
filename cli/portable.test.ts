@@ -105,6 +105,21 @@ describe('the runtime bundle', () => {
     assert.ok(!Object.keys(files).some((path) => /(^|\/)(node_modules|\.DS_Store|services)(\/|$)/.test(path)));
   });
 
+  it('refuses a file that is not UTF-8 text, which the binary could not carry unchanged', () => {
+    const src = mkdtempSync(join(tmpdir(), 'vgate-runtime-bin-'));
+    try {
+      for (const entry of RUNTIME_PATHS)
+        if (entry.includes('.')) writeFileSync(join(src, entry), '{}');
+        else mkdirSync(join(src, entry), { recursive: true });
+      writeFileSync(join(src, 'cli', 'ok.txt'), 'plain');
+      assert.doesNotThrow(() => bundleRuntime(src));
+      writeFileSync(join(src, 'cli', 'stamp.tsr'), Buffer.from([0x30, 0x82, 0x07, 0x93, 0xff, 0xfe]));
+      assert.throws(() => bundleRuntime(src), /cli\/stamp\.tsr is not UTF-8 text/);
+    } finally {
+      rmSync(src, { recursive: true, force: true });
+    }
+  });
+
   it('hashes content and paths, so a changed file is another runtime', () => {
     assert.equal(hashFiles({ a: '1', b: '2' }), hashFiles({ b: '2', a: '1' }));
     assert.notEqual(hashFiles({ a: '1' }), hashFiles({ a: '2' }));

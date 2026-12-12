@@ -48,6 +48,8 @@ export function runnerJson(row: any) {
     name: row.name,
     keyId: row.key_id,
     project: row.project_slug,
+    // The public key (PEM, Ed25519): what anyone checks this runner's signatures with (docs/trust.md).
+    publicKey: row.public_key,
     enrolledAt: iso(row.enrolled_at),
     enrolledBy: row.enrolled_by_name ?? null,
     lastSeenAt: iso(row.last_seen_at),
@@ -170,6 +172,39 @@ export function runnerRoutes(api: Hono<AppEnv>, deps: Deps): void {
       [project.id],
     );
     return c.json({ items: rows.map(runnerJson) });
+  });
+
+  /**
+   * Every key that ever signed for the project, ephemeral CI keys and revoked ones included, with the dates that bound
+   * when each was valid: what `vgate evidence verify --server` checks signatures against when the operator publishes no
+   * key file of its own. `?keyId=` names one. The registry is this server's word; a key file the operator publishes
+   * elsewhere is the independent check (docs/trust.md).
+   */
+  api.get('/projects/:slug/runner-keys', async (c) => {
+    const project = await projectFor(c, db, slugParam(c), 'runners.view');
+    const keyId = c.req.query('keyId');
+    if (keyId !== undefined && (keyId.length < 1 || keyId.length > 200)) throw badRequest('keyId is not valid.');
+    const { rows } = await db.query(
+      `${RUNNER_SELECT} WHERE r.project_id = $1 AND ($2::text IS NULL OR r.key_id = $2)
+        ORDER BY r.enrolled_at DESC LIMIT 200`,
+      [project.id, keyId ?? null],
+    );
+    return c.json({
+      items: rows.map((row: any) => {
+        // An ephemeral key past its expiry is as good as revoked from that moment (runnerByKeyId).
+        const revokedAt = row.revoked_at ?? (row.expired ? row.expires_at : null);
+        return {
+          keyId: row.key_id,
+          algorithm: 'ed25519' as const,
+          publicKey: row.public_key,
+          runner: row.name,
+          ci: row.ci_identity_id !== null,
+          notBefore: iso(row.enrolled_at),
+          notAfter: iso(row.expires_at),
+          revokedAt: iso(revokedAt),
+        };
+      }),
+    });
   });
 
   api.delete('/projects/:slug/runners/:runnerId', async (c) => {

@@ -22,8 +22,12 @@ info:
     - CI credentials (docs/stages.md): `POST /ci/token-exchange` trades a CI job's OIDC ID token and a fresh public key
       for an ephemeral runner (at most 1 hour) that signs requests exactly like an enrolled runner; it may push only to
       its identity's `pushStages`, create releases only with `canCreateReleases`, promote only to `canPromote`.
-    - Read tokens: `Authorization: Bearer vgr_...` acts as a read-only stakeholder of one project, on GET requests of
-      that project only (403 for any other method, project or instance route; 401 when expired or revoked).
+    - Read tokens: `Authorization: Bearer vgr_...` acts as a read-only stakeholder (or, when issued with `role:
+      auditor`, auditor) of one project, on GET requests of that project only (403 for any other method, project or
+      instance route; 401 when expired or revoked).
+    - Audit tokens (docs/trust.md): `Authorization: Bearer vga_...`, issued by an instance admin, read the audit chain
+      (`GET /audit/head`, `/audit/verify`, `/audit/entries`, `/audit/anchors`) and report an anchor back
+      (`POST /audit/anchors`). Every other request is a 403; 401 when expired or revoked.
     - Limits: 429 `rate_limited` when too many sign-ins failed (per account and address pair; per address, an IPv6
       address by its /64), when too many uploads are being read at once, or when a runner or uploader has too many
       pending bundles; 413 `too_large` past a body limit or the project's storage quota. A JSON body must arrive
@@ -594,6 +598,26 @@ paths:
                 },
             }
         '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/runner-keys:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      tags: [runners]
+      summary: >-
+        Every key that signed for the project, ephemeral CI keys and revoked ones included, with the dates that bound
+        when each was valid (docs/trust.md). The registry is this server's word; a key file the operator publishes
+        elsewhere is the independent check.
+      parameters: [{ name: keyId, in: query, schema: { type: string, maxLength: 200 } }]
+      responses:
+        '200':
+          description: keys
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties: { items: { type: array, items: { $ref: '#/components/schemas/RunnerKey' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /projects/{slug}/runners/{runnerId}:
     parameters:
       [
@@ -802,6 +826,17 @@ paths:
             content: { application/json: { schema: { $ref: '#/components/schemas/RunDetail' } } },
           }
         '404': { $ref: '#/components/responses/Error' }
+  /runs/{runId}/bundle:
+    parameters: [{ $ref: '#/components/parameters/RunId' }]
+    get:
+      tags: [runs]
+      summary: >-
+        What a stranger needs to check a run (docs/trust.md, `vgate evidence verify`): the signed manifest exactly as
+        the runner signed it, its `vgate.signature/1`, and the runner's signature over the upload request. The files
+        are the run's own (`/runs/{runId}/files/{sha256}`).
+      responses:
+        '200': { description: the bundle, content: { application/json: { schema: { $ref: '#/components/schemas/RunBundle' } } } }
+        '404': { $ref: '#/components/responses/Error' }
   /runs/{runId}/files/{sha256}:
     parameters: [{ $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/Sha256' }]
     get:
@@ -912,8 +947,9 @@ paths:
     get:
       tags: [audit]
       summary: >-
-        The chain's newest entry (instance admin). Keep it outside the database (a ticket, a signed mail, another
-        system) and pass it back to /audit/verify: deleting the newest entries or rewriting the whole chain is caught.
+        The chain's newest entry (instance admin or audit token). Keep it outside the database (`vgate audit anchor`
+        writes it to a place the operator controls) and pass it back to /audit/verify: deleting the newest entries or
+        rewriting the whole chain is caught.
       responses:
         '200':
           description: the head (seq 0 and 64 zeros for an empty log)
@@ -929,7 +965,7 @@ paths:
   /audit/verify:
     get:
       tags: [audit]
-      summary: Recompute the whole hash chain (instance admin), optionally against an exported head
+      summary: Recompute the whole hash chain (instance admin or audit token), optionally against an exported head
       parameters:
         - {
             name: seq,
@@ -958,6 +994,84 @@ paths:
                     }
         '400': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
+  /audit/entries:
+    get:
+      tags: [audit]
+      summary: >-
+        The chain itself, oldest first (instance admin or audit token): every field an entry's hash covers and its link
+        to the previous entry, so anyone can recompute the chain without trusting the server's own /audit/verify
+        (`vgate audit verify`). Entry numbers can skip (a number is taken before its transaction may roll back); the
+        links, not the numbers, make the chain.
+      parameters:
+        - { name: after, in: query, schema: { type: integer, minimum: 0 }, description: 'only entries after this number (default 0: from the start)' }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 1000 } }
+      responses:
+        '200':
+          description: a page of entries
+          content: { application/json: { schema: { $ref: '#/components/schemas/AuditEntriesPage' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /audit/anchors:
+    get:
+      tags: [audit]
+      summary: Anchors reported back to this server, newest first (instance admin or audit token)
+      parameters: [{ $ref: '#/components/parameters/Limit' }]
+      responses:
+        '200':
+          description: anchors
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties: { items: { type: array, items: { $ref: '#/components/schemas/AuditAnchor' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    post:
+      tags: [audit]
+      summary: >-
+        Report an anchor (instance admin or audit token): the head somebody wrote down outside the server. Accepted only
+        when this server's chain has exactly that hash at that seq (409 otherwise). Audited as `audit.anchor_reported`.
+        Information for the trust receipt, not proof: the proof is the anchor kept outside.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/AuditAnchorInput' } } }
+      responses:
+        '200': { description: this anchor was already reported, content: { application/json: { schema: { $ref: '#/components/schemas/AuditAnchor' } } } }
+        '201': { description: recorded, content: { application/json: { schema: { $ref: '#/components/schemas/AuditAnchor' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /audit/tokens:
+    get:
+      tags: [audit]
+      summary: Audit tokens, without their secrets (instance admin)
+      responses:
+        '200':
+          description: tokens
+          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/AuditToken' } } } }
+        '403': { $ref: '#/components/responses/Error' }
+    post:
+      tags: [audit]
+      summary: >-
+        Create an audit token (instance admin): read access to the audit chain for whoever anchors and verifies it from
+        outside the server's operators. The token is in this answer only. Audited as `audit_token.created`.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/AuditTokenInput' } } }
+      responses:
+        '201': { description: created, content: { application/json: { schema: { $ref: '#/components/schemas/AuditTokenCreated' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /audit/tokens/{tokenId}:
+    parameters: [{ $ref: '#/components/parameters/TokenId' }]
+    delete:
+      tags: [audit]
+      summary: Revoke an audit token (instance admin). Audited as `audit_token.revoked`.
+      responses:
+        '204': { description: revoked }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
 
   /projects/{slug}/changes:
     parameters: [{ $ref: '#/components/parameters/Slug' }]
@@ -1002,6 +1116,22 @@ paths:
             description: the change,
             content: { application/json: { schema: { $ref: '#/components/schemas/ChangeDetail' } } },
           }
+        '404': { $ref: '#/components/responses/Error' }
+  /projects/{slug}/changes/{changeId}/receipt:
+    parameters: [{ $ref: '#/components/parameters/Slug' }, { $ref: '#/components/parameters/ChangeId' }]
+    get:
+      tags: [changes]
+      summary: The trust receipt of a change (`vgate.trust-receipt/1`, docs/trust.md)
+      description: |
+        One document that shows the whole chain of trust of a change: who wrote it (the author claim, and whether
+        `vgate decide` attested it), every run that judged it with its runner, agent family, vgate version and
+        signature (checked when the evidence arrived), the guard findings and who approved each, the human sign-offs
+        with role and comment, overrides of an agent's failed verification, acceptance criteria and mutation scores,
+        links to the evidence and the agent's transcript, and, for admins, QA leads and auditors only (`audit.visible`),
+        the audit entries about the change with their `seq` and `hash` and the newest anchor covering them. Only facts the server holds or verified: an agent's notes are
+        labelled `by: agent`, a person's comment `by: human`.
+      responses:
+        '200': { description: the receipt, content: { application/json: { schema: { $ref: '#/components/schemas/TrustReceipt' } } } }
         '404': { $ref: '#/components/responses/Error' }
   /projects/{slug}/kpis:
     parameters: [{ $ref: '#/components/parameters/Slug' }]
@@ -1634,7 +1764,12 @@ components:
         checks: { type: object, additionalProperties: { type: string } }
 
     InstanceRole: { type: string, enum: [admin, member] }
-    ProjectRole: { type: string, enum: [admin, qa_lead, engineer, stakeholder] }
+    ProjectRole:
+      type: string
+      enum: [admin, qa_lead, engineer, stakeholder, auditor]
+      description: >-
+        `auditor` (docs/trust.md) reads the project's audit log, runs and their evidence, changes (with their trust
+        receipts), runners' public keys and releases, and nothing else: no sign-off, no upload, no stats, no settings.
     Locale: { type: string, enum: [id, en] }
     User:
       type: object
@@ -1734,12 +1869,13 @@ components:
         project: { type: string }
     Runner:
       type: object
-      required: [id, name, keyId, project, enrolledAt, revoked]
+      required: [id, name, keyId, project, publicKey, enrolledAt, revoked]
       properties:
         id: { type: string, format: uuid }
         name: { type: string }
         keyId: { type: string }
         project: { type: string }
+        publicKey: { type: string, description: 'The Ed25519 public key (PEM, SubjectPublicKeyInfo) its signatures are checked with.' }
         enrolledAt: { type: string, format: date-time }
         enrolledBy: { type: [string, 'null'], description: user name }
         lastSeenAt: { type: [string, 'null'], format: date-time }
@@ -3167,12 +3303,17 @@ components:
       properties:
         name: { type: string, minLength: 1, maxLength: 100 }
         expiresInDays: { type: integer, minimum: 1, maximum: 365 }
+        role:
+          type: string
+          enum: [stakeholder, auditor]
+          description: Who the token acts as, read-only either way; stakeholder when left out. An auditor token reaches what the auditor role does (docs/trust.md).
     ReadToken:
       type: object
-      required: [id, name, createdBy, createdAt, expiresAt, lastUsedAt, revokedAt]
+      required: [id, name, role, createdBy, createdAt, expiresAt, lastUsedAt, revokedAt]
       properties:
         id: { type: string, format: uuid }
         name: { type: string }
+        role: { type: string, enum: [stakeholder, auditor] }
         createdBy: { type: string }
         createdAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
@@ -3185,3 +3326,379 @@ components:
           required: [token]
           properties:
             token: { type: string, pattern: '^vgr_[A-Za-z0-9_-]{43}$', description: shown once }
+    AuditChainEntry:
+      type: object
+      required: [seq, at, projectId, actor, action, target, details, prevHash, hash]
+      description: An entry with everything its hash covers (docs/trust.md).
+      properties:
+        seq: { type: integer }
+        at: { type: string, format: date-time }
+        projectId: { type: [string, 'null'], format: uuid }
+        actor:
+          type: object
+          required: [type]
+          properties:
+            type: { type: string, enum: [user, runner, system] }
+            id: { type: string }
+            name: { type: string }
+        action: { type: string }
+        target: { type: string }
+        details: { type: object, additionalProperties: true }
+        prevHash: { type: string, pattern: '^[0-9a-f]{64}$' }
+        hash: { type: string, pattern: '^[0-9a-f]{64}$' }
+    AuditEntriesPage:
+      type: object
+      required: [items, head, done]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/AuditChainEntry' } }
+        head:
+          type: object
+          required: [seq, hash]
+          properties:
+            seq: { type: integer }
+            hash: { type: string, pattern: '^[0-9a-f]{64}$' }
+        done: { type: boolean, description: the page reached the head }
+    AuditAnchorInput:
+      type: object
+      required: [seq, hash, at]
+      additionalProperties: false
+      properties:
+        seq: { type: integer, minimum: 1 }
+        hash: { type: string, pattern: '^[0-9a-f]{64}$' }
+        at: { type: string, format: date-time, description: when the anchoring job wrote the anchor (its clock) }
+        location: { type: string, maxLength: 200, description: 'a label for where it is kept; never a credential' }
+        tsa: { type: string, maxLength: 300, description: the timestamp authority of an RFC 3161 token kept with it }
+    AuditAnchor:
+      type: object
+      required: [id, seq, hash, anchoredAt, reportedAt, location, tsa, reportedBy]
+      properties:
+        id: { type: string, format: uuid }
+        seq: { type: integer }
+        hash: { type: string, pattern: '^[0-9a-f]{64}$' }
+        anchoredAt: { type: string, format: date-time }
+        reportedAt: { type: string, format: date-time }
+        location: { type: [string, 'null'] }
+        tsa: { type: [string, 'null'] }
+        reportedBy:
+          type: object
+          required: [type, name]
+          properties:
+            type: { type: string, enum: [user, audit_token] }
+            name: { type: [string, 'null'] }
+    AuditTokenInput:
+      type: object
+      required: [name, expiresInDays]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        expiresInDays: { type: integer, minimum: 1, maximum: 365 }
+    AuditToken:
+      type: object
+      required: [id, name, createdBy, createdAt, expiresAt, lastUsedAt, revokedAt]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        lastUsedAt: { type: [string, 'null'], format: date-time }
+        revokedAt: { type: [string, 'null'], format: date-time }
+    AuditTokenCreated:
+      allOf:
+        - { $ref: '#/components/schemas/AuditToken' }
+        - type: object
+          required: [token]
+          properties:
+            token: { type: string, pattern: '^vga_[A-Za-z0-9_-]{43}$', description: shown once }
+    RunBundle:
+      type: object
+      required: [runId, project, bundleId, origin, receivedAt, manifest, signature, upload]
+      properties:
+        runId: { type: string, format: uuid }
+        project: { type: string }
+        bundleId: { type: string, format: uuid }
+        origin: { type: string, enum: [runner, manual] }
+        receivedAt: { type: string, format: date-time }
+        manifest: { $ref: '#/components/schemas/BundleManifest' }
+        signature:
+          type: [object, 'null']
+          additionalProperties: true
+          description: 'the manifest''s vgate.signature/1 (null for a manual bundle)'
+        upload:
+          type:
+            - object
+            - 'null'
+          required: [keyId, date, bodySha256, signature]
+          properties:
+            keyId: { type: string }
+            date: { type: string }
+            bodySha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+            signature: { type: string, description: 'base64 Ed25519 over `POST /api/v1/bundles <date> <bodySha256>`' }
+          description: the runner's signature over the upload request; null for a manual bundle and for bundles uploaded before the server kept it
+    RunnerKey:
+      type: object
+      required: [keyId, algorithm, publicKey, runner, ci, notBefore, notAfter, revokedAt]
+      properties:
+        keyId: { type: string }
+        algorithm: { type: string, enum: [ed25519] }
+        publicKey: { type: string, description: PEM, SubjectPublicKeyInfo }
+        runner: { type: string }
+        ci: { type: boolean, description: an ephemeral CI credential }
+        notBefore: { type: string, format: date-time }
+        notAfter: { type: [string, 'null'], format: date-time }
+        revokedAt: { type: [string, 'null'], format: date-time }
+    TrustReceipt:
+      type: object
+      required: [schema, generatedAt, project, change, author, runs, guard, approvals, overrides, releases, criteria, mutation, agentNotes, audit, summary]
+      properties:
+        schema: { type: string, enum: ['vgate.trust-receipt/1'] }
+        generatedAt: { type: string, format: date-time }
+        project:
+          type: object
+          required: [slug, name]
+          properties: { slug: { type: string }, name: { type: string } }
+        change:
+          allOf:
+            - { $ref: '#/components/schemas/ChangeSummary' }
+            - type: object
+              required: [headSha, head]
+              properties:
+                headSha: { type: [string, 'null'] }
+                head: { type: [object, 'null'], additionalProperties: true }
+        author: { $ref: '#/components/schemas/ReceiptAuthor' }
+        runs: { type: array, items: { $ref: '#/components/schemas/ReceiptRun' } }
+        guard:
+          type: object
+          required: [findings, total, approved, approvers]
+          properties:
+            findings: { type: array, items: { $ref: '#/components/schemas/ReceiptFinding' } }
+            total: { type: integer }
+            approved: { type: integer }
+            approvers:
+              type: array
+              items:
+                type: object
+                required: [name, role]
+                properties: { name: { type: string }, role: { type: string } }
+        approvals: { type: array, items: { $ref: '#/components/schemas/ReceiptApproval' } }
+        overrides: { type: array, items: { $ref: '#/components/schemas/ReceiptApproval' } }
+        releases:
+          type: array
+          items:
+            type: object
+            required: [version, commit, signOffs]
+            properties:
+              version: { type: string }
+              commit: { type: string }
+              signOffs:
+                type: array
+                items:
+                  type: object
+                  required: [stage, decision, role, by, user, comment, at]
+                  properties:
+                    stage: { type: string }
+                    decision: { type: string, enum: [approve, reject] }
+                    role: { type: string }
+                    by: { type: string, enum: [human] }
+                    user: { type: object, required: [name], properties: { name: { type: string } } }
+                    comment: { type: [string, 'null'], description: 'a person''s words' }
+                    at: { type: string, format: date-time }
+        criteria:
+          type: array
+          items:
+            type: object
+            required: [service, runId, summary]
+            properties:
+              service: { type: string }
+              runId: { type: string, format: uuid }
+              summary: { $ref: '#/components/schemas/CriteriaSummary' }
+        mutation:
+          type: array
+          items:
+            type: object
+            required: [service, runId, state, score, threshold]
+            properties:
+              service: { type: string }
+              runId: { type: string, format: uuid }
+              state: { type: [string, 'null'] }
+              score: { type: [number, 'null'] }
+              threshold: { type: [number, 'null'] }
+        agentNotes:
+          type: array
+          description: the agent's own words, never facts
+          items:
+            type: object
+            required: [by, runId, text]
+            properties:
+              by: { type: string, enum: [agent] }
+              runId: { type: string, format: uuid }
+              text: { type: string }
+        audit:
+          type: object
+          required: [visible, entries, anchoredEntries, anchor, firstAnchor]
+          properties:
+            visible:
+              type: boolean
+              description: >-
+                true when the caller may read the audit log on its own (`audit.view`: admin, qa_lead, auditor); false
+                for everyone else, and then `entries` is empty, `anchor` and `firstAnchor` are null, `anchoredEntries` is 0
+                and `summary.anchoredAt` is null (nothing of the log is read for them)
+            entries:
+              type: array
+              items:
+                type: object
+                required: [seq, at, action, actor, target, hash]
+                properties:
+                  seq: { type: integer }
+                  at: { type: string, format: date-time }
+                  action: { type: string }
+                  actor:
+                    type: object
+                    required: [type]
+                    properties: { type: { type: string }, name: { type: string } }
+                  target: { type: string }
+                  hash: { type: string }
+            anchoredEntries: { type: integer, description: entries at or below the highest anchor reported }
+            anchor: { oneOf: [{ $ref: '#/components/schemas/AuditAnchor' }, { type: 'null' }], description: the newest anchor covering all the entries }
+            firstAnchor: { oneOf: [{ $ref: '#/components/schemas/AuditAnchor' }, { type: 'null' }], description: the first anchor that covered them }
+        summary:
+          type: object
+          required: [author, runners, signatures, guardFindings, overrides, anchoredAt]
+          properties:
+            author:
+              type: object
+              required: [kind, family, model, attested]
+              properties:
+                kind: { type: string, enum: [agent, human, unknown] }
+                family: { type: [string, 'null'] }
+                model: { type: [string, 'null'] }
+                attested: { type: boolean }
+            runners:
+              type: array
+              items:
+                type: object
+                required: [name, agentFamily]
+                properties: { name: { type: string }, agentFamily: { type: [string, 'null'] } }
+            signatures:
+              type: object
+              required: [verified, total]
+              properties: { verified: { type: integer }, total: { type: integer } }
+            guardFindings:
+              type: object
+              required: [total, approved, approvers]
+              properties:
+                total: { type: integer }
+                approved: { type: integer }
+                approvers:
+                  type: array
+                  items:
+                    type: object
+                    required: [name, role]
+                    properties: { name: { type: string }, role: { type: string } }
+            overrides: { type: integer }
+            anchoredAt: { type: [string, 'null'], format: date-time }
+    ReceiptAuthor:
+      type: object
+      required: [kind, family, harness, model, sessionId, source, attested, runId]
+      properties:
+        kind: { type: string, enum: [agent, human, unknown], description: "`human` only means no agent harness was detected in the author's environment" }
+        family: { type: [string, 'null'] }
+        harness: { type: [string, 'null'] }
+        model: { type: [string, 'null'] }
+        sessionId: { type: [string, 'null'] }
+        source: { type: string, enum: [decision, claim, none] }
+        attested: { type: boolean, description: '`vgate decide` verified the claim''s signature and tree' }
+        runId: { type: [string, 'null'], format: uuid }
+    ReceiptRun:
+      type: object
+      required: [id, kind, title, service, stage, outcome, verdict, commit, receivedAt, vgateVersion, origin, agent, signature, approval, transcript, evidence]
+      properties:
+        id: { type: string, format: uuid }
+        kind: { $ref: '#/components/schemas/BundleKind' }
+        title: { type: string }
+        service: { type: [string, 'null'] }
+        stage: { type: string }
+        outcome: { $ref: '#/components/schemas/Outcome' }
+        verdict: { type: string }
+        commit: { type: [string, 'null'] }
+        receivedAt: { type: string, format: date-time }
+        vgateVersion: { type: string }
+        origin:
+          type: object
+          required: [type]
+          properties:
+            type: { type: string, enum: [runner, ci, manual] }
+            runner: { type: string }
+            runnerRevoked: { type: boolean }
+            ciIdentity: { type: string }
+            user: { type: [string, 'null'] }
+        agent:
+          type: [object, 'null']
+          properties:
+            family: { type: [string, 'null'] }
+            harness: { type: [string, 'null'] }
+            model: { type: [string, 'null'] }
+        signature:
+          type: object
+          required: [signed]
+          properties:
+            signed: { type: boolean }
+            algorithm: { type: string }
+            keyId: { type: [string, 'null'] }
+            signedAt: { type: [string, 'null'] }
+            verifiedAtUpload: { type: boolean }
+            uploadSignatureStored: { type: boolean }
+        approval: { type: string, enum: [none, approved, rejected] }
+        transcript:
+          type: [object, 'null']
+          properties:
+            path: { type: string }
+            sha256: { type: string }
+            size: { type: integer }
+            url: { type: string }
+        evidence:
+          type: object
+          required: [documents, files]
+          properties:
+            documents:
+              type: array
+              items:
+                type: object
+                required: [path, schema, sha256, url]
+                properties:
+                  path: { type: string }
+                  schema: { type: [string, 'null'] }
+                  sha256: { type: string }
+                  url: { type: string }
+            files: { type: integer }
+    ReceiptFinding:
+      type: object
+      required: [runId, runKind, service, rule, file, detail, status, approvedBy]
+      properties:
+        runId: { type: string, format: uuid }
+        runKind: { type: string }
+        service: { type: [string, 'null'] }
+        rule: { type: string }
+        file: { type: string }
+        detail: { type: string }
+        status: { type: string, enum: [approved, rejected, unreviewed] }
+        approvedBy:
+          type: array
+          items:
+            type: object
+            required: [name, role, at]
+            properties: { name: { type: string }, role: { type: string }, at: { type: string, format: date-time } }
+    ReceiptApproval:
+      type: object
+      required: [runId, runKind, decision, role, by, user, comment, at, acknowledgesMissing, overrulesAgent]
+      properties:
+        runId: { type: string, format: uuid }
+        runKind: { type: string }
+        decision: { type: string, enum: [approve, reject] }
+        role: { type: string }
+        by: { type: string, enum: [human] }
+        user: { type: object, required: [id, name], properties: { id: { type: string, format: uuid }, name: { type: string } } }
+        comment: { type: [string, 'null'], description: 'a person''s words' }
+        at: { type: string, format: date-time }
+        acknowledgesMissing: { type: boolean }
+        overrulesAgent: { type: boolean }
