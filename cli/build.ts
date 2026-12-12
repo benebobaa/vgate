@@ -20,7 +20,16 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
@@ -35,6 +44,7 @@ import {
   versionDir,
   type Platform,
 } from './release-config.ts';
+import { XMLLINT_FILES } from '../framework/xml/xmllint.ts';
 import { readSkills } from './skills.ts';
 import { paxRecords } from './tar.ts';
 
@@ -71,8 +81,24 @@ async function extraConstants(): Promise<Record<string, string>> {
   return mod.buildDefines ? await mod.buildDefines(root) : {};
 }
 
+/**
+ * xmllint-wasm's run-time files (framework/xml/xmllint.ts): a binary writes them to its cache on first use, because the
+ * package loads them from beside itself, which inside a binary is a path of the build machine.
+ */
+function embeddedXmllint(): string {
+  const dir = realpathSync(join(root, 'node_modules', 'xmllint-wasm'));
+  const files: Record<string, string> = {};
+  for (const name of XMLLINT_FILES) {
+    const file = join(dir, name);
+    if (!existsSync(file)) die(`xmllint-wasm has no ${name} in ${dir}: the binary could not validate XML`);
+    files[name] = readFileSync(file).toString('base64');
+  }
+  return JSON.stringify(files);
+}
+
 const constants: Record<string, string> = {
   VGATE_SKILLS: JSON.stringify(skills),
+  VGATE_XMLLINT: embeddedXmllint(),
   VGATE_VERSION: version,
   ...(await extraConstants()),
 };
@@ -96,6 +122,41 @@ const mainImport = relative(buildDir, join(root, 'cli', 'main.ts'))
   .join('/');
 writeFileSync(join(buildDir, 'entry.ts'), `import './constants.ts';\nimport '${mainImport}';\n`);
 
+// ssh2 (SFTP drift and record) loads these native addons only optionally, inside try/catch, and works without them;
+// a compiled binary cannot carry another platform's addon anyway.
+const EXTERNAL = ['--external', 'cpu-features'];
+
+/** What the binaries say instead of the checkout's absolute path (which names the builder's home directory). */
+const NEUTRAL_ROOT = '/vgate';
+
+/**
+ * The checkout's absolute paths: its root, and the directory its node_modules really lives in (a worktree may link
+ * node_modules to another checkout). Longest first, so a nested path is replaced whole.
+ */
+function checkoutPaths(): string[] {
+  const paths = new Set([root]);
+  const modules = join(root, 'node_modules');
+  if (existsSync(modules)) paths.add(dirname(realpathSync(modules)));
+  return [...paths].sort((a, b) => b.length - a.length);
+}
+
+let bundled: string | undefined;
+/**
+ * The CLI bundled once, with the checkout's absolute path replaced. Bundling inlines `__filename` and `__dirname` of
+ * CommonJS dependencies as text (ssh2, xmllint-wasm), so a binary built in a home directory would publish that path.
+ * Those paths do not exist on a user's machine either way; `import.meta.*` stays a runtime expression and is unchanged.
+ */
+function bundle(): string {
+  if (bundled) return bundled;
+  const out = join(buildDir, 'bundle.js');
+  run('bun', ['build', '--target', 'bun', ...EXTERNAL, join(buildDir, 'entry.ts'), '--outfile', out]);
+  let text = readFileSync(out, 'utf8');
+  for (const prefix of checkoutPaths()) text = text.split(prefix).join(NEUTRAL_ROOT);
+  writeFileSync(out, text);
+  bundled = out;
+  return out;
+}
+
 function compile(outfile: string, bunTarget?: string): void {
   mkdirSync(dirname(outfile), { recursive: true });
   run('bun', [
@@ -104,15 +165,16 @@ function compile(outfile: string, bunTarget?: string): void {
     // The gate must give the same answer everywhere: no stray .env or bunfig.toml of the cwd may change it.
     '--no-compile-autoload-dotenv',
     '--no-compile-autoload-bunfig',
-    // ssh2 (SFTP drift and record) loads these native addons only optionally, inside try/catch, and works without
-    // them; a compiled binary cannot carry another platform's addon anyway.
-    '--external',
-    'cpu-features',
+    ...EXTERNAL,
     ...(bunTarget ? ['--target', bunTarget] : []),
-    join(buildDir, 'entry.ts'),
+    bundle(),
     '--outfile',
     outfile,
   ]);
+  const binary = readFileSync(outfile);
+  for (const prefix of checkoutPaths())
+    if (binary.includes(prefix))
+      die(`${relative(root, outfile)} still carries the path ${prefix}: refusing to ship it`);
   // Apple Silicon refuses to run an unsigned arm64 binary; an ad-hoc signature is enough for a curl-installed tool.
   if (bunTarget?.startsWith('bun-darwin') && process.platform === 'darwin') {
     run('codesign', ['--force', '--sign', '-', outfile]);
