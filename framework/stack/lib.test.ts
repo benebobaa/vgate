@@ -181,6 +181,8 @@ describe('app_up (framework/stack/lib.sh)', () => {
     const second = appUp(port);
     assert.equal(second.status, 0, second.stdout + second.stderr);
     assert.match(second.stdout, /already UP/);
+    appStop();
+    await waitGone(`http://127.0.0.1:${port}/health`);
   });
 
   it('status does not vouch for the build of an app it did not start', { skip: !hasLsof }, async () => {
@@ -271,6 +273,9 @@ describe('app_up (framework/stack/lib.sh)', () => {
       assert.equal(again.status, 0, again.stdout + again.stderr);
       assert.match(again.stdout, /Starting t/);
       assert.doesNotMatch(again.stdout, /already UP/);
+      // Stop it here: the next case overwrites the pid file, after which nothing would find this app again.
+      appStop();
+      await waitGone(`http://127.0.0.1:${port}/health`);
     },
   );
 
