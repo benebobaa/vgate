@@ -13,7 +13,7 @@
 import { readFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { DOMParser, XMLSerializer, type Document, type Element, type Node } from '@xmldom/xmldom';
-import { validateXML } from 'xmllint-wasm';
+import { xmllint } from './xmllint.ts';
 
 const ELEMENT_NODE = 1;
 
@@ -191,6 +191,7 @@ export async function validateXsd(xml: string, schemaPath: string | SchemaSet): 
     return [(error as Error).message];
   }
   const rootName = basename(set.root);
+  const validateXML = await xmllint();
   const result = await validateXML({
     xml: { fileName: 'message.xml', contents: xml },
     schema: set.files.find((f) => f.fileName === rootName)!,
