@@ -21,23 +21,32 @@ async function produce(
   messages: Array<{ text: string; properties?: object }>,
 ): Promise<void> {
   const socket = new WebSocket(`${wsUrl}/ws/v2/producer/${topic}`);
+  // At most WINDOW messages unacknowledged: the proxy's producer queue holds about 1000 pending sends, and a burst
+  // written all at once overflows it on a slow runner ("Producer send queue is full").
+  const WINDOW = 200;
   await new Promise<void>((resolve, reject) => {
+    let sent = 0;
     let acked = 0;
-    socket.addEventListener('error', () => reject(new Error('producer socket error')));
-    socket.addEventListener('open', () => {
-      for (const [i, m] of messages.entries())
+    const sendUpTo = () => {
+      while (sent < messages.length && sent - acked < WINDOW) {
+        const m = messages[sent];
         socket.send(
           JSON.stringify({
             payload: Buffer.from(m.text).toString('base64'),
             properties: m.properties ?? {},
-            context: String(i),
+            context: String(sent),
           }),
         );
-    });
+        sent += 1;
+      }
+    };
+    socket.addEventListener('error', () => reject(new Error('producer socket error')));
+    socket.addEventListener('open', sendUpTo);
     socket.addEventListener('message', (event) => {
       const frame = JSON.parse(String(event.data)) as { result: string; errorMsg?: string };
       if (frame.result !== 'ok') return reject(new Error(frame.errorMsg ?? frame.result));
       if (++acked === messages.length) resolve();
+      else sendUpTo();
     });
   });
   socket.close();
