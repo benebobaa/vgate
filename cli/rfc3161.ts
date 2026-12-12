@@ -169,6 +169,7 @@ const OID = {
   contentType: '1.2.840.113549.1.9.3',
   messageDigest: '1.2.840.113549.1.9.4',
   timeStamping: '1.3.6.1.5.5.7.3.8',
+  extKeyUsage: '2.5.29.37',
   rsaEncryption: '1.2.840.113549.1.1.1',
   sha256WithRsa: '1.2.840.113549.1.1.11',
   sha384WithRsa: '1.2.840.113549.1.1.12',
@@ -387,12 +388,44 @@ function issuedBy(cert: X509Certificate, issuer: X509Certificate, at: Date): boo
 }
 const validAt = (cert: X509Certificate, at: Date) => cert.validFromDate <= at && at <= cert.validToDate;
 
+/** Whether the certificate's extended key usage extension (2.5.29.37) is marked critical. */
+function ekuCritical(cert: X509Certificate): boolean {
+  try {
+    const buf = Buffer.from(cert.raw);
+    const tbs = expect(children(buf, readTlv(buf, 0))[0], 0x30, 'tbsCertificate');
+    const wrapped = children(buf, tbs).find((t) => t.tag === 0xa3);
+    if (!wrapped) return false;
+    for (const ext of children(buf, expect(children(buf, wrapped)[0], 0x30, 'extensions'))) {
+      const f = children(buf, ext);
+      if (oid(buf, f[0]) !== OID.extKeyUsage) continue;
+      return f.length === 3 && f[1].tag === 0x01 && content(buf, f[1])[0] !== 0;
+    }
+  } catch {
+    /* an unreadable certificate is not critical */
+  }
+  return false;
+}
+
+/** Why `cert` may not sign time stamps (RFC 3161 section 2.3: a critical extension, id-kp-timeStamping only). */
+export function tsaUsageProblem(cert: X509Certificate): string | undefined {
+  const usage = cert.keyUsage ?? [];
+  if (!usage.includes(OID.timeStamping))
+    return 'the TSA certificate does not carry the id-kp-timeStamping extended key usage';
+  if (usage.length !== 1)
+    return `the TSA certificate may also be used for ${usage.filter((u) => u !== OID.timeStamping).join(', ')}; RFC 3161 allows id-kp-timeStamping only`;
+  if (!ekuCritical(cert))
+    return "the TSA certificate's extended key usage is not marked critical, as RFC 3161 requires";
+  return undefined;
+}
+
 export function verifyTimestamp(response: Buffer, options: VerifyTimestampOptions): TimestampResult {
   const checks: TimestampCheck[] = [];
   const result: TimestampResult = { ok: false, trusted: false, checks };
   const add = (id: TimestampCheck['id'], status: CheckStatus, detail: string) => checks.push({ id, status, detail });
+  // Valid only when nothing failed AND the signature itself verified: a check that could not be made never counts.
   const done = () => {
-    result.ok = !checks.some((c) => c.status === 'failed');
+    result.ok =
+      !checks.some((c) => c.status === 'failed') && checks.some((c) => c.id === 'signature' && c.status === 'verified');
     return result;
   };
 
@@ -489,7 +522,13 @@ export function verifyTimestamp(response: Buffer, options: VerifyTimestampOption
     }
     const hash = SIGNATURE_HASH[si.signatureOid] ?? (si.signatureOid === OID.rsaEncryption ? digestName : undefined);
     if (!hash) {
-      add('signature', 'not verifiable', `the signature algorithm ${si.signatureOid} is not supported here`);
+      // The signature algorithm is not itself signed: "unknown" must fail, or anyone could rewrite the TSTInfo, name an
+      // algorithm the verifier skips, and have the token pass.
+      add(
+        'signature',
+        'failed',
+        `the signature algorithm ${si.signatureOid} is not supported here, so the token cannot be shown to come from the TSA`,
+      );
       return done();
     }
     // The signed attributes are signed as a SET OF, not as the [0] they travel in.
@@ -517,9 +556,9 @@ export function verifyTimestamp(response: Buffer, options: VerifyTimestampOption
     add('signature', 'verified', `signed by ${result.tsa}`);
 
     // The certificate may be used for time stamping only (RFC 3161 section 2.3).
-    const usage = signer.keyUsage ?? [];
-    if (usage.includes(OID.timeStamping)) add('usage', 'verified', 'extended key usage id-kp-timeStamping');
-    else add('usage', 'failed', 'the TSA certificate does not carry the id-kp-timeStamping extended key usage');
+    const usageProblem = tsaUsageProblem(signer);
+    if (usageProblem) add('usage', 'failed', usageProblem);
+    else add('usage', 'verified', 'extended key usage id-kp-timeStamping only, critical');
 
     // Chain to a CA the operator trusts, every certificate valid when the TSA stamped.
     const at = new Date(tst.genTime);

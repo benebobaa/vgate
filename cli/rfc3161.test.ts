@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { X509Certificate } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { buildTimestampRequest, newNonce, verifyTimestamp } from './rfc3161.ts';
+import { buildTimestampRequest, newNonce, tsaUsageProblem, verifyTimestamp } from './rfc3161.ts';
 
 /** Real RFC 3161 DER recorded offline with OpenSSL (cli/fixtures/rfc3161/README.md). */
 const dir = join(import.meta.dirname, 'fixtures', 'rfc3161');
@@ -123,4 +126,51 @@ describe('RFC 3161 response (section 2.4.2)', () => {
       assert.ok(r.checks.some((c) => c.status === 'failed'));
     }
   });
+});
+
+describe('the TSA certificate may sign time stamps only (section 2.3)', () => {
+  /** A self-signed certificate with the given extendedKeyUsage line, made by the openssl on this machine. */
+  function certWith(eku: string): X509Certificate | undefined {
+    const dir = mkdtempSync(join(tmpdir(), 'vgate-eku-'));
+    try {
+      writeFileSync(join(dir, 'ext.cnf'), `[x]\nbasicConstraints=CA:FALSE\nextendedKeyUsage=${eku}\n`);
+      const made = spawnSync(
+        'openssl',
+        ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', 'k.pem'].concat([
+          '-out',
+          'c.pem',
+          '-days',
+          '1',
+          '-subj',
+          '/CN=eku test',
+          '-extensions',
+          'x',
+          '-config',
+          'ext.cnf',
+        ]),
+        { cwd: dir, encoding: 'utf8', input: '' },
+      );
+      if (made.status !== 0) return undefined;
+      return new X509Certificate(readFileSync(join(dir, 'c.pem')));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it('the fixture TSA certificate passes; a CA certificate without the usage does not', () => {
+    assert.equal(tsaUsageProblem(new X509Certificate(file('tsa.crt'))), undefined);
+    assert.match(tsaUsageProblem(new X509Certificate(file('ca.crt')))!, /does not carry/);
+  });
+
+  for (const [eku, why] of [
+    ['timeStamping', /not marked critical/],
+    ['critical,timeStamping,serverAuth', /may also be used for 1\.3\.6\.1\.5\.5\.7\.3\.1; RFC 3161 allows/],
+    ['critical,timeStamping', undefined],
+  ] as const)
+    it(`extendedKeyUsage=${eku}: ${why ? 'refused' : 'accepted'}`, (t) => {
+      const cert = certWith(eku);
+      if (!cert) return t.skip('openssl cannot make a certificate here');
+      if (why) assert.match(tsaUsageProblem(cert)!, why);
+      else assert.equal(tsaUsageProblem(cert), undefined);
+    });
 });

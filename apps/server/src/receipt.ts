@@ -343,13 +343,22 @@ export async function buildReceipt(
   }));
   const minSeq = entries.length > 0 ? entries[0].seq : 0;
   const maxSeq = entries.length > 0 ? entries[entries.length - 1].seq : 0;
-  const anchorsRes =
-    entries.length > 0
-      ? await db.query(`SELECT * FROM audit_anchors WHERE seq >= $1 ORDER BY seq, reported_at LIMIT 100`, [minSeq])
-      : { rows: [] as Row[] };
-  const anchors: Row[] = anchorsRes.rows;
-  const covering = anchors.filter((a) => Number(a.seq) >= maxSeq);
-  const highestAnchor = anchors.reduce((m, a) => Math.max(m, Number(a.seq)), 0);
+  // The first and the newest anchor at or after the change's last entry, and the highest anchor at all: picked by the
+  // database, so a change older than any number of anchors still finds the ones that cover it.
+  const covering: Row[] = [];
+  let highestAnchor = 0;
+  if (entries.length > 0) {
+    const first = await db.query(`SELECT * FROM audit_anchors WHERE seq >= $1 ORDER BY seq, reported_at LIMIT 1`, [
+      maxSeq,
+    ]);
+    const last = await db.query(
+      `SELECT * FROM audit_anchors WHERE seq >= $1 ORDER BY seq DESC, reported_at DESC LIMIT 1`,
+      [maxSeq],
+    );
+    covering.push(...(first.rows as Row[]), ...(last.rows as Row[]));
+    const top = await db.query(`SELECT MAX(seq) AS seq FROM audit_anchors WHERE seq >= $1`, [minSeq]);
+    highestAnchor = Number((top.rows[0] as Row | undefined)?.seq ?? 0);
+  }
 
   // Releases the change went into and who signed them off.
   const releases: Row[] = [];

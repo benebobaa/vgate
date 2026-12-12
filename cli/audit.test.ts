@@ -1,7 +1,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-argument */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createServer, type Server } from 'node:http';
+import { createHash } from 'node:crypto';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -304,6 +305,22 @@ describe('time stamps beside the anchors (RFC 3161)', () => {
     assert.match(text(result), /issued for other data/);
   });
 
+  it('a token rewritten for other data and time, naming a signature algorithm vgate does not check, fails', async () => {
+    // The SignerInfo's algorithm is not covered by the signature: naming one the verifier skips must not skip the check.
+    const out = tmp('anchors-');
+    await anchor(out);
+    const file = anchorFile(out, 12);
+    const at = read(file).at as string;
+    const later = new Date(Date.parse(at) + 60_000).toISOString().replace(/[-:T]/g, '').slice(0, 14);
+    writeFileSync(`${file}.tsr`, forgeToken(readFileSync(file), later));
+    const result = await verify(out, { tsaCa: join(FIXTURES, 'ca.crt') });
+    assert.equal(result.exitCode, EXIT.failed, text(result));
+    assert.match(text(result), /signature algorithm 1\.2\.840\.113549\.1\.1\.10 is not supported/);
+    assert.doesNotMatch(result.summary, /with an RFC 3161 time stamp/);
+    const noCa = await verify(out);
+    assert.equal(noCa.exitCode, EXIT.failed, 'without --tsa-ca a forged token still fails');
+  });
+
   const hasOpenSsl = spawnSync('openssl', ['ts', '-help'], { encoding: 'utf8' }).status !== null;
 
   /** A local RFC 3161 authority made of the openssl on this machine: no network, a throwaway CA, a throwaway key. */
@@ -465,4 +482,106 @@ describe('time stamps beside the anchors (RFC 3161)', () => {
       }
     },
   );
+
+  it(
+    'an anchor whose time stamp failed is stamped on the next run, not left as "already anchored"',
+    { skip: !hasOpenSsl },
+    async (t) => {
+      const out = tmp('anchors-');
+      const down = await anchor(out, { tsa: 'http://127.0.0.1:1/tsr' });
+      assert.equal(down.exitCode, EXIT.notReady);
+      const again = await anchor(out, { tsa: 'http://127.0.0.1:1/tsr' });
+      assert.equal(again.exitCode, EXIT.notReady, 'still no stamp: not "nothing new to write"');
+      assert.match(again.summary, /anchor kept in .* but the time stamp authority could not be used/);
+      const tsa = await localTsa();
+      if (!tsa) return t.skip('this openssl cannot make a time-stamp authority');
+      try {
+        const stamped = await anchor(out, { tsa: tsa.url, tsaCa: tsa.ca });
+        assert.equal(stamped.exitCode, EXIT.ok, text(stamped));
+        assert.match(stamped.summary, /written earlier .* is now time-stamped/);
+        assert.ok(existsSync(`${anchorFile(out, 12)}.tsr`));
+        assert.equal(readdirSync(out).filter((n) => n.endsWith('.json')).length, 1);
+        const done = await anchor(out, { tsa: tsa.url, tsaCa: tsa.ca });
+        assert.match(done.summary, /Already anchored/);
+        assert.equal((await verify(out, { tsaCa: tsa.ca })).exitCode, EXIT.ok);
+      } finally {
+        await tsa.close();
+      }
+    },
+  );
 });
+
+describe('audit on a busy server', () => {
+  it('entries appended after the head was read are not taken for tampering', async () => {
+    const fake = await startTrustServer(12);
+    let appendOnHead = false;
+    const forward = async (req: IncomingMessage, res: ServerResponse) => {
+      const upstream = await fetch(fake.url + req.url, { headers: { authorization: req.headers.authorization ?? '' } });
+      const body = Buffer.from(await upstream.arrayBuffer());
+      // A sign-in lands between GET /audit/head and the walk over /audit/entries.
+      if (appendOnHead && req.url?.startsWith('/api/v1/audit/head')) fake.append('user.signed_in');
+      res.writeHead(upstream.status, { 'content-type': 'application/json' }).end(body);
+    };
+    const proxy = createServer((req, res) => void forward(req, res).catch(() => res.writeHead(502).end()));
+    await new Promise<void>((done) => proxy.listen(0, '127.0.0.1', done));
+    try {
+      const url = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+      const busy = { server: url, token: AUDIT_TOKEN, env: {}, retry: FAST };
+      const out = tmp('anchors-');
+      appendOnHead = true;
+      const first = await auditAnchor({ ...busy, out });
+      assert.equal(first.exitCode, EXIT.ok, first.summary);
+      assert.equal((first.data as any).seq, 12);
+      const second = await auditAnchor({ ...busy, out });
+      assert.equal(second.exitCode, EXIT.ok, second.summary);
+      assert.equal((second.data as any).seq, 13, 'the next run anchors the entry that arrived meanwhile');
+      const checked = await auditVerify({ ...busy, anchors: out });
+      assert.equal(checked.exitCode, EXIT.ok, checked.summary);
+    } finally {
+      proxy.closeAllConnections();
+      proxy.close();
+      await fake.close();
+    }
+  });
+});
+
+/**
+ * The fixture token rewritten for `data` at `genTime` (YYYYMMDDhhmmss) without the TSA's key: the imprint, the time
+ * and the message-digest attribute are recomputed, and the SignerInfo names RSASSA-PSS so a lax verifier skips it.
+ */
+function forgeToken(data: Buffer, genTime: string): Buffer {
+  const out = Buffer.from(fixtureDer('good.tsr'));
+  const len = (at: number) => {
+    let n = out[at + 1];
+    let body = at + 2;
+    if (n > 0x80) {
+      const k = n & 0x7f;
+      n = 0;
+      for (let i = 0; i < k; i++) n = n * 256 + out[body + i];
+      body += k;
+    }
+    return { body, end: body + n };
+  };
+  const tstOid = Buffer.from('060b2a864886f70d0109100104', 'hex');
+  const wrap = len(out.indexOf(tstOid) + tstOid.length);
+  const octets = len(wrap.body);
+  const tst = out.subarray(octets.body, octets.end);
+  const imprintAt =
+    tst.indexOf(Buffer.from([0x04, 0x20]), tst.indexOf(Buffer.from('0609608648016503040201', 'hex'))) + 2;
+  createHash('sha256').update(data).digest().copy(tst, imprintAt);
+  Buffer.from(genTime, 'ascii').copy(tst, tst.indexOf(Buffer.from('20', 'ascii'), tst.indexOf(0x18)));
+  const mdOid = Buffer.from('06092a864886f70d010904', 'hex');
+  const mdAt = out.indexOf(mdOid) + mdOid.length;
+  createHash('sha256')
+    .update(tst)
+    .digest()
+    .copy(out, mdAt + 4);
+  for (const last of ['01', '0b']) {
+    const i = out.lastIndexOf(Buffer.from(`06092a864886f70d0101${last}`, 'hex'));
+    if (i > mdAt) {
+      out[i + 10] = 0x0a;
+      return out;
+    }
+  }
+  throw new Error('the fixture has no signer algorithm to rewrite');
+}

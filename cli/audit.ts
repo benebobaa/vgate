@@ -13,7 +13,7 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { scrub } from './ci-oidc.ts';
 import {
   advanceChain,
@@ -151,10 +151,12 @@ async function headOf(r: Reader): Promise<Head> {
 async function walk(
   r: Reader,
   state: ReturnType<typeof chainStart>,
+  untilSeq: number,
   onPage: (entries: ChainEntry[]) => void,
 ): Promise<{ break?: ChainBreak; lastSeq: number }> {
   let after = state.lastSeq;
   for (;;) {
+    if (state.lastSeq >= untilSeq) return { lastSeq: state.lastSeq };
     const page = jsonOf<{ items?: unknown; done?: unknown }>(
       await r.get(`/audit/entries?after=${after}&limit=${PAGE}`),
       'the audit entries',
@@ -162,11 +164,14 @@ async function walk(
     );
     if (!Array.isArray(page.items))
       throw new NotReady(`The server at ${r.server} answered /audit/entries without a list of entries`);
-    const items = page.items as ChainEntry[];
+    // Entries appended after the head was read (a sign-in, an upload, this run's own report) are not part of the
+    // snapshot being checked: walking past it would report a busy server as a tampered one.
+    const all = page.items as ChainEntry[];
+    const items = all.filter((e) => !(typeof e?.seq === 'number' && e.seq > untilSeq));
     const broken = advanceChain(state, items);
     onPage(items);
     if (broken) return { break: broken, lastSeq: state.lastSeq };
-    if (items.length === 0 || page.done === true) return { lastSeq: state.lastSeq };
+    if (items.length < all.length || items.length === 0 || page.done === true) return { lastSeq: state.lastSeq };
     // Never loop on a server that repeats a page: advanceChain already refused entries not after the last seen.
     after = state.lastSeq;
   }
@@ -250,10 +255,12 @@ export async function auditAnchor(options: AnchorOptions): Promise<Result> {
     // What is already anchored here: the newest anchor of this server is where the check of the chain starts.
     const known = existsSync(out) ? anchorFiles(out) : [];
     let previous: AuditAnchor | undefined;
+    let previousFile: string | undefined;
     for (const file of known.reverse()) {
       const parsed = parseAnchor(readFileSync(file.path));
       if ('anchor' in parsed && parsed.anchor.server === r.server) {
         previous = parsed.anchor;
+        previousFile = file.path;
         break;
       }
     }
@@ -283,14 +290,17 @@ export async function auditAnchor(options: AnchorOptions): Promise<Result> {
       state.lastSeq = previous.seq;
     }
     let checked = 0;
-    const walked = await walk(r, state, (items) => (checked += items.length));
+    const walked = await walk(r, state, head.seq, (items) => (checked += items.length));
     if (walked.break) return fail(`NOT ANCHORED: the audit chain does not verify: ${describeBreak(walked.break)}`);
     if (state.lastSeq !== head.seq || state.prevHash !== head.hash)
       return fail(
         `NOT ANCHORED: the entries the server serves end at ${state.lastSeq} (${state.prevHash}), not at the head it reports (${head.seq}, ${head.hash})`,
       );
     const mode = previous ? `since the anchor at entry ${previous.seq}` : 'from the genesis';
-    if (previous && head.seq === previous.seq)
+    const already = previous !== undefined && previousFile !== undefined && head.seq === previous.seq;
+    // An anchor whose time stamp or report failed on an earlier run is finished now, not left unstamped forever.
+    const wantStamp = options.tsa !== undefined && !(already && existsSync(`${previousFile}.tsr`));
+    if (already && !wantStamp && options.report !== true)
       return {
         command,
         ok: true,
@@ -300,19 +310,28 @@ export async function auditAnchor(options: AnchorOptions): Promise<Result> {
         next: [],
       };
 
-    const record: AuditAnchor = {
-      schema: ANCHOR_SCHEMA,
-      server: r.server,
-      seq: head.seq,
-      hash: head.hash,
-      at: now.toISOString(),
-    };
-    const bytes = Buffer.from(`${JSON.stringify(record, null, 2)}\n`, 'utf8');
-    mkdirSync(out, { recursive: true });
-    const name = `audit-anchor-${String(head.seq).padStart(12, '0')}.json`;
-    const file = join(out, name);
-    // 'wx': an anchor is never overwritten; two different heads of one seq would be the alarm, not a file to replace.
-    writeFileSync(file, bytes, { flag: 'wx', mode: 0o644 });
+    const record: AuditAnchor = already
+      ? (previous as AuditAnchor)
+      : { schema: ANCHOR_SCHEMA, server: r.server, seq: head.seq, hash: head.hash, at: now.toISOString() };
+    const file = already
+      ? (previousFile as string)
+      : join(out, `audit-anchor-${String(head.seq).padStart(12, '0')}.json`);
+    const name = basename(file);
+    let bytes: Buffer;
+    if (already) bytes = readFileSync(file);
+    else {
+      bytes = Buffer.from(`${JSON.stringify(record, null, 2)}\n`, 'utf8');
+      mkdirSync(out, { recursive: true });
+      // 'wx': an anchor is never overwritten; two different heads of one seq would be the alarm, not a file to replace.
+      try {
+        writeFileSync(file, bytes, { flag: 'wx', mode: 0o644 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        return fail(
+          `NOT ANCHORED: ${printable(file)} already exists and is not an anchor of ${r.server} that this run can read; move it away or anchor into another directory`,
+        );
+      }
+    }
     const data: Record<string, unknown> = {
       server: r.server,
       seq: head.seq,
@@ -320,21 +339,27 @@ export async function auditAnchor(options: AnchorOptions): Promise<Result> {
       at: record.at,
       file,
       checked: { entries: checked, mode },
-      written: true,
+      written: !already,
     };
     const text = [
-      `  anchor ${printable(name)}: entry ${head.seq}, ${head.hash}`,
+      `  anchor ${printable(name)}: entry ${head.seq}, ${head.hash}${already ? ' (written on an earlier run)' : ''}`,
       `  chain verified ${mode} (${checked} entries)`,
     ];
     let tsaName: string | undefined;
     let stampFailure: Result | undefined;
-    if (options.tsa !== undefined) {
+    if (wantStamp) {
       try {
         const stamped = await stamp(options, bytes, caPem);
-        if (!stamped.result.ok) {
-          const bad = stamped.result.checks.filter((c) => c.status === 'failed').map((c) => `${c.id}: ${c.detail}`);
+        if (!stamped.result.ok || (caPem !== undefined && !stamped.result.trusted)) {
+          // With --tsa-ca, "could not be checked" is as bad as "failed": the operator asked for a trusted stamp.
+          const bad = stamped.result.checks
+            .filter(
+              (c) =>
+                c.status === 'failed' || (caPem !== undefined && c.status === 'not verifiable' && c.id !== 'nonce'),
+            )
+            .map((c) => `${c.id}: ${c.detail}`);
           stampFailure = fail(
-            `The anchor was written to ${printable(file)} but its time stamp is not valid: ${bad.join('; ')}`,
+            `${already ? `The anchor kept in ${printable(file)}` : `The anchor was written to ${printable(file)}`} but its time stamp is not valid: ${bad.join('; ')}`,
             { ...data, timestamp: stamped.result },
           );
         } else {
@@ -353,7 +378,7 @@ export async function auditAnchor(options: AnchorOptions): Promise<Result> {
           command,
           ok: false,
           exitCode: error instanceof UsageError ? EXIT.usage : EXIT.notReady,
-          summary: `The anchor was written to ${printable(file)} but the time stamp authority could not be used: ${scrub(why, r.secrets)}`,
+          summary: `${already ? `The anchor kept in ${printable(file)}` : `The anchor was written to ${printable(file)}`} but the time stamp authority could not be used: ${scrub(why, r.secrets)}`,
           data,
           next: [],
         };
@@ -386,7 +411,7 @@ export async function auditAnchor(options: AnchorOptions): Promise<Result> {
           command,
           ok: false,
           exitCode: EXIT.notReady,
-          summary: `The anchor was written to ${printable(file)} but could not be reported: ${scrub(error.message, r.secrets)}`,
+          summary: `${already ? `The anchor kept in ${printable(file)}` : `The anchor was written to ${printable(file)}`} but could not be reported: ${scrub(error.message, r.secrets)}`,
           data,
           next: [],
           text,
@@ -398,7 +423,7 @@ export async function auditAnchor(options: AnchorOptions): Promise<Result> {
           command,
           ok: false,
           exitCode: response.status >= 500 ? EXIT.notReady : EXIT.failed,
-          summary: `The anchor was written to ${printable(file)} but the server refused the report (HTTP ${response.status}): ${scrub(response.body.slice(0, 300), r.secrets)}`,
+          summary: `${already ? `The anchor kept in ${printable(file)}` : `The anchor was written to ${printable(file)}`} but the server refused the report (HTTP ${response.status}): ${scrub(response.body.slice(0, 300), r.secrets)}`,
           data,
           next: [],
           text,
@@ -409,7 +434,9 @@ export async function auditAnchor(options: AnchorOptions): Promise<Result> {
       command,
       ok: true,
       exitCode: EXIT.ok,
-      summary: `ANCHORED entry ${head.seq} of ${r.server} in ${printable(file)}; commit it from a job the server's admins do not control`,
+      summary: already
+        ? `ANCHORED entry ${head.seq} of ${r.server}: the anchor written earlier in ${printable(file)} is now ${[wantStamp ? 'time-stamped' : '', options.report === true ? 'reported' : ''].filter(Boolean).join(' and ')}`
+        : `ANCHORED entry ${head.seq} of ${r.server} in ${printable(file)}; commit it from a job the server's admins do not control`,
       data,
       next: [`${CLI} audit verify --anchors ${out}`],
       text,
@@ -476,7 +503,7 @@ export async function auditVerify(options: VerifyOptions): Promise<Result> {
   try {
     const head = await headOf(r);
     const state = chainStart();
-    const walked = await walk(r, state, (items) => {
+    const walked = await walk(r, state, head.seq, (items) => {
       for (const e of items) if (wanted.has(e.seq)) wanted.set(e.seq, e.hash);
     });
     const problems: string[] = [];
@@ -541,7 +568,18 @@ export async function auditVerify(options: VerifyOptions): Promise<Result> {
             ? 'not verifiable'
             : 'verified'
           : 'failed';
-        let detail = (failedChecks[0] ?? unverifiable[0] ?? stamped.checks[stamped.checks.length - 1]).detail;
+        // The reason that matters most first: the signature and the CA, then the rest (the nonce is often just absent).
+        const rank = (c: { id: string }) => ['signature', 'chain', 'usage', 'imprint'].indexOf(c.id) >>> 0;
+        const first = (list: typeof stamped.checks) => [...list].sort((x, y) => rank(x) - rank(y))[0];
+        let detail = (first(failedChecks) ?? first(unverifiable) ?? stamped.checks[stamped.checks.length - 1]).detail;
+        if (caPem !== undefined && status === 'not verifiable') {
+          // --tsa-ca asks for a stamp that is shown to come from a TSA you trust; anything less fails.
+          const unchecked = unverifiable.filter((c) => c.id !== 'nonce');
+          if (unchecked.length > 0 || !stamped.trusted) {
+            status = 'failed';
+            detail = first(unchecked)?.detail ?? 'the TSA certificate was not shown to chain to a CA in --tsa-ca';
+          } else status = 'verified';
+        }
         if (stamped.ok && stamped.genTime && Date.parse(stamped.genTime) < Date.parse(a.at) - CLOCK_SKEW_MS) {
           status = 'failed';
           detail = `the time stamp (${stamped.genTime}) is older than the anchor's own date (${a.at})`;
@@ -555,7 +593,7 @@ export async function auditVerify(options: VerifyOptions): Promise<Result> {
     const verified = reports.filter((a) => a.status === 'verified').length;
     const ok = problems.length === 0 && chainOk;
     const newest = reports.reduce((m, a) => Math.max(m, a.seq), 0);
-    const stamped = reports.filter((a) => a.timestamp && a.timestamp.status !== 'failed').length;
+    const stamped = reports.filter((a) => a.timestamp?.status === 'verified').length;
     const text = [
       ...reports.map(
         (a) =>

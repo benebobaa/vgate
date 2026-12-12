@@ -742,6 +742,25 @@ describe('the trust receipt', () => {
     assert.equal((await lead.client.get('/projects/shop/changes/not-a-change/receipt')).status, 404);
   });
 
+  test('a change followed by more than a hundred anchors still finds the ones that cover it', async () => {
+    const tokenReply = await w.admin.post('/audit/tokens', { name: 'many anchors', expiresInDays: 1 });
+    const t = bearer(w, tokenReply.body.token);
+    const posted: number[] = [];
+    for (let i = 0; i < 105; i++) {
+      // Each report is itself an audit entry, so every anchor names a new head.
+      const tip = (await t.get('/audit/head')).body;
+      assertStatus(
+        await w.admin.post('/audit/anchors', { seq: tip.seq, hash: tip.hash, at: '2026-12-11T00:00:00.000Z' }),
+        201,
+      );
+      posted.push(tip.seq);
+    }
+    const r = (await lead.client.get('/projects/shop/changes/pr-77/receipt')).body;
+    assert.equal(r.audit.firstAnchor.seq, posted[0]);
+    assert.equal(r.audit.anchor.seq, posted[posted.length - 1]);
+    assert.equal(r.audit.anchoredEntries, r.audit.entries.length);
+  });
+
   test('every role that sees changes sees the receipt; a stranger does not', async () => {
     for (const who of [lead, stakeholder, engineer])
       assert.equal((await who.client.get('/projects/shop/changes/pr-77/receipt')).status, 200);

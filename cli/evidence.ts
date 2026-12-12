@@ -510,7 +510,10 @@ export async function evidenceVerify(options: EvidenceOptions): Promise<Result> 
         add(
           'upload signature',
           'verified',
-          `${printable(runnerKey.keyId)} signed the upload at ${bundle.upload.date} (body ${bundle.upload.bodySha256.slice(0, 12)}…${rebuilt === bundle.upload.bodySha256 ? ', which is this manifest as sent' : '; the body cannot be rebuilt byte for byte from what the server stores'})`,
+          rebuilt === bundle.upload.bodySha256
+            ? `${printable(runnerKey.keyId)} signed the upload of this manifest at ${bundle.upload.date}`
+            : // The stored manifest is not the sent bytes (key order), so this ties the runner and the date, not the bundle.
+              `${printable(runnerKey.keyId)} signed an upload at ${bundle.upload.date} (body ${bundle.upload.bodySha256.slice(0, 12)}…); the body cannot be rebuilt from what the server stores, so this shows who uploaded and when, not that it was this bundle: the manifest signature is what ties the evidence to the runner`,
         );
     }
 

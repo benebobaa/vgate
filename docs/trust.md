@@ -79,7 +79,7 @@ vgate audit verify --server https://vgate.example.com --anchors anchors/ [--tsa-
 `/audit/verify`, and requires each anchor to be an entry of that chain with the hash the anchor holds. Exit 1 names
 what it found: an entry edited or removed (the first entry that does not link), a chain truncated below an anchor, a
 rewritten chain (an anchor's hash is not in it), or the wrong server (the anchor's `server` differs). Exit 3 when the
-token or server is missing. A chain longer than the newest anchor is fine: it is just newer.
+token is missing or the server cannot be reached; exit 2 without `--server` (or `VGATE_SERVER`). A chain longer than the newest anchor is fine: it is just newer.
 
 ## 2. Checking one run's evidence yourself
 
@@ -92,8 +92,10 @@ It downloads the run's bundle (`GET /runs/{id}/bundle`) and prints one line per 
 `not verifiable`:
 
 - every file against the manifest's SHA-256 and size;
-- the runner's Ed25519 signature over the manifest, and over the upload request (`POST /api/v1/bundles <date>
-<bodySha256>`, kept by the server), so the evidence is the same bytes that were signed at the source;
+- the runner's Ed25519 signature over the manifest, so the files are the ones the runner signed at the source;
+- the runner's signature over the upload request (`POST /api/v1/bundles <date> <bodySha256>`, kept by the server):
+  which runner uploaded, and when. It is tied to this bundle only when the body hash can be rebuilt, which it usually
+  cannot (see "Limits");
 - each signed document (verdict, guard, decision, criteria, mutation, ...);
 - that each verdict is bound to what it claims: the commit, a clean tree, the service, the outcome word and the
   criteria file's SHA-256.
@@ -169,7 +171,7 @@ run `vgate evidence verify` on any run it lists and `vgate audit verify` against
 
 ## The auditor role
 
-`auditor` is a project role (and a read-token role: `POST /projects/{slug}/read-tokens` with `"role": "auditor"`). An
+`auditor` is a project role (and a read-token role: `POST /projects/{slug}/tokens` with `"role": "auditor"`). An
 auditor reads runs and their evidence, changes and receipts, releases, and the project's audit log, and can sign off
 nothing and change nothing. It is meant for the external reviewer, the client's security team, or the job that runs
 `evidence verify`.
@@ -186,6 +188,11 @@ nothing and change nothing. It is meant for the external reviewer, the client's 
   runner sent; the server keeps the signature and the hash, but the original multipart bytes are not stored, so the
   verifier checks the signature over the recorded hash, not the hash against the bytes.
 - **No revocation checking for RFC 3161.** A revoked TSA certificate still verifies.
+- **`--tsa-ca` checks the stamps that are there.** An anchor with no `.tsr` beside it passes `audit verify` on the
+  chain alone; `--tsa-ca` makes every stamp present prove itself, it does not require one.
+- **A signature's date is the signer's own claim.** `evidence verify` holds a key's `notBefore`/`notAfter` against
+  `signedAt`, which the key holder writes; the server refuses uploads by expired keys, but an offline check cannot
+  tell a backdated signature from an old one.
 - **Anchors help only if they live elsewhere.** An anchor in the server's own volume, or a repository its
   administrators can force-push, proves nothing.
 - **The server can still withhold.** Anchoring detects rewriting and truncation; it cannot make a server show an
